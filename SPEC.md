@@ -73,3 +73,40 @@ Safety rules: only HTTPS GET (or `agy usage --json`), never send tokens anywhere
 - **Claude Code**: GET `https://api.anthropic.com/api/oauth/usage`, headers `Authorization: Bearer <claudeAiOauth.accessToken>`, `anthropic-beta: oauth-2025-04-20`. Parse defensively (serde_json::Value): `five_hour`, `seven_day`, `seven_day_sonnet`/`seven_day_opus` objects with `utilization` (percent) and `resets_at` (ISO). Unknown shape → show raw "không đọc được quota".
 - **agy**: only for the **currently logged-in** account: run `agy usage --json` (timeout 15s, hidden console window, env `AGY_CLI_NONINTERACTIVE_HEADLESS=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`). JSON: `command.data.groups[].buckets[]` with `id`, `name`, `window`, `remaining_fraction` (0..1), `reset_time`, `disabled`. Show per-bucket remaining %. Saved-but-inactive agy profiles: "chuyển sang rồi kiểm tra" (no isolated-HOME trick in v1).
 - UI: progress bars per window in each profile row (green >50, yellow 20–50, red <20), "cập nhật lúc HH:MM". Quota fetch runs on a worker thread; UI never blocks. Put fetch code in `src/quota/{codex,claude,agy}.rs` with pure parse functions + unit tests using fixture JSON; use `ureq` (rustls) for HTTP.
+
+# SPEC v2 (additions; v1 code already exists in the repo — extend it, keep tests green)
+
+## V2-1 Auto-fill profile info on "Lưu tài khoản hiện tại"
+No manual typing. On capture, derive and store: email, display name, plan, organization/account id, auth kind (oauth | apikey | endpoint), token expiry. Default profile name = `<email>` (or `<label> · <host>` for API profiles); user can rename later. If an identical identity is already saved, ask "Cập nhật hồ sơ có sẵn?" instead of creating a duplicate. Sources: Codex id_token JWT (email, plan, account_id); Claude `oauthAccount` (emailAddress, displayName, organizationName) + `subscriptionType`; agy id_token JWT / Credential Manager payload.
+
+## V2-2 API-endpoint profiles (no OAuth)
+A profile has `kind`: `oauth` or `endpoint`. Detect on capture when the tool is not using OAuth:
+- **Codex**: `auth.json` has `OPENAI_API_KEY` and/or `config.toml` has a non-default `model_provider` (read `[model_providers.<id>]` → `name`, `base_url`, `env_key`, `wire_api`) or top-level `openai_base_url`/`model`. Snapshot = auth.json + these config keys only (model_provider, model, openai_base_url, the one `[model_providers.<id>]` table, optional `model_reasoning_effort`).
+- **Claude Code**: `settings.json` `env` block keys `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `API_TIMEOUT_MS`.
+- **agy**: no endpoint mode in v1; skip.
+Apply for endpoint profiles = merge only those keys (toml_edit / serde_json preserve_order), remove keys that belong to the previously active endpoint profile when switching to an OAuth profile (and vice-versa) so the two modes never mix. Backup + rollback as before. Mask API keys in UI (••••last4); show base_url, model. Add form "Thêm endpoint thủ công" (name, base_url, api key, model) for Codex and Claude. Quota for endpoint profiles: show "không áp dụng".
+
+## V2-3 Quota: manual + scheduled
+Settings page ("Cài đặt"): toggle "Tự kiểm tra quota", interval choices 5/15/30/60 phút (default off, 15), "chỉ kiểm tra tài khoản đang dùng" (default on) vs "tất cả hồ sơ OAuth", toggle "Cảnh báo khi còn dưới X%" (default 15). Scheduler on a background thread; same safety rules (read-only, never refresh tokens, skip profiles with expired token, backoff on errors, stop on 429 for that provider for 30 min). Persist settings in `%APPDATA%\AISwitching\settings.json`. Manual button remains.
+
+## V2-4 Add account by logging in (no import needed)
+Button "Thêm tài khoản" per provider. Use the **official CLI's own login** in an isolated temp config dir so the live login is never touched, then capture into the vault and delete the temp dir:
+- Codex: spawn `codex login` with env `CODEX_HOME=<temp>` (find codex.exe: PATH, then `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`, then `%APPDATA%\npm\codex.cmd`); it opens the browser; wait for `<temp>\auth.json` (timeout 10 min, "Hủy" button); force `cli_auth_credentials_store="file"` by writing `<temp>\config.toml` first. Alternative button "Đăng nhập bằng mã thiết bị" → `codex login --device-auth` and show its output (code + URL) in the UI.
+- Claude Code: spawn `claude auth login` with env `CLAUDE_CONFIG_DIR=<temp>` (detect `claude` in PATH, `%USERPROFILE%\.local\bin`, `%APPDATA%\npm`); if the subcommand is unsupported, open a new console window running `claude` with that env and instruct the user to type `/login`. Then read `<temp>\.credentials.json` + oauthAccount from `<temp>\.claude.json`.
+- agy: spawn `agy` login flow with `USERPROFILE`/`HOME`/`GEMINI_HOME` pointing into the temp dir and `AGY_CLI_NONINTERACTIVE_HEADLESS` unset; since the token lands in Credential Manager (shared), v1 fallback = show instructions "đăng nhập trong agy, rồi bấm Lưu tài khoản hiện tại". Implement only if it can be done without touching the live store; otherwise keep the instruction fallback.
+Never implement the OAuth client flow with embedded client ids; always delegate to the official CLI. Show progress/cancel; on success the new profile appears (not activated unless the user clicks Chuyển).
+
+## V2-5 System tray
+Use `tray-icon` + `muda` (or egui-compatible equivalent). Closing the window minimizes to tray (setting "Đóng cửa sổ = thu xuống khay", default on). Tray menu: header "AISwitching"; per provider a submenu "<Provider>: <active profile>" listing all saved profiles (checkmark on active; click = quick switch with the same backup/rollback logic, then balloon "Đã chuyển … Hãy khởi động lại phiên đang chạy"); an item per provider showing quick quota "5h: 72% còn · reset 14:30 (đã kiểm tra HH:MM)" from the last cached result (click = refresh now); "Mở cửa sổ", "Kiểm tra quota ngay", "Thoát". Tooltip shows active accounts. Rebuild the menu after any change. Single-instance (named mutex); second launch brings the first to front. Optional setting "Chạy cùng Windows" (HKCU\...\Run) default off; "Khởi động thu nhỏ trong khay".
+
+## V2-6 Extra improvements (include)
+- Notification when quota <X% or when a switch finishes (Windows toast via tray balloon).
+- "Xuất/Nhập" vault as an encrypted file (passphrase, age-style or AES-GCM with argon2/pbkdf2) for moving between PCs; mask everything by default.
+- Warn when a tool process is running at switch time and offer "Chuyển vẫn tiếp tục".
+- Per-profile note + color tag; search/filter box; sort by last used / quota remaining.
+- "Tự chuyển khi hết quota" is OUT of scope for now (risky); mention only in README as future idea.
+- Log panel (last 200 lines, tokens masked) and "Mở thư mục backup".
+- Keep all earlier safety rules: backup before write, atomic replace, rollback, no token logging, never refresh tokens.
+
+## V2 done criteria
+`cargo test` passes with new unit tests (endpoint capture/apply merge for codex toml + claude settings env, no cross-mode leakage, settings persistence, tray menu model building as pure function, isolated login env construction as pure function, JWT info extraction). `cargo build --release` OK with no warnings. Never touch real %USERPROFILE% auth in tests.

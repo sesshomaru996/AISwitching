@@ -126,8 +126,70 @@ pub(crate) fn decode_base64(input: &str, url: bool) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub organization: Option<String>,
+    pub account_id: Option<String>,
+    pub auth_kind: String,
+    pub expires_at: Option<String>,
+}
+
+pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
+    let string = |value: &Value| token(value).map(str::to_owned);
+    match snapshot {
+        Snapshot::Codex(bytes) => {
+            let auth = parse(bytes).unwrap_or_default();
+            let claims = token(&auth["tokens"]["id_token"]).and_then(jwt).unwrap_or_default();
+            let extra = &claims["https://api.openai.com/auth"];
+            ProfileInfo {
+                email: string(&claims["email"]).or_else(|| string(&claims["https://api.openai.com/profile"]["email"])),
+                display_name: string(&claims["name"]),
+                account_id: string(&auth["tokens"]["account_id"]).or_else(|| string(&extra["chatgpt_account_id"])),
+                auth_kind: if token(&auth["OPENAI_API_KEY"]).is_some() && auth["auth_mode"] != "chatgpt" { "apikey" } else { "oauth" }.into(),
+                expires_at: claims["exp"].as_i64().map(|v| v.to_string()),
+                ..Default::default()
+            }
+        }
+        Snapshot::Claude { credentials, account } => {
+            let creds = parse(credentials).unwrap_or_default();
+            let account = account.as_ref().unwrap_or(&Value::Null);
+            ProfileInfo {
+                email: string(&account["emailAddress"]), display_name: string(&account["displayName"]),
+                organization: string(&account["organizationName"]), account_id: string(&account["accountUuid"]),
+                auth_kind: "oauth".into(),
+                expires_at: creds["claudeAiOauth"]["expiresAt"].as_i64().map(|v| v.to_string()),
+            }
+        }
+        Snapshot::Agy { primary, .. } => {
+            let auth = parse(primary).unwrap_or_default();
+            let claims = token(&auth["id_token"]).and_then(jwt).unwrap_or_default();
+            ProfileInfo {
+                email: string(&claims["email"]), display_name: string(&claims["name"]),
+                account_id: string(&claims["sub"]), auth_kind: "oauth".into(),
+                expires_at: string(&auth["token"]["expiry"]), ..Default::default()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extracts_profile_info_without_tokens() {
+        let snapshot = super::Snapshot::Claude {
+            credentials: br#"{"claudeAiOauth":{"accessToken":"secret","expiresAt":123}}"#.to_vec(),
+            account: Some(serde_json::json!({"emailAddress":"dev@example.com","displayName":"Dev","organizationName":"Org","accountUuid":"id"})),
+        };
+        let info = super::profile_info(&snapshot);
+        assert_eq!(info.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(info.display_name.as_deref(), Some("Dev"));
+        assert_eq!(info.organization.as_deref(), Some("Org"));
+        assert_eq!(info.expires_at.as_deref(), Some("123"));
+        assert!(!serde_json::to_string(&info).unwrap().contains("secret"));
+    }
+
     #[test]
     fn decodes_jwt_email() {
         let token = "e30.eyJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20ifQ.signature";

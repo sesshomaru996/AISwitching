@@ -1,4 +1,4 @@
-use crate::{dpapi, fsutil::{self, Transaction}, providers::{Provider, ProviderId, Snapshot}};
+use crate::{dpapi, fsutil::{self, Transaction}, providers::{Provider, ProviderId, Snapshot, ProfileInfo, profile_info}};
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ pub struct Profile {
     pub name: String,
     pub label: Option<String>,
     pub plan: Option<String>,
+    #[serde(default)]
+    pub info: ProfileInfo,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
@@ -80,6 +82,7 @@ impl Vault {
     ) -> Result<Uuid> {
         let name = clean_name(name)?;
         let identity = provider.identity(&live);
+        let info = profile_info(&live);
         let mut next = self.index.clone();
         let now = Utc::now();
         let id = if let Some(id) = id {
@@ -89,11 +92,12 @@ impl Vault {
             profile.updated_at = now;
             profile.label = identity.label;
             profile.plan = identity.plan;
+            profile.info = info;
             id
         } else {
             let id = Uuid::new_v4();
             next.profiles.push(Profile {
-                id, provider: provider.id(), name, label: identity.label, plan: identity.plan,
+                id, provider: provider.id(), name, label: identity.label, plan: identity.plan, info,
                 created_at: now, updated_at: now, last_used: None,
             });
             id
@@ -155,6 +159,7 @@ impl Vault {
                     current.updated_at = Utc::now();
                     current.label = live_identity.label;
                     current.plan = live_identity.plan;
+                    current.info = profile_info(&live);
                     if active == id {
                         destination = live;
                     }

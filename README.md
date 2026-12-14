@@ -34,3 +34,9 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 - **Sao lưu, ghi nguyên tử & hoàn tác**: mọi thao tác ghi đều tạo bản sao lưu có dấu thời gian (giữ tối đa 10 bản mỗi công cụ), ghi file tạm rồi thay thế nguyên tử (`MoveFileExW`), và tự hoàn tác nếu có bước nào lỗi.
 - **Không hiển thị / không ghi log token**: kiểm tra quota chỉ gọi HTTPS GET chỉ đọc tới endpoint chính chủ (`chatgpt.com`, `api.anthropic.com`) hoặc chạy `agy usage --json`, tuyệt đối không làm mới/xoay vòng token.
 - **Lưu ý bảo mật**: dữ liệu hồ sơ vẫn phụ thuộc vào quyền truy cập tài khoản Windows của bạn; không chia sẻ thư mục `%APPDATA%\AISwitching\`.
+
+## Tr?ng th?i SPEC v2
+
+- L?u t?i kho?n hi?n t?i t? ??t t?n theo email khi c? v? h?i c?p nh?t n?u tr?ng; th?ng tin h? s? ???c tr?ch xu?t t? d? li?u ??ng nh?p.
+- C?c t?nh n?ng c?n l?i c?a SPEC v2 (endpoint, l?ch ki?m tra quota, khay h? th?ng, ??ng nh?p c?ch ly v? c?c c?i ti?n b? sung) ch?a ho?n th?nh.
+- T? chuy?n khi h?t quota l? ? t??ng t??ng lai, hi?n kh?ng ???c h? tr?.

@@ -108,7 +108,6 @@ enum Modal {
     SaveCurrent {
         provider: ProviderId,
         snapshot: Snapshot,
-        name: String,
         duplicate: Option<(Uuid, String)>,
     },
     Rename {
@@ -308,9 +307,7 @@ impl App {
             }
         };
         let identity = provider.identity(&live);
-        let suggested_name = identity
-            .label
-            .clone()
+        let suggested_name = providers::profile_info(&live).email.or_else(|| identity.label.clone())
             .unwrap_or_else(|| format!("{} mới", provider.display_name()));
 
         let duplicate = match self.vault.duplicate(provider, &live) {
@@ -321,13 +318,28 @@ impl App {
                 .find(|p| p.id == dup_id)
                 .map(|p| (dup_id, p.name.clone())),
             Ok(None) => None,
-            Err(_) => None,
+            Err(err) => {
+                self.set_notice(NoticeKind::Error, format!("Kh?ng th? ki?m tra h? s? tr?ng: {err:#}"));
+                return;
+            }
         };
 
+        if duplicate.is_none() {
+            let result = match pid {
+                ProviderId::Codex => self.vault.save(&self.codex, None, &suggested_name, live),
+                ProviderId::Claude => self.vault.save(&self.claude, None, &suggested_name, live),
+                ProviderId::Agy => self.vault.save(&self.agy, None, &suggested_name, live),
+            };
+            self.refresh_provider_status(pid);
+            match result {
+                Ok(_) => self.set_notice(NoticeKind::Success, format!("?? l?u h? s? \"{suggested_name}\".")),
+                Err(err) => self.set_notice(NoticeKind::Error, format!("L?u h? s? th?t b?i: {err:#}")),
+            }
+            return;
+        }
         self.modal = Some(Modal::SaveCurrent {
             provider: pid,
             snapshot: live,
-            name: suggested_name,
             duplicate,
         });
     }
@@ -890,7 +902,6 @@ impl App {
                 Modal::SaveCurrent {
                     provider,
                     snapshot,
-                    name,
                     duplicate,
                 } => {
                     egui::Window::new("Lưu tài khoản hiện tại")
@@ -900,40 +911,16 @@ impl App {
                         .show(ctx, |ui| {
                             ui.set_min_width(380.0);
                             if let Some((dup_id, dup_name)) = duplicate.as_ref() {
-                                ui.colored_label(
-                                    Color32::from_rgb(245, 200, 90),
-                                    format!("Tài khoản này đã được lưu dưới tên \"{dup_name}\"."),
-                                );
-                                ui.add_space(6.0);
+                                ui.label(format!("C?p nh?t h? s? c? s?n \"{dup_name}\"?"));
                                 ui.horizontal(|ui| {
-                                    if ui.button(format!("Ghi đè \"{dup_name}\"")).clicked() {
-                                        action_save = Some((
-                                            *provider,
-                                            Some(*dup_id),
-                                            dup_name.clone(),
-                                            snapshot.clone(),
-                                        ));
+                                    if ui.button("C?p nh?t").clicked() {
+                                        action_save = Some((*provider, Some(*dup_id), dup_name.clone(), snapshot.clone()));
                                         close_modal = true;
                                     }
+                                    if ui.button("Hu?").clicked() { close_modal = true; }
                                 });
-                                ui.separator();
-                                ui.label("Hoặc lưu thành hồ sơ mới:");
                             }
 
-                            ui.horizontal(|ui| {
-                                ui.label("Tên hồ sơ:");
-                                ui.text_edit_singleline(name);
-                            });
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Lưu mới").clicked() {
-                                    action_save = Some((*provider, None, name.clone(), snapshot.clone()));
-                                    close_modal = true;
-                                }
-                                if ui.button("Huỷ").clicked() {
-                                    close_modal = true;
-                                }
-                            });
                         });
                 }
                 Modal::Rename { id, name } => {
