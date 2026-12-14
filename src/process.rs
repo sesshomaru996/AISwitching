@@ -135,12 +135,43 @@ pub fn should_warn_before_switch(running: &[String]) -> bool {
     !running.is_empty()
 }
 
+pub fn should_warn_before_switch_with_sessions(
+    running_procs: &[String],
+    running_sessions: &[String],
+) -> bool {
+    should_warn_before_switch(running_procs) || !running_sessions.is_empty()
+}
+
 pub fn format_running_warning(provider: ProviderId, running: &[String]) -> String {
     format!(
         "{} đang chạy ({}). Chuyển tài khoản lúc này có thể cần khởi động lại phiên đang chạy; tiếp tục chuyển?",
         provider.display_name(),
         running.join(", ")
     )
+}
+
+pub fn format_running_warning_with_sessions(
+    provider: ProviderId,
+    running_procs: &[String],
+    running_sessions: &[String],
+) -> String {
+    match (running_procs.is_empty(), running_sessions.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format_running_warning(provider, running_procs),
+        (true, false) => format!(
+            "{} có {} phiên đang hoạt động ({}). Chuyển tài khoản lúc này có thể làm gián đoạn hoặc cần khởi động lại phiên; tiếp tục chuyển?",
+            provider.display_name(),
+            running_sessions.len(),
+            running_sessions.join(", ")
+        ),
+        (false, false) => format!(
+            "{} đang chạy tiến trình ({}) và có {} phiên đang hoạt động ({}). Chuyển tài khoản lúc này có thể cần khởi động lại phiên đang chạy; tiếp tục chuyển?",
+            provider.display_name(),
+            running_procs.join(", "),
+            running_sessions.len(),
+            running_sessions.join(", ")
+        ),
+    }
 }
 
 pub(crate) fn matches_node_claude_cmdline(cmdline: &str) -> bool {
@@ -188,5 +219,22 @@ mod tests {
         let msg = format_running_warning(ProviderId::Codex, &procs);
         assert!(msg.contains("Codex"));
         assert!(msg.contains("codex.exe"));
+    }
+
+    #[test]
+    fn warns_when_running_sessions_exist_before_switch() {
+        assert!(!should_warn_before_switch_with_sessions(&[], &[]));
+        let sessions = vec!["Refactor parser".to_owned()];
+        assert!(should_warn_before_switch_with_sessions(&[], &sessions));
+        let msg_only_sessions =
+            format_running_warning_with_sessions(ProviderId::Claude, &[], &sessions);
+        assert!(msg_only_sessions.contains("Claude Code"));
+        assert!(msg_only_sessions.contains("1 phiên đang hoạt động"));
+        assert!(msg_only_sessions.contains("Refactor parser"));
+
+        let procs = vec!["claude.exe".to_owned()];
+        let msg_both = format_running_warning_with_sessions(ProviderId::Claude, &procs, &sessions);
+        assert!(msg_both.contains("claude.exe"));
+        assert!(msg_both.contains("Refactor parser"));
     }
 }

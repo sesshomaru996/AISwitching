@@ -29,6 +29,7 @@ pub struct AppSettings {
     pub minimize_to_tray_on_close: bool,
     pub start_minimized_to_tray: bool,
     pub launch_on_startup: bool,
+    pub session_notifications_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -42,6 +43,7 @@ impl Default for AppSettings {
             minimize_to_tray_on_close: true,
             start_minimized_to_tray: false,
             launch_on_startup: false,
+            session_notifications_enabled: true,
         }
     }
 }
@@ -91,6 +93,7 @@ mod tests {
         assert!(s.minimize_to_tray_on_close);
         assert!(!s.start_minimized_to_tray);
         assert!(!s.launch_on_startup);
+        assert!(s.session_notifications_enabled);
     }
 
     #[test]
@@ -105,6 +108,7 @@ mod tests {
             minimize_to_tray_on_close: false,
             start_minimized_to_tray: true,
             launch_on_startup: true,
+            session_notifications_enabled: false,
         };
         save_settings(&dir.0, &raw).unwrap();
         let loaded = load_settings(&dir.0).unwrap();
@@ -116,6 +120,7 @@ mod tests {
         assert!(!loaded.minimize_to_tray_on_close);
         assert!(loaded.start_minimized_to_tray);
         assert!(loaded.launch_on_startup);
+        assert!(!loaded.session_notifications_enabled);
     }
 
     #[test]

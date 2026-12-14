@@ -33,9 +33,16 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 6. Bấm **Kiểm tra quota** (hoặc **Kiểm tra tất cả**) để xem hạn mức còn lại theo yêu cầu.
    - Với **agy**: chỉ kiểm tra trực tiếp cho tài khoản đang đăng nhập (`agy usage --json`).
 7. Bấm **Nhật ký** ở thanh trạng thái dưới cùng để xem 200 dòng log gần nhất (mọi token/JWT/API key đều được che tự động) hoặc bấm **Mở thư mục backup**.
-8. Mở trang **Cài đặt** ở thanh bên trái để cấu hình:
+8. Mở tab **Phiên** ở thanh bên trái để theo dõi các phiên chạy của Codex, Claude Code và agy:
+   - Danh sách phiên tự làm mới mỗi **3 giây** trên worker thread (chỉ mở tệp log ở chế độ đọc chia sẻ, đọc tối đa 2 MB cuối cho tệp lớn, chịu lỗi dòng hỏng, che toàn bộ token/API key/Bearer/`sk-...`/JWT trước khi hiển thị).
+   - Phát hiện trạng thái **Đang chạy** / **Tạm nghỉ** / **Đã kết thúc** từ lock/PID tiến trình ẩn cửa sổ và thời gian sửa đổi log (trong 2 phút = Đang chạy, trong 30 phút = Tạm nghỉ); tự gắn tên hồ sơ tài khoản dựa trên lịch sử chuyển trong kho.
+   - Xem thống kê tổng phiên và token đã dùng (theo công cụ và theo hồ sơ) ở đầu tab; lọc theo từ khoá, công cụ, trạng thái.
+   - Chọn một phiên để xem dòng thời gian bên phải (phân màu theo loại sự kiện, gập sẵn **Suy luận** và **Kết quả công cụ**, tự cuộn xuống cuối khi đang chạy kèm nút **Dừng cuộn**), cùng các nút **Mở thư mục dự án**, **Sao chép lệnh tiếp tục** (`codex resume <id>` / `claude --resume <id>`), và **Xuất Markdown** (che bí mật).
+   - Với **agy**: đọc đầy đủ qua `transcript.jsonl` khi có; các phiên cũ/chỉ có `.db` Protobuf hiển thị phần trạng thái/metadata và ghi rõ `"agy: chỉ xem được trạng thái/nhật ký"`.
+   - Nhận thông báo qua khay hệ thống khi phiên **Đang chạy** chuyển sang **Đã kết thúc** hoặc nghi treo (log không đổi quá 10 phút); cảnh báo trước khi chuyển tài khoản nếu công cụ đang có phiên chạy.
+9. Mở trang **Cài đặt** ở thanh bên trái để cấu hình:
    - **Tự kiểm tra quota** (mặc định tắt), chu kỳ **5 / 15 / 30 / 60 phút** (mặc định 15), phạm vi **Chỉ kiểm tra tài khoản đang dùng** / **Tất cả hồ sơ OAuth**, và **Cảnh báo khi còn dưới X%** (mặc định 15%).
-   - **Đóng cửa sổ = thu xuống khay** (mặc định bật), **Khởi động thu nhỏ trong khay** (mặc định tắt) và **Chạy cùng Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, mặc định tắt).
+   - **Đóng cửa sổ = thu xuống khay** (mặc định bật), **Khởi động thu nhỏ trong khay** (mặc định tắt), **Chạy cùng Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, mặc định tắt), và **Thông báo khay hệ thống khi phiên kết thúc hoặc nghi treo (>10 phút)** (mặc định bật).
    - **Xuất / Nhập kho mã hoá**: xuất toàn bộ hồ sơ ra tệp `.aiswitch` mã hoá bằng **AES-256-GCM + PBKDF2-HMAC-SHA256** với mật khẩu để chuyển sang máy khác.
    - Mọi cài đặt được lưu tại `%APPDATA%\AISwitching\settings.json`.
 
@@ -56,3 +63,16 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 - **V2-5 (Xong):** Khay hệ thống Win32 (thu xuống khay khi đóng, menu chuyển nhanh từng công cụ có dấu kiểm & thông báo balloon, dòng quota 5h cập nhật gần nhất, tooltip tài khoản đang dùng, single-instance đưa cửa sổ hiện có lên trước, tùy chọn khởi động thu nhỏ và chạy cùng Windows).
 - **V2-6 (Xong):** Thông báo balloon khi chuyển xong hoặc quota thấp; xuất/nhập kho mã hoá AES-256-GCM + PBKDF2-HMAC-SHA256; cảnh báo tiến trình đang chạy kèm **Chuyển vẫn tiếp tục**; ghi chú + nhãn màu; tìm kiếm/lọc/sắp xếp; bảng nhật ký 200 dòng che token và nút **Mở thư mục backup**.
 - Tự chuyển khi hết quota là ý tưởng tương lai, hiện không được hỗ trợ.
+
+## Trạng thái SPEC v3
+
+- **V3-1 (Xong):** Module `src/sessions/{mod,codex,claude,agy,process}.rs` parse thuần JSONL/registry/history về `SessionEvent` & `SessionSummary` (chịu lỗi dòng hỏng, đọc 2 MB cuối cho file lớn, mở chế độ đọc chia sẻ không giữ khóa).
+- **V3-2 (Xong):** Phát hiện phiên đang chạy qua ToolHelp/Win32 ẩn cửa sổ + lock file + ngưỡng mtime log (<=2 phút `Running`, <=30 phút `Idle`).
+- **V3-3 (Xong):** Hàm `redact()` che token, API key, Bearer, `Basic`, `sk-...`, JWT trước khi hiển thị và xuất Markdown.
+- **V3-4 (Xong):** Bảng lịch sử chuyển tài khoản (`switch_history` trong `profiles.json`) tự ghi khi chuyển/kích hoạt và gắn tên hồ sơ theo mốc thời gian phiên.
+- **V3-5 (Xong):** Tab **Phiên** tiếng Việt: danh sách tự làm mới 3 giây trên worker thread, tìm kiếm & lọc, dòng thời gian phân màu theo loại, gập thinking/tool output, tự cuộn + nút **Dừng cuộn**, nút **Mở thư mục dự án**, **Sao chép lệnh tiếp tục**, **Xuất Markdown**.
+- **V3-6 (Xong):** Thống kê tổng số phiên và token đã dùng theo công cụ và theo hồ sơ ở đầu tab **Phiên**.
+- **V3-7 (Xong):** Thông báo khay hệ thống khi phiên `Running` chuyển sang `Finished` hoặc log không đổi quá 10 phút (nghi treo), kèm tùy chọn bật/tắt trong **Cài đặt**.
+- **V3-8 (Xong):** Cảnh báo trước khi chuyển tài khoản kết hợp cả tiến trình đang chạy và phiên `Running` hiện có.
+- **V3-9 (Xong):** Hỗ trợ `agy` đọc đầy đủ qua `transcript.jsonl` và fallback metadata khi thiếu transcript với nhãn `"agy: chỉ xem được trạng thái/nhật ký"`.
+- **V3-10 (Xong):** Cập nhật `README.md` và bổ sung mục `SPEC v3` vào `SPEC.md`.

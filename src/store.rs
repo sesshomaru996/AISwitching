@@ -129,10 +129,23 @@ pub struct ProfileFilter {
     pub sort: ProfileSort,
 }
 
+const MAX_SWITCH_HISTORY: usize = 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchHistoryEntry {
+    pub provider: ProviderId,
+    pub profile_id: Uuid,
+    pub from: DateTime<Utc>,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Index {
     profiles: Vec<Profile>,
     active: BTreeMap<ProviderId, Uuid>,
+    #[serde(default)]
+    switch_history: Vec<SwitchHistoryEntry>,
 }
 
 pub struct Vault {
@@ -158,6 +171,10 @@ impl Vault {
 
     pub fn active(&self, provider: ProviderId) -> Option<Uuid> {
         self.index.active.get(&provider).copied()
+    }
+
+    pub fn switch_history(&self) -> &[SwitchHistoryEntry] {
+        &self.index.switch_history
     }
 
     pub fn backup_root(&self) -> PathBuf {
@@ -203,6 +220,7 @@ impl Vault {
             .and_then(|eid| self.profile(eid).ok())
             .map(|p| (p.note.clone(), p.color_tag))
             .unwrap_or((None, ColorTag::None));
+        let mut saved_name = name.clone();
         let id = if let Some(id) = id {
             let profile = next.profiles.iter_mut().find(|p| p.id == id && p.provider == provider.id())
                 .context("Không tìm thấy hồ sơ của công cụ này")?;
@@ -211,6 +229,7 @@ impl Vault {
             profile.label = identity.label;
             profile.plan = identity.plan;
             profile.info = info;
+            saved_name = profile.name.clone();
             id
         } else {
             let id = Uuid::new_v4();
@@ -221,7 +240,13 @@ impl Vault {
             });
             id
         };
-        if id_was_live { next.active.insert(provider.id(), id); }
+        if id_was_live {
+            let changed = next.active.get(&provider.id()).copied() != Some(id);
+            next.active.insert(provider.id(), id);
+            if changed {
+                push_switch_history(&mut next.switch_history, provider.id(), id, saved_name, now);
+            }
+        }
         let mut tx = Transaction::default();
         self.stage_snapshot(&mut tx, id, &live)?;
         self.finish(provider.id(), next, tx)?;
@@ -400,9 +425,13 @@ impl Vault {
             }
         }
         provider.apply(&destination, &mut tx)?;
-        next.profiles.iter_mut().find(|p| p.id == id)
-            .ok_or_else(|| anyhow!("Không tìm thấy hồ sơ đích"))?.last_used = Some(Utc::now());
+        let now = Utc::now();
+        let target_profile = next.profiles.iter_mut().find(|p| p.id == id)
+            .ok_or_else(|| anyhow!("Không tìm thấy hồ sơ đích"))?;
+        target_profile.last_used = Some(now);
+        let target_name = target_profile.name.clone();
         next.active.insert(provider.id(), id);
+        push_switch_history(&mut next.switch_history, provider.id(), id, target_name, now);
         self.finish(provider.id(), next, tx)
     }
 
@@ -454,6 +483,56 @@ fn clean_name(name: &str) -> Result<String> {
 
 fn clean_note(note: Option<String>) -> Option<String> {
     note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn push_switch_history(
+    history: &mut Vec<SwitchHistoryEntry>,
+    provider: ProviderId,
+    profile_id: Uuid,
+    profile_name: String,
+    from: DateTime<Utc>,
+) {
+    history.push(SwitchHistoryEntry {
+        provider,
+        profile_id,
+        from,
+        profile_name: Some(profile_name),
+    });
+    if history.len() > MAX_SWITCH_HISTORY {
+        let excess = history.len() - MAX_SWITCH_HISTORY;
+        history.drain(0..excess);
+    }
+}
+
+/// Resolves which profile was active for `provider` at `session_time` using switch history.
+pub fn resolve_account_for_time(
+    provider: ProviderId,
+    session_time: Option<DateTime<Utc>>,
+    history: &[SwitchHistoryEntry],
+    profiles: &[Profile],
+) -> Option<String> {
+    let ts = session_time?;
+    let mut best: Option<(usize, &SwitchHistoryEntry)> = None;
+    for (idx, entry) in history.iter().enumerate() {
+        if entry.provider != provider || entry.from > ts {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_idx, best_entry)) => {
+                entry.from > best_entry.from || (entry.from == best_entry.from && idx > best_idx)
+            }
+        };
+        if replace {
+            best = Some((idx, entry));
+        }
+    }
+    let (_, chosen) = best?;
+    profiles
+        .iter()
+        .find(|p| p.id == chosen.profile_id)
+        .map(|p| p.name.clone())
+        .or_else(|| chosen.profile_name.clone())
 }
 
 pub fn quota_remaining_score(report: Option<&QuotaReport>) -> Option<f32> {
@@ -823,6 +902,104 @@ mod tests {
         assert_eq!(
             sorted_quota.iter().map(|p| p.id).collect::<Vec<_>>(),
             vec![p1.id, p2.id, p3.id]
+        );
+    }
+
+    #[test]
+    fn records_switch_history_and_resolves_account_by_timestamp() {
+        let vault_dir = TestDir::new();
+        let codex_dir = TestDir::new();
+        let codex = Codex(codex_dir.0.clone());
+        let auth_a = codex_chatgpt_json("eyJlbWFpbCI6InVzZXItYUBleGFtcGxlLmNvbSJ9", "ref-a", "acc-a");
+        let auth_b = codex_chatgpt_json("eyJlbWFpbCI6InVzZXItYkBleGFtcGxlLmNvbSJ9", "ref-b", "acc-b");
+
+        let mut vault = Vault::load(vault_dir.0.clone()).unwrap();
+        std::fs::write(codex_dir.0.join("auth.json"), &auth_a).unwrap();
+        let id_a = vault.save(&codex, None, "Tài khoản A", codex.capture().unwrap()).unwrap();
+
+        std::fs::write(codex_dir.0.join("auth.json"), &auth_b).unwrap();
+        let id_b = vault.save(&codex, None, "Tài khoản B", codex.capture().unwrap()).unwrap();
+
+        vault.switch(&codex, id_a).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        vault.switch(&codex, id_b).unwrap();
+
+        let reloaded = Vault::load(vault_dir.0.clone()).unwrap();
+        let codex_history: Vec<&SwitchHistoryEntry> = reloaded
+            .switch_history()
+            .iter()
+            .filter(|h| h.provider == ProviderId::Codex)
+            .collect();
+        assert!(codex_history.len() >= 3);
+
+        // Synthetic timeline test for pure interval resolution
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = t0 + chrono::Duration::minutes(10);
+        let t2 = t0 + chrono::Duration::minutes(30);
+        let history = vec![
+            SwitchHistoryEntry {
+                provider: ProviderId::Codex,
+                profile_id: id_a,
+                from: t1,
+                profile_name: Some("Tài khoản A".into()),
+            },
+            SwitchHistoryEntry {
+                provider: ProviderId::Codex,
+                profile_id: id_b,
+                from: t2,
+                profile_name: Some("Tài khoản B".into()),
+            },
+        ];
+
+        assert_eq!(
+            resolve_account_for_time(ProviderId::Codex, Some(t0), &history, reloaded.profiles()),
+            None
+        );
+        assert_eq!(
+            resolve_account_for_time(
+                ProviderId::Codex,
+                Some(t1 + chrono::Duration::minutes(5)),
+                &history,
+                reloaded.profiles(),
+            )
+            .as_deref(),
+            Some("Tài khoản A")
+        );
+        assert_eq!(
+            resolve_account_for_time(
+                ProviderId::Codex,
+                Some(t2 + chrono::Duration::minutes(1)),
+                &history,
+                reloaded.profiles(),
+            )
+            .as_deref(),
+            Some("Tài khoản B")
+        );
+
+        // Renaming B reflects in resolved account; deleting A falls back to recorded profile_name
+        let mut mut_vault = reloaded;
+        mut_vault.update_metadata(id_b, "B Đổi Tên", None, ColorTag::None).unwrap();
+        mut_vault.delete(id_a).unwrap();
+
+        assert_eq!(
+            resolve_account_for_time(
+                ProviderId::Codex,
+                Some(t2 + chrono::Duration::minutes(1)),
+                &history,
+                mut_vault.profiles(),
+            )
+            .as_deref(),
+            Some("B Đổi Tên")
+        );
+        assert_eq!(
+            resolve_account_for_time(
+                ProviderId::Codex,
+                Some(t1 + chrono::Duration::minutes(2)),
+                &history,
+                mut_vault.profiles(),
+            )
+            .as_deref(),
+            Some("Tài khoản A")
         );
     }
 }

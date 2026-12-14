@@ -10,6 +10,7 @@ mod process;
 mod providers;
 mod quota;
 mod scheduler;
+mod sessions;
 mod settings;
 mod store;
 mod tray;
@@ -23,6 +24,10 @@ use crate::{
     providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
     quota::{QuotaReport, QuotaState, QuotaWindow},
     scheduler::SchedulerState,
+    sessions::{
+        EventKind, SessionEvent, SessionMonitor, SessionScanPaths, SessionStats, SessionStatus,
+        SessionSummary,
+    },
     settings::{ALLOWED_INTERVALS, AppSettings, QuotaCheckScope},
     store::{ALL_COLOR_TAGS, ColorTag, Profile, ProfileFilter, ProfileSort, Vault},
     tray::{TrayAction, TrayHandle, TrayModel},
@@ -113,6 +118,7 @@ impl AppPaths {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Provider(ProviderId),
+    Sessions,
     Settings,
 }
 
@@ -142,6 +148,25 @@ struct PreSwitchCheckResult {
     profile_id: Uuid,
     profile_name: String,
     running_procs: Vec<String>,
+    running_sessions: Vec<String>,
+}
+
+enum SessionWorkerCmd {
+    RefreshNow,
+    Select(Option<(ProviderId, String)>),
+    Shutdown,
+}
+
+#[derive(Default)]
+struct SessionWorkerState {
+    sessions: Vec<SessionSummary>,
+    stats: SessionStats,
+    selected_key: Option<(ProviderId, String)>,
+    selected_events: Vec<SessionEvent>,
+    selected_truncated: bool,
+    selected_loaded_sig: Option<(Option<PathBuf>, u64, Option<DateTime<Utc>>)>,
+    last_refreshed: Option<DateTime<Utc>>,
+    event_error: Option<String>,
 }
 
 enum Modal {
@@ -173,6 +198,7 @@ enum Modal {
         profile_id: Uuid,
         profile_name: String,
         running_procs: Vec<String>,
+        running_sessions: Vec<String>,
     },
     AddAccount {
         provider: ProviderId,
@@ -414,6 +440,9 @@ struct App {
     tray: Arc<Mutex<Option<TrayHandle>>>,
     cmd_tx: Sender<ControllerCmd>,
     controller_thread: Option<std::thread::JoinHandle<()>>,
+    sessions_state: Arc<Mutex<SessionWorkerState>>,
+    sessions_tx: Sender<SessionWorkerCmd>,
+    sessions_thread: Option<std::thread::JoinHandle<()>>,
     main_hwnd: Arc<AtomicIsize>,
     allow_exit: Arc<AtomicBool>,
     hwnd_captured: bool,
@@ -421,6 +450,10 @@ struct App {
     page: ActivePage,
     modal: Option<Modal>,
     filter: ProfileFilter,
+    session_query: String,
+    session_tool_filter: Option<ProviderId>,
+    session_status_filter: Option<SessionStatus>,
+    session_auto_scroll: bool,
     show_log_panel: bool,
     login_session: Option<LoginSession>,
     login_handled: bool,
@@ -432,6 +465,12 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, initial_size: [f32; 2]) -> Self {
         configure_fonts_and_theme(&cc.egui_ctx);
+
+        let scan_paths = SessionScanPaths {
+            codex_home: paths.codex_home.clone(),
+            claude_config: paths.claude_config.clone(),
+            gemini_dir: paths.gemini_dir.clone(),
+        };
 
         let core = Arc::new(Mutex::new(AppCore::new(paths)));
         let initial_model = core.lock().unwrap().tray_model();
@@ -467,11 +506,34 @@ impl App {
             })
             .ok();
 
+        let sessions_state = Arc::new(Mutex::new(SessionWorkerState::default()));
+        let (sessions_tx, sessions_rx) = mpsc::channel::<SessionWorkerCmd>();
+        let sessions_core = Arc::clone(&core);
+        let sessions_tray = Arc::clone(&tray);
+        let sessions_state_bg = Arc::clone(&sessions_state);
+        let sessions_ctx = cc.egui_ctx.clone();
+        let sessions_thread = std::thread::Builder::new()
+            .name("aiswitching-sessions".to_owned())
+            .spawn(move || {
+                run_session_worker(
+                    scan_paths,
+                    sessions_core,
+                    sessions_tray,
+                    sessions_state_bg,
+                    sessions_ctx,
+                    sessions_rx,
+                );
+            })
+            .ok();
+
         Self {
             core,
             tray,
             cmd_tx,
             controller_thread,
+            sessions_state,
+            sessions_tx,
+            sessions_thread,
             main_hwnd,
             allow_exit,
             hwnd_captured: false,
@@ -479,6 +541,10 @@ impl App {
             page: ActivePage::Provider(ProviderId::Codex),
             modal: None,
             filter: ProfileFilter::default(),
+            session_query: String::new(),
+            session_tool_filter: None,
+            session_status_filter: None,
+            session_auto_scroll: true,
             show_log_panel: false,
             login_session: None,
             login_handled: false,
@@ -598,16 +664,35 @@ impl App {
             name
         };
 
+        let running_sessions: Vec<String> = self
+            .sessions_state
+            .lock()
+            .map(|st| {
+                st.sessions
+                    .iter()
+                    .filter(|s| s.tool == pid && s.status == SessionStatus::Running)
+                    .map(|s| s.title.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let (tx, rx) = mpsc::channel();
         self.pre_switch_rx = Some(rx);
         let ctx_bg = ctx.clone();
         std::thread::spawn(move || {
-            let running_procs = process::running_for(pid);
+            let mut running_procs = process::running_for(pid);
+            let snapshot = sessions::process::scan_processes();
+            for label in snapshot.labels_for(pid) {
+                if !running_procs.contains(&label) {
+                    running_procs.push(label);
+                }
+            }
             let _ = tx.send(PreSwitchCheckResult {
                 provider: pid,
                 profile_id: id,
                 profile_name,
                 running_procs,
+                running_sessions,
             });
             ctx_bg.request_repaint();
         });
@@ -659,8 +744,15 @@ impl App {
         if let Some(rx) = &self.pre_switch_rx {
             if let Ok(res) = rx.try_recv() {
                 self.pre_switch_rx = None;
-                if process::should_warn_before_switch(&res.running_procs) {
-                    let warn_msg = process::format_running_warning(res.provider, &res.running_procs);
+                if process::should_warn_before_switch_with_sessions(
+                    &res.running_procs,
+                    &res.running_sessions,
+                ) {
+                    let warn_msg = process::format_running_warning_with_sessions(
+                        res.provider,
+                        &res.running_procs,
+                        &res.running_sessions,
+                    );
                     {
                         let mut core = self.core.lock().unwrap();
                         core.running_procs
@@ -672,6 +764,7 @@ impl App {
                         profile_id: res.profile_id,
                         profile_name: res.profile_name,
                         running_procs: res.running_procs,
+                        running_sessions: res.running_sessions,
                     });
                 } else {
                     self.perform_switch_profile(res.provider, res.profile_id, ctx);
@@ -961,6 +1054,8 @@ impl eframe::App for App {
                 }
 
                 ui.add_space(4.0);
+                self.render_sessions_nav_button(ui);
+                ui.add_space(6.0);
                 self.render_settings_nav_button(ui);
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT).with_cross_justify(true), |ui| {
@@ -991,6 +1086,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| match self.page {
                 ActivePage::Provider(pid) => self.render_main_panel(ui, ctx, pid),
+                ActivePage::Sessions => self.render_sessions_panel(ui, ctx),
                 ActivePage::Settings => self.render_settings_panel(ui),
             });
 
@@ -1009,6 +1105,10 @@ impl eframe::App for App {
                 let vault_root = self.core.lock().unwrap().vault_root.clone();
                 let _ = store::write_window_size(&vault_root, size);
             }
+        }
+        let _ = self.sessions_tx.send(SessionWorkerCmd::Shutdown);
+        if let Some(handle) = self.sessions_thread.take() {
+            let _ = handle.join();
         }
         let _ = self.cmd_tx.send(ControllerCmd::Shutdown);
         if let Some(handle) = self.controller_thread.take() {
@@ -1118,6 +1218,59 @@ impl App {
 
         if resp.clicked() {
             self.page = ActivePage::Provider(pid);
+        }
+    }
+
+    fn render_sessions_nav_button(&mut self, ui: &mut egui::Ui) {
+        let selected = self.page == ActivePage::Sessions;
+        let (running_count, total_count) = self
+            .sessions_state
+            .lock()
+            .map(|st| (st.stats.running_sessions, st.stats.total_sessions))
+            .unwrap_or((0, 0));
+
+        let badge_text = if running_count > 0 {
+            format!("{running_count} đang chạy")
+        } else {
+            format!("{total_count} phiên")
+        };
+
+        let bg = if selected {
+            Color32::from_rgb(35, 44, 62)
+        } else {
+            Color32::from_rgb(28, 31, 39)
+        };
+        let border = if selected {
+            Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
+        };
+
+        let resp = egui::Frame::NONE
+            .fill(bg)
+            .stroke(border)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Phiên").size(14.5).strong().color(Color32::WHITE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let color = if running_count > 0 {
+                            Color32::from_rgb(125, 232, 170)
+                        } else {
+                            Color32::from_rgb(155, 175, 205)
+                        };
+                        ui.label(RichText::new(badge_text).size(11.0).color(color));
+                    });
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+
+        if resp.clicked() {
+            self.page = ActivePage::Sessions;
+            let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
         }
     }
 
@@ -1313,9 +1466,32 @@ impl App {
             }
         }
 
-        // Non-blocking running process warning banner
-        if !running_procs.is_empty() {
+        // Non-blocking running process / session warning banner
+        let running_session_count = self
+            .sessions_state
+            .lock()
+            .map(|st| {
+                st.sessions
+                    .iter()
+                    .filter(|s| s.tool == pid && s.status == SessionStatus::Running)
+                    .count()
+            })
+            .unwrap_or(0);
+        if !running_procs.is_empty() || running_session_count > 0 {
             ui.add_space(8.0);
+            let msg = match (running_procs.is_empty(), running_session_count) {
+                (false, 0) => format!(
+                    "⚠ Phát hiện tiến trình đang chạy ({}) — hãy khởi động lại phiên làm việc để áp dụng tài khoản mới.",
+                    running_procs.join(", ")
+                ),
+                (true, n) => format!(
+                    "⚠ Phát hiện {n} phiên đang chạy — chuyển tài khoản lúc này có thể cần khởi động lại phiên.",
+                ),
+                (false, n) => format!(
+                    "⚠ Phát hiện tiến trình ({}) và {n} phiên đang chạy — hãy khởi động lại phiên làm việc để áp dụng tài khoản mới.",
+                    running_procs.join(", ")
+                ),
+            };
             egui::Frame::NONE
                 .fill(Color32::from_rgb(52, 42, 22))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 140, 48)))
@@ -1324,12 +1500,9 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ Phát hiện tiến trình đang chạy ({}) — hãy khởi động lại phiên làm việc để áp dụng tài khoản mới.",
-                            running_procs.join(", ")
-                        ))
-                        .color(Color32::from_rgb(248, 220, 145))
-                        .size(12.0),
+                        RichText::new(msg)
+                            .color(Color32::from_rgb(248, 220, 145))
+                            .size(12.0),
                     );
                 });
         }
@@ -1589,6 +1762,602 @@ impl App {
         }
     }
 
+    fn render_sessions_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (
+            all_sessions,
+            stats,
+            selected_key,
+            selected_events,
+            selected_truncated,
+            last_refreshed,
+            event_error,
+        ) = {
+            let st = self.sessions_state.lock().unwrap();
+            (
+                st.sessions.clone(),
+                st.stats.clone(),
+                st.selected_key.clone(),
+                st.selected_events.clone(),
+                st.selected_truncated,
+                st.last_refreshed,
+                st.event_error.clone(),
+            )
+        };
+
+        // Header row
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Phiên làm việc")
+                    .size(22.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Làm mới ngay").clicked() {
+                    let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
+                }
+                let refresh_text = match last_refreshed {
+                    Some(ts) => format!(
+                        "Tự làm mới 3s · cập nhật {}",
+                        ts.with_timezone(&Local).format("%H:%M:%S")
+                    ),
+                    None => "Đang quét phiên...".to_owned(),
+                };
+                ui.label(
+                    RichText::new(refresh_text)
+                        .size(11.5)
+                        .color(Color32::from_rgb(142, 152, 170)),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        // Stats bar (Req 6)
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(24, 28, 36))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Tổng số phiên: {}", stats.total_sessions))
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    badge(
+                        ui,
+                        &format!("{} đang chạy", stats.running_sessions),
+                        Color32::from_rgb(28, 68, 48),
+                        Color32::from_rgb(125, 232, 170),
+                    );
+                    badge(
+                        ui,
+                        &format!("{} tạm nghỉ", stats.idle_sessions),
+                        Color32::from_rgb(66, 56, 26),
+                        Color32::from_rgb(245, 205, 100),
+                    );
+                    badge(
+                        ui,
+                        &format!("{} đã kết thúc", stats.finished_sessions),
+                        Color32::from_rgb(38, 43, 54),
+                        Color32::from_rgb(175, 184, 200),
+                    );
+                    if stats.total_tokens.effective_total() > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "· Tổng token: {}",
+                                sessions::format_token_count(stats.total_tokens.effective_total())
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(Color32::from_rgb(155, 200, 255)),
+                        );
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Token theo công cụ:")
+                            .size(11.5)
+                            .color(Color32::from_rgb(150, 160, 178)),
+                    );
+                    for pid in ALL_PROVIDERS {
+                        let tok = stats
+                            .tokens_by_tool
+                            .get(&pid)
+                            .map(|t| t.effective_total())
+                            .unwrap_or(0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                pid.display_name(),
+                                sessions::format_token_count(tok)
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(198, 208, 224)),
+                        );
+                    }
+                });
+
+                if !stats.tokens_by_account.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Token theo hồ sơ:")
+                                .size(11.5)
+                                .color(Color32::from_rgb(150, 160, 178)),
+                        );
+                        for (acct, usage) in &stats.tokens_by_account {
+                            badge(
+                                ui,
+                                &format!(
+                                    "{acct}: {}",
+                                    sessions::format_token_count(usage.effective_total())
+                                ),
+                                Color32::from_rgb(32, 38, 52),
+                                Color32::from_rgb(185, 210, 245),
+                            );
+                        }
+                    });
+                }
+            });
+
+        ui.add_space(8.0);
+
+        // Search & filters
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.session_query)
+                    .desired_width(220.0)
+                    .hint_text("Tìm dự án, tiêu đề, ID, tài khoản..."),
+            );
+            if !self.session_query.is_empty() && ui.button("×").clicked() {
+                self.session_query.clear();
+            }
+
+            let tool_text = self
+                .session_tool_filter
+                .map(|t| t.display_name())
+                .unwrap_or("Tất cả công cụ");
+            egui::ComboBox::from_id_salt("session_tool_filter")
+                .selected_text(tool_text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.session_tool_filter, None, "Tất cả công cụ");
+                    for pid in ALL_PROVIDERS {
+                        ui.selectable_value(
+                            &mut self.session_tool_filter,
+                            Some(pid),
+                            pid.display_name(),
+                        );
+                    }
+                });
+
+            let status_text = self
+                .session_status_filter
+                .map(|s| s.label())
+                .unwrap_or("Tất cả trạng thái");
+            egui::ComboBox::from_id_salt("session_status_filter")
+                .selected_text(status_text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.session_status_filter,
+                        None,
+                        "Tất cả trạng thái",
+                    );
+                    for st in [
+                        SessionStatus::Running,
+                        SessionStatus::Idle,
+                        SessionStatus::Finished,
+                    ] {
+                        ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
+                    }
+                });
+        });
+
+        ui.add_space(8.0);
+
+        let filtered: Vec<SessionSummary> = sessions::filter_sessions(
+            &all_sessions,
+            &self.session_query,
+            self.session_tool_filter,
+            self.session_status_filter,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+
+        let selected_summary = selected_key.as_ref().and_then(|(tool, id)| {
+            all_sessions
+                .iter()
+                .find(|s| s.tool == *tool && s.id == *id)
+                .cloned()
+        });
+
+        let mut next_selected: Option<(ProviderId, String)> = None;
+        let avail = ui.available_size();
+        let left_width = 335.0_f32.min((avail.x * 0.40).max(240.0));
+        let pane_height = avail.y.max(220.0);
+
+        ui.horizontal_top(|ui| {
+            // Left column: session list
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_width, pane_height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("session_list_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if filtered.is_empty() {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(24, 27, 34))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("Không tìm thấy phiên nào khớp bộ lọc.")
+                                                .size(12.5)
+                                                .color(Color32::from_rgb(160, 168, 184)),
+                                        );
+                                    });
+                                return;
+                            }
+
+                            for s in &filtered {
+                                let is_selected = selected_key
+                                    .as_ref()
+                                    .is_some_and(|(t, id)| *t == s.tool && *id == s.id);
+                                let bg = if is_selected {
+                                    Color32::from_rgb(35, 44, 62)
+                                } else {
+                                    Color32::from_rgb(24, 27, 35)
+                                };
+                                let border = if is_selected {
+                                    Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+                                } else {
+                                    Stroke::new(1.0_f32, Color32::from_rgb(43, 48, 60))
+                                };
+
+                                let resp = egui::Frame::NONE
+                                    .fill(bg)
+                                    .stroke(border)
+                                    .corner_radius(7.0)
+                                    .inner_margin(egui::Margin::same(9))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            badge(
+                                                ui,
+                                                s.tool.display_name(),
+                                                Color32::from_rgb(38, 48, 70),
+                                                Color32::from_rgb(172, 206, 255),
+                                            );
+                                            let (st_fill, st_fg) = status_badge_colors(s.status);
+                                            badge(ui, s.status.label(), st_fill, st_fg);
+                                            if s.tokens.effective_total() > 0 {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} tok",
+                                                                sessions::format_token_count(
+                                                                    s.tokens.effective_total()
+                                                                )
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(145, 165, 195)),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&s.title)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .truncate(),
+                                        );
+
+                                        let proj_text = s
+                                            .project_dir
+                                            .as_deref()
+                                            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+                                            .or(s.project_dir.as_deref())
+                                            .unwrap_or("(Chưa rõ thư mục)");
+                                        let proj_lbl = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("Dự án: {proj_text}"))
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(172, 182, 198)),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(full) = s.project_dir.as_deref() {
+                                            proj_lbl.on_hover_text(full);
+                                        }
+
+                                        let last_str = s
+                                            .last_activity
+                                            .map(format_local_short)
+                                            .unwrap_or_else(|| "?".to_owned());
+                                        let acct_str =
+                                            s.account_label.as_deref().unwrap_or("Chưa gắn hồ sơ");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{last_str} · {acct_str}"))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(132, 144, 164)),
+                                            )
+                                            .truncate(),
+                                        );
+
+                                        if s.partial_only {
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new("agy: chỉ xem được trạng thái/nhật ký")
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(240, 190, 85)),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+
+                                if resp.clicked() {
+                                    next_selected = Some((s.tool, s.id.clone()));
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                },
+            );
+
+            ui.add_space(10.0);
+
+            // Right column: session details + timeline
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width().max(260.0), pane_height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    let Some(summary) = selected_summary else {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(22, 25, 32))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::same(24))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Chọn một phiên ở danh sách bên trái để xem dòng thời gian.",
+                                        )
+                                        .size(13.5)
+                                        .color(Color32::from_rgb(162, 172, 190)),
+                                    );
+                                });
+                            });
+                        return;
+                    };
+
+                    // Detail header
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(23, 27, 35))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 50, 62)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                badge(
+                                    ui,
+                                    summary.tool.display_name(),
+                                    Color32::from_rgb(38, 48, 70),
+                                    Color32::from_rgb(172, 206, 255),
+                                );
+                                let (st_fill, st_fg) = status_badge_colors(summary.status);
+                                badge(ui, summary.status.label(), st_fill, st_fg);
+                                if let Some(model) = summary.model.as_deref() {
+                                    badge(
+                                        ui,
+                                        model,
+                                        Color32::from_rgb(38, 42, 54),
+                                        Color32::from_rgb(190, 200, 218),
+                                    );
+                                }
+                                if let Some(acct) = summary.account_label.as_deref() {
+                                    badge(
+                                        ui,
+                                        acct,
+                                        Color32::from_rgb(32, 54, 48),
+                                        Color32::from_rgb(155, 225, 190),
+                                    );
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&summary.title)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+
+                            let mut meta_parts = vec![format!("ID: {}", summary.id)];
+                            if let Some(dir) = summary.project_dir.as_deref() {
+                                meta_parts.push(format!("Dự án: {dir}"));
+                            }
+                            if summary.tokens.effective_total() > 0 {
+                                meta_parts.push(format!(
+                                    "Token: {} (vào {}, ra {})",
+                                    summary.tokens.effective_total(),
+                                    summary.tokens.input_tokens,
+                                    summary.tokens.output_tokens
+                                ));
+                            }
+                            ui.label(
+                                RichText::new(meta_parts.join(" · "))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(150, 160, 178)),
+                            );
+
+                            if summary.tool == ProviderId::Agy && summary.partial_only {
+                                ui.add_space(4.0);
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(54, 42, 22))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 140, 48)))
+                                    .corner_radius(5.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(
+                                                "agy: chỉ xem được trạng thái/nhật ký (phiên này không có transcript.jsonl văn bản thuần).",
+                                            )
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(248, 220, 145)),
+                                        );
+                                    });
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let has_dir = summary
+                                    .project_dir
+                                    .as_deref()
+                                    .is_some_and(|d| Path::new(d).exists());
+                                if ui
+                                    .add_enabled(has_dir, egui::Button::new("Mở thư mục dự án"))
+                                    .clicked()
+                                {
+                                    if let Some(dir) = summary.project_dir.as_deref() {
+                                        if let Err(err) = Command::new("explorer.exe").arg(dir).spawn() {
+                                            self.core.lock().unwrap().set_notice(
+                                                NoticeKind::Error,
+                                                format!("Không mở được thư mục: {err}"),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                let resume_cmd = sessions::resume_command(summary.tool, &summary.id);
+                                let resume_btn = ui.add_enabled(
+                                    resume_cmd.is_some(),
+                                    egui::Button::new("Sao chép lệnh tiếp tục"),
+                                );
+                                if resume_btn.clicked() {
+                                    if let Some(cmd) = resume_cmd {
+                                        ctx.copy_text(cmd.clone());
+                                        self.core.lock().unwrap().set_notice(
+                                            NoticeKind::Success,
+                                            format!("Đã sao chép lệnh: {cmd}"),
+                                        );
+                                    }
+                                } else if summary.tool == ProviderId::Agy {
+                                    resume_btn.on_hover_text("agy không hỗ trợ lệnh resume qua CLI");
+                                }
+
+                                if ui.button("Xuất Markdown").clicked() {
+                                    let default_name = format!(
+                                        "{}-{}.md",
+                                        summary.tool.slug(),
+                                        summary.id.chars().take(12).collect::<String>()
+                                    );
+                                    let owner = self.main_hwnd.load(Ordering::SeqCst);
+                                    if let Some(path) =
+                                        sessions::pick_markdown_export_path(owner, &default_name)
+                                    {
+                                        let md = sessions::export_session_markdown(
+                                            &summary,
+                                            &selected_events,
+                                        );
+                                        let mut core = self.core.lock().unwrap();
+                                        match fsutil::atomic_write(&path, md.as_bytes()) {
+                                            Ok(()) => core.set_notice(
+                                                NoticeKind::Success,
+                                                format!(
+                                                    "Đã xuất Markdown (đã che bí mật) tới {}",
+                                                    path.display()
+                                                ),
+                                            ),
+                                            Err(err) => core.set_notice(
+                                                NoticeKind::Error,
+                                                format!("Xuất Markdown thất bại: {err:#}"),
+                                            ),
+                                        }
+                                    }
+                                }
+
+                                let scroll_label = if self.session_auto_scroll {
+                                    "Dừng cuộn"
+                                } else {
+                                    "Tiếp tục cuộn"
+                                };
+                                if ui.button(scroll_label).clicked() {
+                                    self.session_auto_scroll = !self.session_auto_scroll;
+                                }
+                            });
+                        });
+
+                    if selected_truncated {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Đang hiển thị 2 MB cuối của tệp nhật ký lớn (đã che bí mật).")
+                                .size(11.0)
+                                .color(Color32::from_rgb(150, 165, 190)),
+                        );
+                    }
+                    if let Some(err) = event_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Lỗi đọc log: {err}"))
+                                .size(11.5)
+                                .color(Color32::from_rgb(245, 130, 130)),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    let stick_bottom =
+                        self.session_auto_scroll && summary.status == SessionStatus::Running;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("session_timeline_scroll", summary.tool, &summary.id))
+                        .stick_to_bottom(stick_bottom)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if selected_events.is_empty() {
+                                ui.label(
+                                    RichText::new("(Chưa có sự kiện nào trong đoạn nhật ký này)")
+                                        .size(12.5)
+                                        .color(Color32::from_rgb(135, 145, 162)),
+                                );
+                                return;
+                            }
+                            for (idx, ev) in selected_events.iter().enumerate() {
+                                render_session_timeline_event(ui, idx, ev);
+                                ui.add_space(5.0);
+                            }
+                        });
+                },
+            );
+        });
+
+        if let Some(key) = next_selected {
+            let _ = self.sessions_tx.send(SessionWorkerCmd::Select(Some(key)));
+        }
+    }
+
     fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
         let (mut settings, schedule_snapshot, loading_count) = {
             let core = self.core.lock().unwrap();
@@ -1754,6 +2523,11 @@ impl App {
                     );
                     ui.add_space(4.0);
                     ui.checkbox(&mut settings.launch_on_startup, "Chạy cùng Windows");
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut settings.session_notifications_enabled,
+                        "Thông báo khay hệ thống khi phiên kết thúc hoặc nghi treo (>10 phút)",
+                    );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
@@ -2094,6 +2868,7 @@ impl App {
                     profile_id,
                     profile_name,
                     running_procs,
+                    running_sessions,
                 } => {
                     egui::Window::new("Cảnh báo tiến trình đang chạy")
                         .collapsible(false)
@@ -2101,7 +2876,11 @@ impl App {
                         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                         .show(ctx, |ui| {
                             ui.set_min_width(400.0);
-                            ui.label(process::format_running_warning(*provider, running_procs));
+                            ui.label(process::format_running_warning_with_sessions(
+                                *provider,
+                                running_procs,
+                                running_sessions,
+                            ));
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("Hồ sơ đích: \"{profile_name}\""))
@@ -2894,6 +3673,236 @@ fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egu
         }
         ctx.request_repaint();
     });
+}
+
+fn run_session_worker(
+    scan_paths: SessionScanPaths,
+    core: Arc<Mutex<AppCore>>,
+    tray: Arc<Mutex<Option<TrayHandle>>>,
+    state: Arc<Mutex<SessionWorkerState>>,
+    ctx: egui::Context,
+    cmd_rx: Receiver<SessionWorkerCmd>,
+) {
+    let mut monitor = SessionMonitor::default();
+    refresh_session_worker_once(&scan_paths, &core, &tray, &state, &mut monitor, &ctx);
+
+    loop {
+        match cmd_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(SessionWorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(SessionWorkerCmd::RefreshNow) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                refresh_session_worker_once(&scan_paths, &core, &tray, &state, &mut monitor, &ctx);
+            }
+            Ok(SessionWorkerCmd::Select(key)) => {
+                let target = {
+                    let mut st = state.lock().unwrap();
+                    if st.selected_key != key {
+                        st.selected_key = key.clone();
+                        st.selected_loaded_sig = None;
+                        st.selected_events.clear();
+                        st.selected_truncated = false;
+                        st.event_error = None;
+                    }
+                    key.and_then(|(t, id)| {
+                        st.sessions
+                            .iter()
+                            .find(|s| s.tool == t && s.id == id)
+                            .cloned()
+                    })
+                };
+                if let Some(summary) = target {
+                    load_selected_into_state(&state, &summary);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+fn refresh_session_worker_once(
+    scan_paths: &SessionScanPaths,
+    core: &Arc<Mutex<AppCore>>,
+    tray: &Arc<Mutex<Option<TrayHandle>>>,
+    state: &Arc<Mutex<SessionWorkerState>>,
+    monitor: &mut SessionMonitor,
+    ctx: &egui::Context,
+) {
+    let now = Utc::now();
+    let procs = sessions::process::scan_processes();
+
+    let (history, profiles, notif_enabled) = {
+        let mut guard = core.lock().unwrap();
+        for pid in ALL_PROVIDERS {
+            guard.running_procs.insert(pid, procs.labels_for(pid));
+        }
+        (
+            guard.vault.switch_history().to_vec(),
+            guard.vault.profiles().to_vec(),
+            guard.settings.session_notifications_enabled,
+        )
+    };
+
+    let scanned = sessions::scan_all_sessions(scan_paths, &procs, &history, &profiles, now);
+    let stats = sessions::compute_stats(&scanned);
+    let alerts = monitor.update(&scanned, now);
+
+    if !alerts.is_empty() {
+        let mut alert_messages = Vec::new();
+        {
+            let mut guard = core.lock().unwrap();
+            for alert in &alerts {
+                let (title, body, is_warn) = sessions::format_session_alert(alert);
+                let level = if is_warn { LogLevel::Warn } else { LogLevel::Info };
+                guard.log(level, &format!("{title}: {body}"));
+                alert_messages.push((title, body, is_warn));
+            }
+        }
+        if notif_enabled {
+            for (title, body, is_warn) in alert_messages {
+                show_tray_balloon(tray, &title, &body, is_warn);
+            }
+        }
+    }
+
+    let reload_target = {
+        let mut st = state.lock().unwrap();
+        st.sessions = scanned;
+        st.stats = stats;
+        st.last_refreshed = Some(now);
+
+        if let Some((t, id)) = st.selected_key.clone() {
+            if let Some(summary) = st.sessions.iter().find(|s| s.tool == t && s.id == id).cloned() {
+                let sig = (summary.log_path.clone(), summary.file_size, summary.last_activity);
+                if st.selected_loaded_sig.as_ref() != Some(&sig) {
+                    Some(summary)
+                } else {
+                    None
+                }
+            } else {
+                st.selected_events.clear();
+                st.selected_loaded_sig = None;
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(summary) = reload_target {
+        load_selected_into_state(state, &summary);
+    }
+    ctx.request_repaint();
+}
+
+fn load_selected_into_state(state: &Arc<Mutex<SessionWorkerState>>, summary: &SessionSummary) {
+    let sig = (summary.log_path.clone(), summary.file_size, summary.last_activity);
+    match sessions::load_session_events(summary) {
+        Ok((events, truncated)) => {
+            let mut st = state.lock().unwrap();
+            if st.selected_key.as_ref() == Some(&(summary.tool, summary.id.clone())) {
+                st.selected_events = events;
+                st.selected_truncated = truncated;
+                st.selected_loaded_sig = Some(sig);
+                st.event_error = None;
+            }
+        }
+        Err(err) => {
+            let mut st = state.lock().unwrap();
+            if st.selected_key.as_ref() == Some(&(summary.tool, summary.id.clone())) {
+                st.event_error = Some(format!("{err:#}"));
+            }
+        }
+    }
+}
+
+fn status_badge_colors(status: SessionStatus) -> (Color32, Color32) {
+    match status {
+        SessionStatus::Running => (Color32::from_rgb(28, 68, 48), Color32::from_rgb(125, 232, 170)),
+        SessionStatus::Idle => (Color32::from_rgb(66, 56, 26), Color32::from_rgb(245, 205, 100)),
+        SessionStatus::Finished => (Color32::from_rgb(38, 43, 54), Color32::from_rgb(175, 184, 200)),
+    }
+}
+
+fn render_session_timeline_event(ui: &mut egui::Ui, idx: usize, ev: &SessionEvent) {
+    let (bg, border, title_color) = match ev.kind {
+        EventKind::User => (
+            Color32::from_rgb(24, 34, 52),
+            Color32::from_rgb(56, 100, 175),
+            Color32::from_rgb(145, 195, 255),
+        ),
+        EventKind::Assistant => (
+            Color32::from_rgb(22, 36, 30),
+            Color32::from_rgb(54, 128, 88),
+            Color32::from_rgb(138, 228, 178),
+        ),
+        EventKind::Thinking => (
+            Color32::from_rgb(32, 26, 46),
+            Color32::from_rgb(104, 78, 165),
+            Color32::from_rgb(192, 165, 248),
+        ),
+        EventKind::ToolCall => (
+            Color32::from_rgb(40, 33, 22),
+            Color32::from_rgb(146, 108, 44),
+            Color32::from_rgb(242, 198, 112),
+        ),
+        EventKind::ToolResult => (
+            Color32::from_rgb(20, 34, 38),
+            Color32::from_rgb(48, 112, 124),
+            Color32::from_rgb(138, 212, 225),
+        ),
+        EventKind::System => (
+            Color32::from_rgb(26, 29, 36),
+            Color32::from_rgb(64, 70, 84),
+            Color32::from_rgb(176, 184, 200),
+        ),
+    };
+
+    let ts = ev
+        .time
+        .map(|t| t.with_timezone(&Local).format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "--:--:--".to_owned());
+    let header_title = match ev.tool_name.as_deref() {
+        Some(tool) => format!("[{ts}] {} · {tool}", ev.kind.label()),
+        None => format!("[{ts}] {}", ev.kind.label()),
+    };
+
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if matches!(ev.kind, EventKind::Thinking | EventKind::ToolResult) {
+                egui::CollapsingHeader::new(
+                    RichText::new(header_title).size(12.0).strong().color(title_color),
+                )
+                .id_salt(("session_ev", idx))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&ev.text)
+                                .size(12.0)
+                                .color(Color32::from_rgb(212, 220, 232)),
+                        )
+                        .wrap(),
+                    );
+                });
+            } else {
+                ui.label(RichText::new(header_title).size(12.0).strong().color(title_color));
+                if !ev.text.is_empty() {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&ev.text)
+                                .size(12.0)
+                                .color(Color32::from_rgb(220, 226, 236)),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        });
 }
 
 fn suggested_profile_name(provider: &dyn Provider, snapshot: &Snapshot) -> String {

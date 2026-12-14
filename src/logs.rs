@@ -89,7 +89,7 @@ impl LogBuffer {
     }
 }
 
-const SENSITIVE_KEYS: [&str; 13] = [
+const SENSITIVE_KEYS: [&str; 24] = [
     "access_token",
     "refresh_token",
     "id_token",
@@ -103,18 +103,37 @@ const SENSITIVE_KEYS: [&str; 13] = [
     "passphrase",
     "password",
     "client_secret",
+    "csrf_token",
+    "csrftoken",
+    "secret_key",
+    "private_key",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "session_token",
+    "bearer_token",
+    "access-token",
+    "refresh-token",
 ];
 
-const SECRET_PREFIXES: [&str; 9] = [
+const SECRET_PREFIXES: [&str; 17] = [
     "sk-ant-",
     "sk-proj-",
+    "sk_live_",
+    "sk_test_",
     "sk-",
     "ya29.",
     "1//",
+    "github_pat_",
     "ghp_",
     "gho_",
+    "ghu_",
+    "ghs_",
     "xoxb-",
+    "xoxp-",
     "AIza",
+    "AKIA",
+    "glpat-",
 ];
 
 /// Masks tokens, JWTs, Bearer secrets, API keys, and sensitive key/value pairs.
@@ -237,7 +256,8 @@ fn mask_prefixed_tokens(input: &str) -> String {
                     while j < bytes.len() && is_token_char(bytes[j]) {
                         j += 1;
                     }
-                    if j - i >= 14 {
+                    let min_len = if prefix.starts_with("sk-") { 10 } else { 14 };
+                    if j - i >= min_len {
                         out.push_str("[MASKED]");
                         i = j;
                         matched = true;

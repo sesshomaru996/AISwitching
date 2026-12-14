@@ -1,0 +1,512 @@
+use super::{
+    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
+    file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
+    read_head_and_tail, truncate_text, update_time_bounds,
+};
+use crate::providers::ProviderId;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug)]
+pub struct CodexIndexEntry {
+    pub thread_name: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+pub fn parse_index_bytes(bytes: &[u8]) -> HashMap<String, CodexIndexEntry> {
+    let mut map = HashMap::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = trim_line(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = json_str(&v["id"]) else {
+            continue;
+        };
+        let thread_name = json_str(&v["thread_name"]);
+        let updated_at = v["updated_at"].as_str().and_then(parse_rfc3339);
+        map.insert(
+            id,
+            CodexIndexEntry {
+                thread_name,
+                updated_at,
+            },
+        );
+    }
+    map
+}
+
+pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
+    let mut parsed = ParsedSession::default();
+    let mut cumulative_tokens: Option<TokenUsage> = None;
+    let mut summed_tokens = TokenUsage::default();
+
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = trim_line(raw_line);
+        if line.is_empty() || is_codex_noise_line(line) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+
+        let ts = v["timestamp"].as_str().and_then(parse_rfc3339);
+        update_time_bounds(&mut parsed.started, &mut parsed.last_activity, ts);
+
+        let Some(kind) = v["type"].as_str() else {
+            continue;
+        };
+        let payload = &v["payload"];
+
+        match kind {
+            "session_meta" => {
+                if parsed.id.is_none() {
+                    parsed.id = json_str(&payload["id"]).or_else(|| json_str(&payload["session_id"]));
+                }
+                if parsed.project_dir.is_none() {
+                    parsed.project_dir = json_str(&payload["cwd"]);
+                }
+                let meta_ts = payload["timestamp"].as_str().and_then(parse_rfc3339);
+                update_time_bounds(&mut parsed.started, &mut parsed.last_activity, meta_ts);
+            }
+            "turn_context" => {
+                if let Some(cwd) = json_str(&payload["cwd"]) {
+                    parsed.project_dir = Some(cwd);
+                }
+                if let Some(model) = json_str(&payload["model"]) {
+                    parsed.model = Some(model);
+                }
+            }
+            "response_item" => {
+                let ptype = payload["type"].as_str().unwrap_or("");
+                match ptype {
+                    "message" => {
+                        let role = payload["role"].as_str().unwrap_or("");
+                        let text = extract_message_content(&payload["content"]);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let event_kind = match role {
+                            "user" => {
+                                if parsed.title.is_none() {
+                                    parsed.title = Some(truncate_text(&text, 90));
+                                }
+                                EventKind::User
+                            }
+                            "assistant" => EventKind::Assistant,
+                            "developer" | "system" => EventKind::System,
+                            _ => EventKind::System,
+                        };
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: event_kind,
+                            text,
+                            tool_name: None,
+                        });
+                    }
+                    "reasoning" => {
+                        let summary_text = extract_reasoning_summary(&payload["summary"]);
+                        let text = if !summary_text.is_empty() {
+                            summary_text
+                        } else if payload["encrypted_content"].as_str().is_some() {
+                            "(Nội dung suy luận đã được mã hoá)".to_owned()
+                        } else {
+                            continue;
+                        };
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: EventKind::Thinking,
+                            text,
+                            tool_name: None,
+                        });
+                    }
+                    "function_call" => {
+                        let name = json_str(&payload["name"]).unwrap_or_else(|| "function".into());
+                        let text = json_str(&payload["arguments"]).unwrap_or_default();
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: EventKind::ToolCall,
+                            text,
+                            tool_name: Some(name),
+                        });
+                    }
+                    "custom_tool_call" => {
+                        let name = json_str(&payload["name"]).unwrap_or_else(|| "tool".into());
+                        let text = value_to_text(&payload["input"]);
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: EventKind::ToolCall,
+                            text,
+                            tool_name: Some(name),
+                        });
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let text = value_to_text(&payload["output"]);
+                        if !text.is_empty() {
+                            parsed.events.push(SessionEvent {
+                                time: ts,
+                                kind: EventKind::ToolResult,
+                                text,
+                                tool_name: None,
+                            });
+                        }
+                    }
+                    "web_search_call" => {
+                        let text = value_to_text(&payload["action"]);
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: EventKind::ToolCall,
+                            text,
+                            tool_name: Some("web_search".into()),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            "event_msg" => {
+                let ptype = payload["type"].as_str().unwrap_or("");
+                match ptype {
+                    "token_count" => {
+                        if let Some(usage) = parse_codex_usage(&payload["info"]["total_token_usage"])
+                        {
+                            cumulative_tokens = Some(usage);
+                        }
+                    }
+                    "task_complete" => {
+                        if let Some(err) = json_str(&payload["error"]) {
+                            parsed.events.push(SessionEvent {
+                                time: ts,
+                                kind: EventKind::System,
+                                text: format!("[Lỗi] {err}"),
+                                tool_name: None,
+                            });
+                        } else {
+                            parsed.events.push(SessionEvent {
+                                time: ts,
+                                kind: EventKind::System,
+                                text: "Hoàn thành lượt chạy".to_owned(),
+                                tool_name: None,
+                            });
+                        }
+                    }
+                    "turn_aborted" => {
+                        let reason = json_str(&payload["reason"]).unwrap_or_else(|| "bị hủy".into());
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: EventKind::System,
+                            text: format!("Lượt chạy bị hủy: {reason}"),
+                            tool_name: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            "token_usage_record" => {
+                if let Some(model) = json_str(&payload["model"]) {
+                    parsed.model = Some(model);
+                }
+                if let Some(thread_usage) = parse_codex_usage(&payload["thread_token_usage"]) {
+                    cumulative_tokens = Some(thread_usage);
+                } else if let Some(u) = parse_codex_usage(&payload["usage"]) {
+                    summed_tokens.add_assign(u);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    parsed.tokens = cumulative_tokens.unwrap_or(summed_tokens);
+    parsed
+}
+
+pub fn scan_sessions(
+    codex_home: &Path,
+    codex_proc_running: bool,
+    now: DateTime<Utc>,
+) -> Vec<SessionSummary> {
+    if !codex_home.is_dir() {
+        return Vec::new();
+    }
+
+    let index = read_index(codex_home);
+    let mut rollout_files = Vec::new();
+    let sessions_root = codex_home.join("sessions");
+    if sessions_root.is_dir() {
+        collect_rollout_files(&sessions_root, 5, &mut rollout_files);
+    } else {
+        collect_rollout_files(codex_home, 2, &mut rollout_files);
+    }
+
+    let mut summaries = Vec::with_capacity(rollout_files.len());
+    for path in rollout_files {
+        let Ok((head, tail, file_size)) = read_head_and_tail(&path) else {
+            continue;
+        };
+        let mut combined = head;
+        if !tail.is_empty() {
+            combined.push(b'\n');
+            combined.extend_from_slice(&tail);
+        }
+        let parsed = parse_bytes(&combined);
+
+        let id = parsed
+            .id
+            .clone()
+            .or_else(|| extract_id_from_rollout_filename(&path))
+            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+
+        let idx_entry = index.get(&id);
+        let mtime = file_mtime_utc(&path);
+        let last_activity = [
+            parsed.last_activity,
+            mtime,
+            idx_entry.and_then(|e| e.updated_at),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+
+        let lock_path = codex_home
+            .join("thread-writer-locks")
+            .join(format!("{id}.lock"));
+        let has_lock = is_file_exclusively_locked(&lock_path);
+        let status = determine_status(has_lock, codex_proc_running, last_activity, now);
+
+        let title = idx_entry
+            .and_then(|e| e.thread_name.clone())
+            .or(parsed.title)
+            .unwrap_or_else(|| format!("Phiên Codex {}", truncate_text(&id, 12)));
+
+        summaries.push(SessionSummary {
+            tool: ProviderId::Codex,
+            id,
+            project_dir: parsed.project_dir,
+            started: parsed.started.or(last_activity),
+            last_activity,
+            status,
+            account_label: None,
+            title,
+            model: parsed.model,
+            log_path: Some(path),
+            file_size,
+            tokens: parsed.tokens,
+            partial_only: false,
+            note: None,
+        });
+    }
+
+    summaries
+}
+
+fn read_index(codex_home: &Path) -> HashMap<String, CodexIndexEntry> {
+    let path = codex_home.join("session_index.jsonl");
+    let Ok(mut file) = open_shared_readonly(&path) else {
+        return HashMap::new();
+    };
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return HashMap::new();
+    }
+    parse_index_bytes(&bytes)
+}
+
+fn collect_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_rollout_files(&path, depth - 1, out);
+        } else if ft.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+}
+
+fn extract_id_from_rollout_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    // rollout-YYYY-MM-DDTHH-MM-SS-<uuid>
+    if stem.len() > 36 {
+        let tail = &stem[stem.len() - 36..];
+        if tail.chars().filter(|&c| c == '-').count() == 4 {
+            return Some(tail.to_owned());
+        }
+    }
+    None
+}
+
+fn is_codex_noise_line(line: &[u8]) -> bool {
+    contains_bytes(line, b"\"type\":\"world_state\"")
+        || contains_bytes(line, b"\"type\": \"world_state\"")
+        || contains_bytes(line, b"\"type\":\"additional_tools\"")
+        || contains_bytes(line, b"\"type\": \"additional_tools\"")
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn trim_line(line: &[u8]) -> &[u8] {
+    let mut s = line;
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn extract_message_content(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.trim().to_owned();
+    }
+    let Some(arr) = content.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        if let Some(text) = json_str(&item["text"]) {
+            parts.push(text);
+        }
+    }
+    parts.join("\n")
+}
+
+fn extract_reasoning_summary(summary: &Value) -> String {
+    let Some(arr) = summary.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        if let Some(text) = json_str(&item["text"]) {
+            parts.push(text);
+        }
+    }
+    parts.join("\n")
+}
+
+fn value_to_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                json_str(&item["text"]).or_else(|| json_str(item))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn parse_codex_usage(v: &Value) -> Option<TokenUsage> {
+    let obj = v.as_object()?;
+    let input_tokens = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = obj.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens = obj
+        .get("cached_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write_tokens = obj
+        .get("cache_write_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fsutil::TestDir, sessions::SessionStatus};
+
+    #[test]
+    fn parses_codex_fixture_and_tolerates_corrupt_lines() {
+        let fixture_dir = Path::new("tests/fixtures/sessions/codex");
+        let rollout_path = fixture_dir
+            .join("rollout-2026-12-14T10-00-00-00000000-0000-7000-8000-000000000001.jsonl");
+        let mut bytes = std::fs::read(&rollout_path).unwrap();
+        // Append corrupt JSON, incomplete trailing JSON, and noise lines
+        bytes.extend_from_slice(
+            b"\n{bad json line\n{\"timestamp\":\"2026-12-14T10:00:03Z\",\"type\":\"world_state\",\"payload\":{\"huge\":true}}\n{\"truncated\":",
+        );
+
+        let parsed = parse_bytes(&bytes);
+        assert_eq!(
+            parsed.id.as_deref(),
+            Some("00000000-0000-7000-8000-000000000001")
+        );
+        assert_eq!(parsed.project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(parsed.tokens.effective_total(), 1350);
+        assert_eq!(parsed.tokens.input_tokens, 1200);
+        assert_eq!(parsed.tokens.output_tokens, 150);
+
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::User));
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::Thinking));
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::ToolCall && e.tool_name.as_deref() == Some("read_file")));
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::ToolResult));
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::Assistant));
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::System));
+
+        // Verify scan_sessions reads session_index.jsonl title cleanly
+        let tmp = TestDir::new();
+        std::fs::copy(
+            fixture_dir.join("session_index.jsonl"),
+            tmp.0.join("session_index.jsonl"),
+        )
+        .unwrap();
+        let day_dir = tmp.0.join("sessions").join("2026").join("12").join("14");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        std::fs::copy(
+            &rollout_path,
+            day_dir.join("rollout-2026-12-14T10-00-00-00000000-0000-7000-8000-000000000001.jsonl"),
+        )
+        .unwrap();
+
+        let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+        let scanned = scan_sessions(&tmp.0, false, now);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].title, "Inspect workspace crates");
+        assert_eq!(scanned[0].status, SessionStatus::Finished);
+    }
+}
