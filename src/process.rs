@@ -131,6 +131,18 @@ fn node_has_claude_process() -> bool {
     output.lines().any(matches_node_claude_cmdline)
 }
 
+pub fn should_warn_before_switch(running: &[String]) -> bool {
+    !running.is_empty()
+}
+
+pub fn format_running_warning(provider: ProviderId, running: &[String]) -> String {
+    format!(
+        "{} đang chạy ({}). Chuyển tài khoản lúc này có thể cần khởi động lại phiên đang chạy; tiếp tục chuyển?",
+        provider.display_name(),
+        running.join(", ")
+    )
+}
+
 pub(crate) fn matches_node_claude_cmdline(cmdline: &str) -> bool {
     let lower = cmdline.to_ascii_lowercase();
     lower.contains("claude-code")
@@ -166,5 +178,15 @@ mod tests {
             r#"node.exe "C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js""#
         ));
         assert!(!matches_node_claude_cmdline(r#"node.exe server.js"#));
+    }
+
+    #[test]
+    fn warns_when_processes_running_before_switch() {
+        assert!(!should_warn_before_switch(&[]));
+        let procs = vec!["codex.exe".to_owned()];
+        assert!(should_warn_before_switch(&procs));
+        let msg = format_running_warning(ProviderId::Codex, &procs);
+        assert!(msg.contains("Codex"));
+        assert!(msg.contains("codex.exe"));
     }
 }

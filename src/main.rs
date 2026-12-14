@@ -4,6 +4,8 @@ mod autostart;
 mod dpapi;
 mod fsutil;
 mod instance;
+mod login;
+mod logs;
 mod process;
 mod providers;
 mod quota;
@@ -11,15 +13,18 @@ mod scheduler;
 mod settings;
 mod store;
 mod tray;
+mod vault_crypto;
 mod wincred;
 
 use crate::{
     fsutil::Transaction,
+    login::{LoginMode, LoginSession, LoginState},
+    logs::{LogBuffer, LogLevel},
     providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
     quota::{QuotaReport, QuotaState, QuotaWindow},
     scheduler::SchedulerState,
     settings::{ALLOWED_INTERVALS, AppSettings, QuotaCheckScope},
-    store::{Profile, Vault},
+    store::{ALL_COLOR_TAGS, ColorTag, Profile, ProfileFilter, ProfileSort, Vault},
     tray::{TrayAction, TrayHandle, TrayModel},
     wincred::WindowsCredentials,
 };
@@ -132,11 +137,19 @@ enum ControllerCmd {
     Shutdown,
 }
 
+struct PreSwitchCheckResult {
+    provider: ProviderId,
+    profile_id: Uuid,
+    profile_name: String,
+    running_procs: Vec<String>,
+}
+
 enum Modal {
     SaveCurrent {
         provider: ProviderId,
         snapshot: Snapshot,
         duplicate: Option<(Uuid, String)>,
+        activate: bool,
     },
     Endpoint {
         provider: ProviderId,
@@ -145,13 +158,38 @@ enum Modal {
         key: String,
         model: String,
     },
-    Rename {
+    EditProfile {
         id: Uuid,
         name: String,
+        note: String,
+        color_tag: ColorTag,
     },
     ConfirmDelete {
         id: Uuid,
         name: String,
+    },
+    ConfirmSwitchRunning {
+        provider: ProviderId,
+        profile_id: Uuid,
+        profile_name: String,
+        running_procs: Vec<String>,
+    },
+    AddAccount {
+        provider: ProviderId,
+    },
+    ExportVault {
+        path: String,
+        passphrase: String,
+        confirm_passphrase: String,
+        show_passphrase: bool,
+        error: Option<String>,
+    },
+    ImportVault {
+        path: String,
+        passphrase: String,
+        show_passphrase: bool,
+        overwrite_duplicates: bool,
+        error: Option<String>,
     },
 }
 
@@ -168,6 +206,7 @@ struct AppCore {
     quota_loading: HashSet<Uuid>,
     settings: AppSettings,
     scheduler: SchedulerState,
+    logs: LogBuffer,
     notice: Notice,
 }
 
@@ -211,6 +250,17 @@ impl AppCore {
             }
         };
 
+        let mut logs = LogBuffer::default();
+        logs.push(
+            match notice.kind {
+                NoticeKind::Info => LogLevel::Info,
+                NoticeKind::Success => LogLevel::Success,
+                NoticeKind::Warning => LogLevel::Warn,
+                NoticeKind::Error => LogLevel::Error,
+            },
+            &notice.text,
+        );
+
         let mut core = Self {
             vault_root: paths.vault_root,
             vault,
@@ -224,6 +274,7 @@ impl AppCore {
             quota_loading: HashSet::new(),
             settings,
             scheduler: SchedulerState::default(),
+            logs,
             notice,
         };
         core.refresh_all_statuses();
@@ -255,10 +306,19 @@ impl AppCore {
     }
 
     fn set_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
-        self.notice = Notice {
-            kind,
-            text: text.into(),
+        let text = text.into();
+        let level = match kind {
+            NoticeKind::Info => LogLevel::Info,
+            NoticeKind::Success => LogLevel::Success,
+            NoticeKind::Warning => LogLevel::Warn,
+            NoticeKind::Error => LogLevel::Error,
         };
+        self.logs.push(level, &text);
+        self.notice = Notice { kind, text };
+    }
+
+    fn log(&mut self, level: LogLevel, text: &str) {
+        self.logs.push(level, text);
     }
 
     fn is_live_agy_profile(&self, id: Uuid) -> bool {
@@ -360,6 +420,11 @@ struct App {
     startup_hide_applied: bool,
     page: ActivePage,
     modal: Option<Modal>,
+    filter: ProfileFilter,
+    show_log_panel: bool,
+    login_session: Option<LoginSession>,
+    login_handled: bool,
+    pre_switch_rx: Option<Receiver<PreSwitchCheckResult>>,
     initial_size: [f32; 2],
     last_window_size: Option<[f32; 2]>,
 }
@@ -413,6 +478,11 @@ impl App {
             startup_hide_applied: false,
             page: ActivePage::Provider(ProviderId::Codex),
             modal: None,
+            filter: ProfileFilter::default(),
+            show_log_panel: false,
+            login_session: None,
+            login_handled: false,
+            pre_switch_rx: None,
             initial_size,
             last_window_size: None,
         }
@@ -452,23 +522,7 @@ impl App {
                     return;
                 }
             };
-            let identity = provider.identity(&live);
-            let info = providers::profile_info(&live);
-            let suggested_name = if info.auth_kind == "endpoint" {
-                let host = info
-                    .base_url
-                    .as_deref()
-                    .and_then(|s| s.split("//").nth(1))
-                    .and_then(|s| s.split('/').next())
-                    .unwrap_or("API");
-                Some(format!(
-                    "{} · {host}",
-                    identity.label.as_deref().unwrap_or("Endpoint")
-                ))
-            } else {
-                info.email.or_else(|| identity.label.clone())
-            }
-            .unwrap_or_else(|| format!("{} mới", provider.display_name()));
+            let suggested_name = suggested_profile_name(provider, &live);
 
             let duplicate = match core.vault.duplicate(provider, &live) {
                 Ok(Some(dup_id)) => core
@@ -524,17 +578,206 @@ impl App {
             provider: pid,
             snapshot: live,
             duplicate,
+            activate: true,
         });
     }
 
-    fn action_switch_profile(&self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
-        let model = {
+    fn action_request_switch(&mut self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
+        let profile_name = {
             let mut core = self.core.lock().unwrap();
-            let _ = core.switch_profile(pid, id);
-            core.tray_model()
+            let Some(name) = core
+                .vault
+                .profiles()
+                .iter()
+                .find(|p| p.id == id && p.provider == pid)
+                .map(|p| p.name.clone())
+            else {
+                core.set_notice(NoticeKind::Error, "Không tìm thấy hồ sơ");
+                return;
+            };
+            name
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.pre_switch_rx = Some(rx);
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let running_procs = process::running_for(pid);
+            let _ = tx.send(PreSwitchCheckResult {
+                provider: pid,
+                profile_id: id,
+                profile_name,
+                running_procs,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn perform_switch_profile(&self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
+        let (res, model) = {
+            let mut core = self.core.lock().unwrap();
+            let res = core.switch_profile(pid, id).map_err(|e| format!("{e:#}"));
+            let model = core.tray_model();
+            (res, model)
         };
         sync_tray_model(&self.tray, model);
+        match res {
+            Ok(name) => {
+                let (title, body) = format_switch_notification(pid, &name);
+                show_tray_balloon(&self.tray, &title, &body, false);
+            }
+            Err(err) => {
+                show_tray_balloon(&self.tray, "Chuyển tài khoản thất bại", &err, true);
+            }
+        }
         spawn_process_check(Arc::clone(&self.core), pid, ctx.clone());
+    }
+
+    fn start_isolated_login(&mut self, pid: ProviderId, mode: LoginMode, ctx: &egui::Context) {
+        if let Some(prev) = self.login_session.take() {
+            prev.cancel();
+        }
+        self.login_handled = false;
+        match LoginSession::start(pid, mode, ctx.clone()) {
+            Ok(session) => {
+                self.core.lock().unwrap().log(
+                    LogLevel::Info,
+                    &format!("Bắt đầu đăng nhập {} trong thư mục tạm.", pid.display_name()),
+                );
+                self.login_session = Some(session);
+            }
+            Err(err) => {
+                self.core.lock().unwrap().set_notice(
+                    NoticeKind::Error,
+                    format!("Không thể bắt đầu đăng nhập: {err:#}"),
+                );
+            }
+        }
+    }
+
+    fn poll_background_events(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.pre_switch_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.pre_switch_rx = None;
+                if process::should_warn_before_switch(&res.running_procs) {
+                    let warn_msg = process::format_running_warning(res.provider, &res.running_procs);
+                    {
+                        let mut core = self.core.lock().unwrap();
+                        core.running_procs
+                            .insert(res.provider, res.running_procs.clone());
+                        core.log(LogLevel::Warn, &warn_msg);
+                    }
+                    self.modal = Some(Modal::ConfirmSwitchRunning {
+                        provider: res.provider,
+                        profile_id: res.profile_id,
+                        profile_name: res.profile_name,
+                        running_procs: res.running_procs,
+                    });
+                } else {
+                    self.perform_switch_profile(res.provider, res.profile_id, ctx);
+                }
+            }
+        }
+
+        let login_state = self.login_session.as_ref().map(|s| s.snapshot_state());
+        if let Some(state) = login_state {
+            match state {
+                LoginState::Running { .. } => {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+                LoginState::Succeeded { provider, snapshot } if !self.login_handled => {
+                    self.login_handled = true;
+                    if matches!(self.modal, Some(Modal::AddAccount { .. })) {
+                        self.modal = None;
+                    }
+                    let (suggested_name, duplicate) = {
+                        let mut core = self.core.lock().unwrap();
+                        let prov = core.provider(provider);
+                        let suggested = suggested_profile_name(prov, &snapshot);
+                        let dup = match core.vault.duplicate(prov, &snapshot) {
+                            Ok(Some(dup_id)) => core
+                                .vault
+                                .profiles()
+                                .iter()
+                                .find(|p| p.id == dup_id)
+                                .map(|p| (dup_id, p.name.clone())),
+                            Ok(None) => None,
+                            Err(err) => {
+                                core.set_notice(
+                                    NoticeKind::Error,
+                                    format!("Không kiểm tra được hồ sơ trùng: {err:#}"),
+                                );
+                                return;
+                            }
+                        };
+                        (suggested, dup)
+                    };
+
+                    if duplicate.is_none() {
+                        let model = {
+                            let mut core = self.core.lock().unwrap();
+                            let AppCore {
+                                vault,
+                                codex,
+                                claude,
+                                agy,
+                                ..
+                            } = &mut *core;
+                            let result = match provider {
+                                ProviderId::Codex => {
+                                    vault.save_with_active(codex, None, &suggested_name, snapshot, false)
+                                }
+                                ProviderId::Claude => {
+                                    vault.save_with_active(claude, None, &suggested_name, snapshot, false)
+                                }
+                                ProviderId::Agy => {
+                                    vault.save_with_active(agy, None, &suggested_name, snapshot, false)
+                                }
+                            };
+                            core.refresh_provider_status(provider);
+                            match result {
+                                Ok(_) => core.set_notice(
+                                    NoticeKind::Success,
+                                    format!(
+                                        "Đã thêm tài khoản \"{suggested_name}\" (chưa kích hoạt — bấm Chuyển để sử dụng)."
+                                    ),
+                                ),
+                                Err(err) => core.set_notice(
+                                    NoticeKind::Error,
+                                    format!("Lưu tài khoản mới thất bại: {err:#}"),
+                                ),
+                            }
+                            core.tray_model()
+                        };
+                        sync_tray_model(&self.tray, model);
+                        self.login_session = None;
+                    } else {
+                        self.login_session = None;
+                        self.modal = Some(Modal::SaveCurrent {
+                            provider,
+                            snapshot,
+                            duplicate,
+                            activate: false,
+                        });
+                    }
+                }
+                LoginState::Cancelled if !self.login_handled => {
+                    self.login_handled = true;
+                    self.core
+                        .lock()
+                        .unwrap()
+                        .set_notice(NoticeKind::Info, "Đã hủy đăng nhập.");
+                }
+                LoginState::Failed(err) if !self.login_handled => {
+                    self.login_handled = true;
+                    self.core
+                        .lock()
+                        .unwrap()
+                        .set_notice(NoticeKind::Error, format!("Đăng nhập thất bại: {err}"));
+                }
+                _ => {}
+            }
+        }
     }
 
     fn action_update_from_current(&self, pid: ProviderId, id: Uuid, profile_name: &str) {
@@ -645,7 +888,12 @@ impl eframe::App for App {
             self.last_window_size = Some([rect.width(), rect.height()]);
         }
 
-        let notice = self.core.lock().unwrap().notice.clone();
+        self.poll_background_events(ctx);
+
+        let (notice, log_count) = {
+            let core = self.core.lock().unwrap();
+            (core.notice.clone(), core.logs.len())
+        };
 
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar")
@@ -672,9 +920,21 @@ impl eframe::App for App {
                         if ui.button("Mở thư mục backup").clicked() {
                             self.open_backup_folder();
                         }
+                        let log_btn_label = if self.show_log_panel {
+                            format!("Ẩn nhật ký ({log_count})")
+                        } else {
+                            format!("Nhật ký ({log_count})")
+                        };
+                        if ui.button(log_btn_label).clicked() {
+                            self.show_log_panel = !self.show_log_panel;
+                        }
                     });
                 });
             });
+
+        if self.show_log_panel {
+            self.render_log_panel(ctx);
+        }
 
         // Left sidebar with 3 provider cards + Settings button
         egui::SidePanel::left("provider_sidebar")
@@ -739,6 +999,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(session) = &self.login_session {
+            session.cancel();
+        }
         if let Some(size) = self.last_window_size {
             let changed = (size[0] - self.initial_size[0]).abs() > 2.0
                 || (size[1] - self.initial_size[1]).abs() > 2.0;
@@ -950,6 +1213,17 @@ impl App {
                     self.action_begin_save_current(pid);
                 }
 
+                let add_btn = egui::Button::new(
+                    RichText::new("Thêm tài khoản").color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(56, 86, 152))
+                .corner_radius(6.0);
+                if ui.add(add_btn).clicked() {
+                    self.login_session = None;
+                    self.login_handled = false;
+                    self.modal = Some(Modal::AddAccount { provider: pid });
+                }
+
                 if pid != ProviderId::Agy && ui.button("Thêm endpoint thủ công").clicked() {
                     self.modal = Some(Modal::Endpoint {
                         provider: pid,
@@ -1060,14 +1334,63 @@ impl App {
                 });
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+
+        if !profiles.is_empty()
+            || !self.filter.query.is_empty()
+            || self.filter.color_tag.is_some()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter.query)
+                        .desired_width(210.0)
+                        .hint_text("Tìm kiếm tên, email, ghi chú..."),
+                );
+                if !self.filter.query.is_empty() && ui.button("×").clicked() {
+                    self.filter.query.clear();
+                }
+
+                let tag_label = self
+                    .filter
+                    .color_tag
+                    .map(|t| t.label())
+                    .unwrap_or("Tất cả nhãn");
+                egui::ComboBox::from_id_salt("filter_color_tag")
+                    .selected_text(tag_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter.color_tag, None, "Tất cả nhãn");
+                        for tag in ALL_COLOR_TAGS {
+                            if tag == ColorTag::None {
+                                continue;
+                            }
+                            ui.selectable_value(&mut self.filter.color_tag, Some(tag), tag.label());
+                        }
+                    });
+
+                egui::ComboBox::from_id_salt("sort_profiles")
+                    .selected_text(format!("Sắp xếp: {}", self.filter.sort.label()))
+                    .show_ui(ui, |ui| {
+                        for sort in ProfileSort::ALL {
+                            ui.selectable_value(&mut self.filter.sort, sort, sort.label());
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+        }
+
+        let filtered_profiles: Vec<Profile> =
+            store::filter_and_sort_profiles(&profiles, &self.filter, &quotas)
+                .into_iter()
+                .cloned()
+                .collect();
 
         // Profile list
         let mut pending_switch: Option<Uuid> = None;
         let mut pending_update: Option<(Uuid, String)> = None;
-        let mut pending_rename: Option<(Uuid, String)> = None;
+        let mut pending_edit: Option<(Uuid, String, String, ColorTag)> = None;
         let mut pending_delete: Option<(Uuid, String)> = None;
         let mut pending_quota: Option<Profile> = None;
+        let mut clear_filter = false;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if profiles.is_empty() {
@@ -1087,7 +1410,7 @@ impl App {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Hãy đăng nhập trong terminal rồi bấm \"Lưu tài khoản hiện tại\" ở góc trên.",
+                                    "Hãy bấm \"Thêm tài khoản\" hoặc đăng nhập trong terminal rồi bấm \"Lưu tài khoản hiện tại\".",
                                 )
                                 .size(12.5)
                                 .color(Color32::from_rgb(130, 138, 154)),
@@ -1097,7 +1420,30 @@ impl App {
                 return;
             }
 
-            for profile in &profiles {
+            if filtered_profiles.is_empty() {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(24, 27, 34))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Không tìm thấy hồ sơ nào khớp bộ lọc.")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(185, 192, 206)),
+                            );
+                            ui.add_space(6.0);
+                            if ui.button("Xoá bộ lọc").clicked() {
+                                clear_filter = true;
+                            }
+                        });
+                    });
+                return;
+            }
+
+            for profile in &filtered_profiles {
                 let is_active = active_id == Some(profile.id);
                 let is_loading_quota = quota_loading.contains(&profile.id);
                 let quota_report = quotas.get(&profile.id).cloned();
@@ -1116,14 +1462,25 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
 
-                        // Top row: Name + active/plan badges + action buttons
+                        // Top row: Color tag + Name + active/plan badges + action buttons
                         ui.horizontal_wrapped(|ui| {
+                            if let Some((r, g, b)) = profile.color_tag.rgb() {
+                                ui.colored_label(Color32::from_rgb(r, g, b), "●");
+                            }
                             ui.label(
                                 RichText::new(&profile.name)
                                     .size(15.5)
                                     .strong()
                                     .color(Color32::WHITE),
                             );
+                            if let Some((r, g, b)) = profile.color_tag.rgb() {
+                                badge(
+                                    ui,
+                                    profile.color_tag.label(),
+                                    Color32::from_rgb(r / 4, g / 4, b / 4),
+                                    Color32::from_rgb(r, g, b),
+                                );
+                            }
                             if is_active {
                                 badge(ui, "Đang dùng", Color32::from_rgb(30, 74, 52), Color32::from_rgb(125, 232, 170));
                             }
@@ -1135,8 +1492,13 @@ impl App {
                                 if ui.button("Xoá").clicked() {
                                     pending_delete = Some((profile.id, profile.name.clone()));
                                 }
-                                if ui.button("Đổi tên").clicked() {
-                                    pending_rename = Some((profile.id, profile.name.clone()));
+                                if ui.button("Sửa").clicked() {
+                                    pending_edit = Some((
+                                        profile.id,
+                                        profile.name.clone(),
+                                        profile.note.clone().unwrap_or_default(),
+                                        profile.color_tag,
+                                    ));
                                 }
                                 if ui.button("Cập nhật từ hiện tại").clicked() {
                                     pending_update = Some((profile.id, profile.name.clone()));
@@ -1176,6 +1538,14 @@ impl App {
                             ui.label(RichText::new(used_str).size(12.0).color(Color32::from_rgb(138, 146, 162)));
                         });
 
+                        if let Some(note) = profile.note.as_deref() {
+                            ui.label(
+                                RichText::new(format!("Ghi chú: {note}"))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(170, 182, 200)),
+                            );
+                        }
+
                         if profile.info.auth_kind == "endpoint" {
                             ui.label(format!(
                                 "Endpoint: {} · Model: {}",
@@ -1193,14 +1563,23 @@ impl App {
             }
         });
 
+        if clear_filter {
+            self.filter.query.clear();
+            self.filter.color_tag = None;
+        }
         if let Some(id) = pending_switch {
-            self.action_switch_profile(pid, id, ctx);
+            self.action_request_switch(pid, id, ctx);
         }
         if let Some((id, name)) = pending_update {
             self.action_update_from_current(pid, id, &name);
         }
-        if let Some((id, name)) = pending_rename {
-            self.modal = Some(Modal::Rename { id, name });
+        if let Some((id, name, note, color_tag)) = pending_edit {
+            self.modal = Some(Modal::EditProfile {
+                id,
+                name,
+                note,
+                color_tag,
+            });
         }
         if let Some((id, name)) = pending_delete {
             self.modal = Some(Modal::ConfirmDelete { id, name });
@@ -1384,6 +1763,63 @@ impl App {
                         .color(Color32::from_rgb(142, 150, 166)),
                     );
                 });
+
+            ui.add_space(12.0);
+
+            // Section 3: Encrypted Export / Import (V2-6)
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(25, 28, 36))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Sao lưu & Di chuyển kho (Xuất / Nhập mã hoá)")
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Xuất toàn bộ hồ sơ thành một tệp mã hoá bằng mật khẩu (AES-256-GCM + PBKDF2-HMAC-SHA256) để chuyển sang máy khác.",
+                        )
+                        .size(12.0)
+                        .color(Color32::from_rgb(162, 172, 188)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Xuất kho mã hoá...").clicked() {
+                            let default_path = vault_crypto::pick_export_file_path(
+                                self.main_hwnd.load(Ordering::SeqCst),
+                            )
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                            self.modal = Some(Modal::ExportVault {
+                                path: default_path,
+                                passphrase: String::new(),
+                                confirm_passphrase: String::new(),
+                                show_passphrase: false,
+                                error: None,
+                            });
+                        }
+                        if ui.button("Nhập kho mã hoá...").clicked() {
+                            let default_path = vault_crypto::pick_import_file_path(
+                                self.main_hwnd.load(Ordering::SeqCst),
+                            )
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                            self.modal = Some(Modal::ImportVault {
+                                path: default_path,
+                                passphrase: String::new(),
+                                show_passphrase: false,
+                                overwrite_duplicates: false,
+                                error: None,
+                            });
+                        }
+                    });
+                });
         });
 
         settings.sanitize();
@@ -1418,12 +1854,98 @@ impl App {
         }
     }
 
+    fn render_log_panel(&mut self, ctx: &egui::Context) {
+        let formatted_all = self.core.lock().unwrap().logs.format_all_local();
+        let entries: Vec<_> = self
+            .core
+            .lock()
+            .unwrap()
+            .logs
+            .entries()
+            .iter()
+            .cloned()
+            .collect();
+
+        egui::TopBottomPanel::bottom("log_panel")
+            .resizable(true)
+            .default_height(170.0)
+            .min_height(100.0)
+            .max_height(360.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(17, 19, 25))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56)))
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Nhật ký hoạt động ({}/200 dòng, đã che token)", entries.len()))
+                            .size(12.5)
+                            .strong()
+                            .color(Color32::from_rgb(205, 214, 228)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Ẩn").clicked() {
+                            self.show_log_panel = false;
+                        }
+                        if ui.button("Xoá").clicked() {
+                            self.core.lock().unwrap().logs.clear();
+                        }
+                        if ui.button("Sao chép").clicked() {
+                            ctx.copy_text(formatted_all.clone());
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.label(
+                                RichText::new("(Chưa có dòng nhật ký nào)")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(125, 134, 150)),
+                            );
+                        } else {
+                            for entry in &entries {
+                                let ts = entry.timestamp.with_timezone(&Local).format("%H:%M:%S");
+                                let color = match entry.level {
+                                    LogLevel::Info => Color32::from_rgb(185, 196, 214),
+                                    LogLevel::Success => Color32::from_rgb(125, 220, 165),
+                                    LogLevel::Warn => Color32::from_rgb(245, 200, 95),
+                                    LogLevel::Error => Color32::from_rgb(245, 130, 130),
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{ts}] [{}] {}",
+                                        entry.level.tag(),
+                                        entry.message
+                                    ))
+                                    .size(11.5)
+                                    .color(color),
+                                );
+                            }
+                        }
+                    });
+            });
+    }
+
     fn render_modal(&mut self, ctx: &egui::Context) {
         let mut close_modal = false;
-        let mut action_save: Option<(ProviderId, Option<Uuid>, String, Snapshot)> = None;
+        let mut action_save: Option<(ProviderId, Option<Uuid>, String, Snapshot, bool)> = None;
         let mut action_endpoint: Option<(ProviderId, String, String, String, String)> = None;
-        let mut action_rename: Option<(Uuid, String)> = None;
+        let mut action_edit_profile: Option<(Uuid, String, String, ColorTag)> = None;
         let mut action_delete: Option<(Uuid, String)> = None;
+        let mut action_confirm_switch: Option<(ProviderId, Uuid)> = None;
+        let mut action_start_login: Option<(ProviderId, LoginMode)> = None;
+        let mut action_cancel_login = false;
+        let mut action_export: Option<(String, String, String)> = None;
+        let mut action_import: Option<(String, String, bool)> = None;
+
+        let owner_hwnd = self.main_hwnd.load(Ordering::SeqCst);
+        let login_snapshot = self.login_session.as_ref().map(|s| s.snapshot_state());
 
         if let Some(modal) = &mut self.modal {
             match modal {
@@ -1465,6 +1987,7 @@ impl App {
                     provider,
                     snapshot,
                     duplicate,
+                    activate,
                 } => {
                     egui::Window::new("Lưu tài khoản hiện tại")
                         .collapsible(false)
@@ -1481,6 +2004,7 @@ impl App {
                                             Some(*dup_id),
                                             dup_name.clone(),
                                             snapshot.clone(),
+                                            *activate,
                                         ));
                                         close_modal = true;
                                     }
@@ -1491,21 +2015,46 @@ impl App {
                             }
                         });
                 }
-                Modal::Rename { id, name } => {
-                    egui::Window::new("Đổi tên hồ sơ")
+                Modal::EditProfile {
+                    id,
+                    name,
+                    note,
+                    color_tag,
+                } => {
+                    egui::Window::new("Chỉnh sửa hồ sơ")
                         .collapsible(false)
                         .resizable(false)
                         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                         .show(ctx, |ui| {
-                            ui.set_min_width(340.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Tên mới:");
-                                ui.text_edit_singleline(name);
-                            });
+                            ui.set_min_width(380.0);
+                            ui.label("Tên hồ sơ:");
+                            ui.text_edit_singleline(name);
+                            ui.add_space(6.0);
+                            ui.label("Nhãn màu:");
+                            egui::ComboBox::from_id_salt("edit_profile_color_tag")
+                                .selected_text(color_tag.label())
+                                .show_ui(ui, |ui| {
+                                    for tag in ALL_COLOR_TAGS {
+                                        ui.selectable_value(color_tag, tag, tag.label());
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            ui.label("Ghi chú:");
+                            ui.add(
+                                egui::TextEdit::multiline(note)
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Ghi chú tuỳ chọn cho tài khoản này..."),
+                            );
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                if ui.button("Lưu tên").clicked() {
-                                    action_rename = Some((*id, name.clone()));
+                                if ui.button("Lưu thay đổi").clicked() {
+                                    action_edit_profile = Some((
+                                        *id,
+                                        name.clone(),
+                                        note.clone(),
+                                        *color_tag,
+                                    ));
                                     close_modal = true;
                                 }
                                 if ui.button("Huỷ").clicked() {
@@ -1540,13 +2089,352 @@ impl App {
                             });
                         });
                 }
+                Modal::ConfirmSwitchRunning {
+                    provider,
+                    profile_id,
+                    profile_name,
+                    running_procs,
+                } => {
+                    egui::Window::new("Cảnh báo tiến trình đang chạy")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.set_min_width(400.0);
+                            ui.label(process::format_running_warning(*provider, running_procs));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Hồ sơ đích: \"{profile_name}\""))
+                                    .color(Color32::from_rgb(180, 200, 228)),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let cont_btn = egui::Button::new(
+                                    RichText::new("Chuyển vẫn tiếp tục")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(190, 125, 38));
+                                if ui.add(cont_btn).clicked() {
+                                    action_confirm_switch = Some((*provider, *profile_id));
+                                    close_modal = true;
+                                }
+                                if ui.button("Hủy").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
+                Modal::AddAccount { provider } => {
+                    egui::Window::new(format!("Thêm tài khoản — {}", provider.display_name()))
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.set_min_width(440.0);
+                            let is_running =
+                                matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
+
+                            match provider {
+                                ProviderId::Codex => {
+                                    ui.label(
+                                        "Đăng nhập bằng CLI `codex` chính thức trong thư mục tạm cô lập (không chạm phiên đang dùng; tự động lưu ở chế độ `file`).",
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !is_running,
+                                                egui::Button::new("Đăng nhập qua trình duyệt (`codex login`)"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_start_login =
+                                                Some((ProviderId::Codex, LoginMode::CodexBrowser));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !is_running,
+                                                egui::Button::new("Đăng nhập bằng mã thiết bị"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_start_login =
+                                                Some((ProviderId::Codex, LoginMode::CodexDeviceAuth));
+                                        }
+                                    });
+                                }
+                                ProviderId::Claude => {
+                                    ui.label(
+                                        "Đăng nhập bằng CLI `claude` chính thức trong thư mục tạm cô lập (`CLAUDE_CONFIG_DIR`). Nếu `claude auth login` không được hỗ trợ, ứng dụng sẽ mở cửa sổ `claude` riêng để bạn gõ `/login`.",
+                                    );
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_enabled(
+                                            !is_running,
+                                            egui::Button::new("Bắt đầu đăng nhập (`claude auth login`)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action_start_login =
+                                            Some((ProviderId::Claude, LoginMode::ClaudeAuthLogin));
+                                    }
+                                }
+                                ProviderId::Agy => {
+                                    ui.label(
+                                        "agy lưu token trong Windows Credential Manager dùng chung trên toàn hệ thống, nên không thể đăng nhập cô lập mà không chạm phiên đang dùng.",
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Hướng dẫn: hãy đăng xuất / đăng nhập tài khoản mới bằng lệnh `agy` trong terminal, sau đó bấm nút \"Lưu tài khoản hiện tại\".",
+                                        )
+                                        .color(Color32::from_rgb(175, 200, 235)),
+                                    );
+                                }
+                            }
+
+                            if let Some(state) = &login_snapshot {
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                match state {
+                                    LoginState::Running {
+                                        phase,
+                                        output_lines,
+                                        device_auth,
+                                        started_at,
+                                        ..
+                                    } => {
+                                        let elapsed = started_at.elapsed().as_secs();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{phase} ({}:{:02} / 10:00)",
+                                                elapsed / 60,
+                                                elapsed % 60
+                                            ))
+                                            .color(Color32::from_rgb(155, 205, 255)),
+                                        );
+                                        if device_auth.url.is_some() || device_auth.code.is_some() {
+                                            ui.add_space(6.0);
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgb(28, 36, 52))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(65, 110, 185)))
+                                                .corner_radius(6.0)
+                                                .inner_margin(egui::Margin::same(8))
+                                                .show(ui, |ui| {
+                                                    if let Some(url) = &device_auth.url {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(format!("URL: {url}"));
+                                                            if ui.button("Sao chép URL").clicked() {
+                                                                ctx.copy_text(url.clone());
+                                                            }
+                                                        });
+                                                    }
+                                                    if let Some(code) = &device_auth.code {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(
+                                                                RichText::new(format!("Mã thiết bị: {code}"))
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            );
+                                                            if ui.button("Sao chép mã").clicked() {
+                                                                ctx.copy_text(code.clone());
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                        }
+                                        if !output_lines.is_empty() {
+                                            ui.add_space(6.0);
+                                            egui::ScrollArea::vertical()
+                                                .max_height(130.0)
+                                                .stick_to_bottom(true)
+                                                .show(ui, |ui| {
+                                                    for line in output_lines {
+                                                        ui.label(
+                                                            RichText::new(line)
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(175, 185, 202)),
+                                                        );
+                                                    }
+                                                });
+                                        }
+                                    }
+                                    LoginState::Succeeded { .. } => {
+                                        ui.label(
+                                            RichText::new("Đăng nhập thành công! Đang lưu vào kho...")
+                                                .color(Color32::from_rgb(125, 232, 170)),
+                                        );
+                                    }
+                                    LoginState::Cancelled => {
+                                        ui.label(
+                                            RichText::new("Đã hủy tiến trình đăng nhập.")
+                                                .color(Color32::from_rgb(235, 195, 95)),
+                                        );
+                                    }
+                                    LoginState::Failed(err) => {
+                                        ui.label(
+                                            RichText::new(format!("Lỗi: {err}"))
+                                                .color(Color32::from_rgb(245, 130, 130)),
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if is_running {
+                                    if ui.button("Hủy").clicked() {
+                                        action_cancel_login = true;
+                                    }
+                                } else if ui.button("Đóng").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
+                Modal::ExportVault {
+                    path,
+                    passphrase,
+                    confirm_passphrase,
+                    show_passphrase,
+                    error,
+                } => {
+                    egui::Window::new("Xuất kho mã hoá")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.set_min_width(430.0);
+                            ui.label("Tệp đích (.aiswitch):");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(path)
+                                        .desired_width(310.0)
+                                        .hint_text(r"C:\...\aiswitching-vault.aiswitch"),
+                                );
+                                if ui.button("Chọn tệp...").clicked() {
+                                    if let Some(p) = vault_crypto::pick_export_file_path(owner_hwnd) {
+                                        *path = p.to_string_lossy().into_owned();
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label("Mật khẩu mã hoá (tối thiểu 8 ký tự):");
+                            ui.add(
+                                egui::TextEdit::singleline(passphrase)
+                                    .password(!*show_passphrase)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            ui.label("Nhập lại mật khẩu:");
+                            ui.add(
+                                egui::TextEdit::singleline(confirm_passphrase)
+                                    .password(!*show_passphrase)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.checkbox(show_passphrase, "Hiện mật khẩu");
+                            if let Some(err) = error.as_deref() {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(245, 130, 130)),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Xuất kho").clicked() {
+                                    action_export = Some((
+                                        path.clone(),
+                                        passphrase.clone(),
+                                        confirm_passphrase.clone(),
+                                    ));
+                                }
+                                if ui.button("Hủy").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
+                Modal::ImportVault {
+                    path,
+                    passphrase,
+                    show_passphrase,
+                    overwrite_duplicates,
+                    error,
+                } => {
+                    egui::Window::new("Nhập kho mã hoá")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.set_min_width(430.0);
+                            ui.label("Tệp kho mã hoá (.aiswitch):");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(path)
+                                        .desired_width(310.0)
+                                        .hint_text(r"C:\...\aiswitching-vault.aiswitch"),
+                                );
+                                if ui.button("Chọn tệp...").clicked() {
+                                    if let Some(p) = vault_crypto::pick_import_file_path(owner_hwnd) {
+                                        *path = p.to_string_lossy().into_owned();
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label("Mật khẩu giải mã:");
+                            ui.add(
+                                egui::TextEdit::singleline(passphrase)
+                                    .password(!*show_passphrase)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.checkbox(show_passphrase, "Hiện mật khẩu");
+                            ui.checkbox(
+                                overwrite_duplicates,
+                                "Ghi đè hồ sơ trùng định danh (mặc định bỏ qua)",
+                            );
+                            if let Some(err) = error.as_deref() {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(245, 130, 130)),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Nhập kho").clicked() {
+                                    action_import = Some((
+                                        path.clone(),
+                                        passphrase.clone(),
+                                        *overwrite_duplicates,
+                                    ));
+                                }
+                                if ui.button("Hủy").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                }
             }
         }
 
         if close_modal {
             self.modal = None;
         }
-        if let Some((pid, existing_id, name, snapshot)) = action_save {
+        if action_cancel_login {
+            if let Some(session) = &self.login_session {
+                session.cancel();
+            }
+        }
+        if let Some((pid, mode)) = action_start_login {
+            self.start_isolated_login(pid, mode, ctx);
+        }
+        if let Some((pid, profile_id)) = action_confirm_switch {
+            self.perform_switch_profile(pid, profile_id, ctx);
+        }
+        if let Some((pid, existing_id, name, snapshot, activate)) = action_save {
             {
                 let mut core = self.core.lock().unwrap();
                 let AppCore {
@@ -1557,9 +2445,15 @@ impl App {
                     ..
                 } = &mut *core;
                 let result = match pid {
-                    ProviderId::Codex => vault.save(codex, existing_id, &name, snapshot),
-                    ProviderId::Claude => vault.save(claude, existing_id, &name, snapshot),
-                    ProviderId::Agy => vault.save(agy, existing_id, &name, snapshot),
+                    ProviderId::Codex => {
+                        vault.save_with_active(codex, existing_id, &name, snapshot, activate)
+                    }
+                    ProviderId::Claude => {
+                        vault.save_with_active(claude, existing_id, &name, snapshot, activate)
+                    }
+                    ProviderId::Agy => {
+                        vault.save_with_active(agy, existing_id, &name, snapshot, activate)
+                    }
                 };
                 core.refresh_provider_status(pid);
                 match result {
@@ -1599,12 +2493,13 @@ impl App {
                 self.sync_tray();
             }
         }
-        if let Some((id, name)) = action_rename {
+        if let Some((id, name, note, color_tag)) = action_edit_profile {
             {
                 let mut core = self.core.lock().unwrap();
-                match core.vault.rename(id, &name) {
-                    Ok(()) => core.set_notice(NoticeKind::Success, format!("Đã đổi tên thành \"{name}\".")),
-                    Err(err) => core.set_notice(NoticeKind::Error, format!("Đổi tên thất bại: {err:#}")),
+                let opt_note = (!note.trim().is_empty()).then_some(note);
+                match core.vault.update_metadata(id, &name, opt_note, color_tag) {
+                    Ok(()) => core.set_notice(NoticeKind::Success, format!("Đã cập nhật hồ sơ \"{name}\".")),
+                    Err(err) => core.set_notice(NoticeKind::Error, format!("Cập nhật hồ sơ thất bại: {err:#}")),
                 }
             }
             self.sync_tray();
@@ -1621,6 +2516,62 @@ impl App {
                 }
             }
             self.sync_tray();
+        }
+        if let Some((path, pass, confirm)) = action_export {
+            let outcome: anyhow::Result<usize> = (|| {
+                anyhow::ensure!(!path.trim().is_empty(), "Vui lòng chọn đường dẫn tệp đích");
+                anyhow::ensure!(pass == confirm, "Mật khẩu nhập lại không khớp");
+                let core = self.core.lock().unwrap();
+                vault_crypto::export_vault_to_file(&core.vault, Path::new(path.trim()), &pass)
+            })();
+            match outcome {
+                Ok(count) => {
+                    self.core.lock().unwrap().set_notice(
+                        NoticeKind::Success,
+                        format!("Đã xuất mã hoá {count} hồ sơ ra tệp."),
+                    );
+                    self.modal = None;
+                }
+                Err(err) => {
+                    if let Some(Modal::ExportVault { error, .. }) = &mut self.modal {
+                        *error = Some(format!("{err:#}"));
+                    }
+                }
+            }
+        }
+        if let Some((path, pass, overwrite)) = action_import {
+            let outcome = (|| -> anyhow::Result<store::ImportSummary> {
+                anyhow::ensure!(!path.trim().is_empty(), "Vui lòng chọn tệp kho để nhập");
+                let mut core = self.core.lock().unwrap();
+                vault_crypto::import_vault_from_file(
+                    &mut core.vault,
+                    Path::new(path.trim()),
+                    &pass,
+                    overwrite,
+                )
+            })();
+            match outcome {
+                Ok(summary) => {
+                    {
+                        let mut core = self.core.lock().unwrap();
+                        core.refresh_all_statuses();
+                        core.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "Nhập kho hoàn tất: thêm {}, cập nhật {}, bỏ qua {}.",
+                                summary.imported, summary.updated, summary.skipped
+                            ),
+                        );
+                    }
+                    self.sync_tray();
+                    self.modal = None;
+                }
+                Err(err) => {
+                    if let Some(Modal::ImportVault { error, .. }) = &mut self.modal {
+                        *error = Some(format!("{err:#}"));
+                    }
+                }
+            }
         }
     }
 }
@@ -1674,15 +2625,8 @@ fn run_controller(
                     sync_tray_model(&tray, model);
                     match res {
                         Ok(name) => {
-                            show_tray_balloon(
-                                &tray,
-                                "AISwitching",
-                                &format!(
-                                    "Đã chuyển {} sang \"{name}\". Hãy khởi động lại phiên đang chạy.",
-                                    provider.display_name()
-                                ),
-                                false,
-                            );
+                            let (title, body) = format_switch_notification(provider, &name);
+                            show_tray_balloon(&tray, &title, &body, false);
                         }
                         Err(err) => {
                             show_tray_balloon(
@@ -1909,6 +2853,25 @@ fn spawn_quota_fetch(
             let alerts = guard
                 .scheduler
                 .evaluate_low_quota_alerts(&profile, &report, &settings);
+            match &report.state {
+                QuotaState::RateLimited(msg) => {
+                    guard.log(
+                        LogLevel::Warn,
+                        &format!("Quota {} ({}): {}", profile.provider.display_name(), profile.name, msg),
+                    );
+                }
+                QuotaState::Error(err) => {
+                    guard.log(
+                        LogLevel::Error,
+                        &format!("Lỗi quota {} ({}): {}", profile.provider.display_name(), profile.name, err),
+                    );
+                }
+                _ => {}
+            }
+            for alert in &alerts {
+                let (_, body) = scheduler::format_low_quota_alert(alert);
+                guard.log(LogLevel::Warn, &body);
+            }
             let model = guard.tray_model();
             (alerts, model)
         };
@@ -1931,6 +2894,36 @@ fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egu
         }
         ctx.request_repaint();
     });
+}
+
+fn suggested_profile_name(provider: &dyn Provider, snapshot: &Snapshot) -> String {
+    let identity = provider.identity(snapshot);
+    let info = providers::profile_info(snapshot);
+    if info.auth_kind == "endpoint" {
+        let host = info
+            .base_url
+            .as_deref()
+            .and_then(|s| s.split("//").nth(1))
+            .and_then(|s| s.split('/').next())
+            .unwrap_or("API");
+        Some(format!(
+            "{} · {host}",
+            identity.label.as_deref().unwrap_or("Endpoint")
+        ))
+    } else {
+        info.email.or_else(|| identity.label.clone())
+    }
+    .unwrap_or_else(|| format!("{} mới", provider.display_name()))
+}
+
+fn format_switch_notification(provider: ProviderId, profile_name: &str) -> (String, String) {
+    (
+        "AISwitching".to_owned(),
+        format!(
+            "Đã chuyển {} sang \"{profile_name}\". Hãy khởi động lại phiên đang chạy.",
+            provider.display_name()
+        ),
+    )
 }
 
 fn sync_tray_model(tray: &Mutex<Option<TrayHandle>>, model: TrayModel) {
@@ -2030,6 +3023,14 @@ mod endpoint_form_tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn switch_notification_formats_message_without_secrets() {
+        let (title, body) = format_switch_notification(ProviderId::Codex, "work@example.com");
+        assert_eq!(title, "AISwitching");
+        assert!(body.contains("Codex"));
+        assert!(body.contains("work@example.com"));
     }
 }
 

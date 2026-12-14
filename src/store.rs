@@ -1,9 +1,74 @@
-use crate::{dpapi, fsutil::{self, Transaction}, providers::{Provider, ProviderId, Snapshot, ProfileInfo, profile_info}};
+use crate::{
+    dpapi,
+    fsutil::{self, Transaction},
+    providers::{
+        ProfileInfo, Provider, ProviderId, Snapshot, profile_info, snapshot_identity,
+        snapshot_matches_provider,
+    },
+    quota::{QuotaReport, QuotaState, select_five_hour_window},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs, io,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorTag {
+    #[default]
+    None,
+    Blue,
+    Green,
+    Yellow,
+    Orange,
+    Red,
+    Purple,
+    Gray,
+}
+
+pub const ALL_COLOR_TAGS: [ColorTag; 8] = [
+    ColorTag::None,
+    ColorTag::Blue,
+    ColorTag::Green,
+    ColorTag::Yellow,
+    ColorTag::Orange,
+    ColorTag::Red,
+    ColorTag::Purple,
+    ColorTag::Gray,
+];
+
+impl ColorTag {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Không nhãn",
+            Self::Blue => "Xanh dương",
+            Self::Green => "Xanh lá",
+            Self::Yellow => "Vàng",
+            Self::Orange => "Cam",
+            Self::Red => "Đỏ",
+            Self::Purple => "Tím",
+            Self::Gray => "Xám",
+        }
+    }
+
+    pub fn rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::None => None,
+            Self::Blue => Some((78, 148, 245)),
+            Self::Green => Some((72, 195, 130)),
+            Self::Yellow => Some((236, 194, 68)),
+            Self::Orange => Some((238, 138, 64)),
+            Self::Red => Some((228, 86, 86)),
+            Self::Purple => Some((168, 118, 240)),
+            Self::Gray => Some((148, 156, 172)),
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -14,9 +79,54 @@ pub struct Profile {
     pub plan: Option<String>,
     #[serde(default)]
     pub info: ProfileInfo,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub color_tag: ColorTag,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub imported: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfileSort {
+    #[default]
+    Default,
+    LastUsedDesc,
+    QuotaRemainingDesc,
+    NameAsc,
+}
+
+impl ProfileSort {
+    pub const ALL: [ProfileSort; 4] = [
+        ProfileSort::Default,
+        ProfileSort::LastUsedDesc,
+        ProfileSort::QuotaRemainingDesc,
+        ProfileSort::NameAsc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Mặc định",
+            Self::LastUsedDesc => "Dùng gần nhất",
+            Self::QuotaRemainingDesc => "Quota còn nhiều",
+            Self::NameAsc => "Tên A–Z",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileFilter {
+    pub query: String,
+    pub color_tag: Option<ColorTag>,
+    pub sort: ProfileSort,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -89,6 +199,10 @@ impl Vault {
         let info = profile_info(&live);
         let mut next = self.index.clone();
         let now = Utc::now();
+        let (existing_note, existing_tag) = id
+            .and_then(|eid| self.profile(eid).ok())
+            .map(|p| (p.note.clone(), p.color_tag))
+            .unwrap_or((None, ColorTag::None));
         let id = if let Some(id) = id {
             let profile = next.profiles.iter_mut().find(|p| p.id == id && p.provider == provider.id())
                 .context("Không tìm thấy hồ sơ của công cụ này")?;
@@ -102,6 +216,7 @@ impl Vault {
             let id = Uuid::new_v4();
             next.profiles.push(Profile {
                 id, provider: provider.id(), name, label: identity.label, plan: identity.plan, info,
+                note: existing_note, color_tag: existing_tag,
                 created_at: now, updated_at: now, last_used: None,
             });
             id
@@ -125,13 +240,124 @@ impl Vault {
         Ok(())
     }
 
-    pub fn rename(&mut self, id: Uuid, name: &str) -> Result<()> {
+    pub fn update_metadata(
+        &mut self,
+        id: Uuid,
+        name: &str,
+        note: Option<String>,
+        color_tag: ColorTag,
+    ) -> Result<()> {
         let mut next = self.index.clone();
         let profile = next.profiles.iter_mut().find(|p| p.id == id).context("Không tìm thấy hồ sơ")?;
         profile.name = clean_name(name)?;
+        profile.note = clean_note(note);
+        profile.color_tag = color_tag;
         profile.updated_at = Utc::now();
         let provider = profile.provider;
         self.finish(provider, next, Transaction::default())
+    }
+
+    pub fn import_entries(
+        &mut self,
+        entries: Vec<(Profile, Snapshot)>,
+        overwrite_duplicates: bool,
+    ) -> Result<ImportSummary> {
+        if entries.is_empty() {
+            return Ok(ImportSummary::default());
+        }
+        let mut next = self.index.clone();
+        let mut tx = Transaction::default();
+        let mut summary = ImportSummary::default();
+
+        // Cache existing identity keys per (provider, profile_id)
+        let mut known_keys: Vec<(ProviderId, Uuid, Option<String>)> = Vec::with_capacity(next.profiles.len());
+        for p in &next.profiles {
+            let key = self
+                .snapshot(p.id)
+                .ok()
+                .and_then(|s| snapshot_identity(p.provider, &s).key);
+            known_keys.push((p.provider, p.id, key));
+        }
+
+        let now = Utc::now();
+        for (incoming_profile, snapshot) in entries {
+            ensure!(
+                snapshot_matches_provider(incoming_profile.provider, &snapshot),
+                "Snapshot không khớp công cụ của hồ sơ \"{}\"",
+                incoming_profile.name
+            );
+            let name = clean_name(&incoming_profile.name)?;
+            let note = clean_note(incoming_profile.note);
+            let identity = snapshot_identity(incoming_profile.provider, &snapshot);
+            let info = profile_info(&snapshot);
+
+            let dup_id = if let Some(ref key) = identity.key {
+                known_keys
+                    .iter()
+                    .find(|(prov, _, k)| *prov == incoming_profile.provider && k.as_deref() == Some(key))
+                    .map(|(_, id, _)| *id)
+            } else {
+                next.profiles
+                    .iter()
+                    .find(|p| p.id == incoming_profile.id && p.provider == incoming_profile.provider)
+                    .map(|p| p.id)
+            };
+
+            if let Some(existing_id) = dup_id {
+                if !overwrite_duplicates {
+                    summary.skipped += 1;
+                    continue;
+                }
+                let target = next
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.id == existing_id)
+                    .context("Hồ sơ trùng không tồn tại")?;
+                target.name = name;
+                target.label = identity.label;
+                target.plan = identity.plan;
+                target.info = info;
+                target.note = note;
+                target.color_tag = incoming_profile.color_tag;
+                target.updated_at = now;
+                self.stage_snapshot(&mut tx, existing_id, &snapshot)?;
+                summary.updated += 1;
+            } else {
+                let id = if next.profiles.iter().any(|p| p.id == incoming_profile.id) {
+                    Uuid::new_v4()
+                } else {
+                    incoming_profile.id
+                };
+                next.profiles.push(Profile {
+                    id,
+                    provider: incoming_profile.provider,
+                    name,
+                    label: identity.label.or(incoming_profile.label),
+                    plan: identity.plan.or(incoming_profile.plan),
+                    info,
+                    note,
+                    color_tag: incoming_profile.color_tag,
+                    created_at: incoming_profile.created_at,
+                    updated_at: now,
+                    last_used: incoming_profile.last_used,
+                });
+                known_keys.push((incoming_profile.provider, id, identity.key));
+                self.stage_snapshot(&mut tx, id, &snapshot)?;
+                summary.imported += 1;
+            }
+        }
+
+        if summary.imported == 0 && summary.updated == 0 {
+            return Ok(summary);
+        }
+
+        tx.file(
+            &self.root.join("profiles.json"),
+            Some(serde_json::to_vec_pretty(&next)?),
+        )?;
+        self.commit_named_backup("import", tx)?;
+        self.index = next;
+        Ok(summary)
     }
 
     pub fn delete(&mut self, id: Uuid) -> Result<()> {
@@ -185,7 +411,11 @@ impl Vault {
     }
 
     pub fn commit_with_backup(&self, provider: ProviderId, tx: Transaction<'_>) -> Result<()> {
-        let root = self.backup_root().join(provider.slug());
+        self.commit_named_backup(provider.slug(), tx)
+    }
+
+    pub fn commit_named_backup(&self, folder: &str, tx: Transaction<'_>) -> Result<()> {
+        let root = self.backup_root().join(folder);
         let timestamp = format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%S%.9fZ"), Uuid::new_v4());
         fsutil::atomic_write(&root.join(timestamp).join("backup.dpapi"), &dpapi::seal(&tx.backup_bytes()?)?)?;
         let result = tx.commit();
@@ -220,6 +450,90 @@ fn clean_name(name: &str) -> Result<String> {
     let name = name.trim();
     ensure!(!name.is_empty(), "Tên hồ sơ không được để trống");
     Ok(name.to_owned())
+}
+
+fn clean_note(note: Option<String>) -> Option<String> {
+    note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+pub fn quota_remaining_score(report: Option<&QuotaReport>) -> Option<f32> {
+    let report = report?;
+    match &report.state {
+        QuotaState::Ok {
+            windows,
+            limit_reached,
+            ..
+        } => {
+            if *limit_reached {
+                Some(0.0)
+            } else {
+                select_five_hour_window(windows).map(|w| w.remaining_percent.clamp(0.0, 100.0))
+            }
+        }
+        QuotaState::Message(_) | QuotaState::RateLimited(_) | QuotaState::Error(_) => None,
+    }
+}
+
+pub fn filter_and_sort_profiles<'a>(
+    profiles: &'a [Profile],
+    filter: &ProfileFilter,
+    quotas: &HashMap<Uuid, QuotaReport>,
+) -> Vec<&'a Profile> {
+    let q = filter.query.trim().to_lowercase();
+    let mut list: Vec<&'a Profile> = profiles
+        .iter()
+        .filter(|p| {
+            if let Some(tag) = filter.color_tag {
+                if p.color_tag != tag {
+                    return false;
+                }
+            }
+            if q.is_empty() {
+                return true;
+            }
+            let haystacks = [
+                Some(p.name.as_str()),
+                p.label.as_deref(),
+                p.plan.as_deref(),
+                p.note.as_deref(),
+                p.info.email.as_deref(),
+                p.info.organization.as_deref(),
+                p.info.base_url.as_deref(),
+                p.info.model.as_deref(),
+                Some(p.color_tag.label()),
+            ];
+            haystacks
+                .into_iter()
+                .flatten()
+                .any(|field| field.to_lowercase().contains(&q))
+        })
+        .collect();
+
+    match filter.sort {
+        ProfileSort::Default => {}
+        ProfileSort::LastUsedDesc => {
+            list.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        }
+        ProfileSort::QuotaRemainingDesc => {
+            list.sort_by(|a, b| {
+                let sa = quota_remaining_score(quotas.get(&a.id));
+                let sb = quota_remaining_score(quotas.get(&b.id));
+                match (sb, sa) {
+                    (Some(vb), Some(va)) => vb
+                        .total_cmp(&va)
+                        .then_with(|| b.last_used.cmp(&a.last_used)),
+                    (Some(_), None) => std::cmp::Ordering::Greater,
+                    (None, Some(_)) => std::cmp::Ordering::Less,
+                    (None, None) => b.last_used.cmp(&a.last_used),
+                }
+            });
+        }
+        ProfileSort::NameAsc => {
+            list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        }
+    }
+
+    list
 }
 
 fn prune(root: &Path) -> io::Result<()> {
@@ -311,7 +625,9 @@ mod tests {
 
         // Perform 12 renames to ensure backups are pruned to at most 10
         for i in 0..12 {
-            vault.rename(id_b, &format!("Hồ sơ B {i}")).unwrap();
+            vault
+                .update_metadata(id_b, &format!("Hồ sơ B {i}"), None, ColorTag::None)
+                .unwrap();
         }
         let backup_entries = fs::read_dir(vault.backup_root().join("codex"))
             .unwrap()
@@ -358,6 +674,155 @@ mod tests {
         assert_eq!(
             std::fs::read(gemini_dir.0.join("jetski-standalone-oauth-token")).unwrap(),
             cred_a
+        );
+    }
+
+    #[test]
+    fn updates_note_and_color_tag_and_deserializes_legacy_profiles_json() {
+        let vault_dir = TestDir::new();
+        let codex_dir = TestDir::new();
+        let codex = Codex(codex_dir.0.clone());
+
+        let legacy_id = Uuid::new_v4();
+        let now = Utc::now();
+        let legacy_json = serde_json::json!({
+            "profiles": [{
+                "id": legacy_id,
+                "provider": "codex",
+                "name": "legacy@example.com",
+                "label": "legacy@example.com",
+                "plan": "plus",
+                "created_at": now,
+                "updated_at": now,
+                "last_used": null
+            }],
+            "active": {}
+        });
+        fsutil::atomic_write(
+            &vault_dir.0.join("profiles.json"),
+            &serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut vault = Vault::load(vault_dir.0.clone()).unwrap();
+        assert_eq!(vault.profiles()[0].note, None);
+        assert_eq!(vault.profiles()[0].color_tag, ColorTag::None);
+
+        vault
+            .update_metadata(
+                legacy_id,
+                "Work Primary",
+                Some("  Dùng cho dự án chính  ".into()),
+                ColorTag::Green,
+            )
+            .unwrap();
+        let reloaded = Vault::load(vault_dir.0.clone()).unwrap();
+        assert_eq!(reloaded.profiles()[0].name, "Work Primary");
+        assert_eq!(
+            reloaded.profiles()[0].note.as_deref(),
+            Some("Dùng cho dự án chính")
+        );
+        assert_eq!(reloaded.profiles()[0].color_tag, ColorTag::Green);
+        let _ = codex;
+    }
+
+    #[test]
+    fn filters_by_query_and_color_tag_and_sorts_by_last_used_and_quota() {
+        use crate::quota::QuotaWindow;
+        let now = Utc::now();
+        let p1 = Profile {
+            id: Uuid::new_v4(),
+            provider: ProviderId::Codex,
+            name: "Alpha".into(),
+            label: Some("alpha@example.com".into()),
+            plan: Some("plus".into()),
+            info: ProfileInfo::default(),
+            note: Some("Tài khoản dự phòng".into()),
+            color_tag: ColorTag::Blue,
+            created_at: now,
+            updated_at: now,
+            last_used: Some(now - chrono::Duration::hours(5)),
+        };
+        let mut p2 = p1.clone();
+        p2.id = Uuid::new_v4();
+        p2.name = "Beta".into();
+        p2.label = Some("beta@example.com".into());
+        p2.note = Some("Công việc".into());
+        p2.color_tag = ColorTag::Green;
+        p2.last_used = Some(now - chrono::Duration::hours(1));
+
+        let mut p3 = p1.clone();
+        p3.id = Uuid::new_v4();
+        p3.name = "Gamma".into();
+        p3.label = Some("gamma@example.com".into());
+        p3.note = None;
+        p3.color_tag = ColorTag::Blue;
+        p3.last_used = None;
+
+        let profiles = vec![p1.clone(), p2.clone(), p3.clone()];
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            p1.id,
+            QuotaReport::now(QuotaState::Ok {
+                plan: None,
+                windows: vec![QuotaWindow {
+                    label: "5 giờ".into(),
+                    remaining_percent: 85.0,
+                    reset_at: None,
+                    disabled: false,
+                }],
+                limit_reached: false,
+            }),
+        );
+        quotas.insert(
+            p2.id,
+            QuotaReport::now(QuotaState::Ok {
+                plan: None,
+                windows: vec![QuotaWindow {
+                    label: "5 giờ".into(),
+                    remaining_percent: 25.0,
+                    reset_at: None,
+                    disabled: false,
+                }],
+                limit_reached: false,
+            }),
+        );
+
+        let filtered = filter_and_sort_profiles(
+            &profiles,
+            &ProfileFilter {
+                query: "dự phòng".into(),
+                color_tag: Some(ColorTag::Blue),
+                sort: ProfileSort::Default,
+            },
+            &quotas,
+        );
+        assert_eq!(filtered.iter().map(|p| p.id).collect::<Vec<_>>(), vec![p1.id]);
+
+        let sorted_last_used = filter_and_sort_profiles(
+            &profiles,
+            &ProfileFilter {
+                sort: ProfileSort::LastUsedDesc,
+                ..Default::default()
+            },
+            &quotas,
+        );
+        assert_eq!(
+            sorted_last_used.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![p2.id, p1.id, p3.id]
+        );
+
+        let sorted_quota = filter_and_sort_profiles(
+            &profiles,
+            &ProfileFilter {
+                sort: ProfileSort::QuotaRemainingDesc,
+                ..Default::default()
+            },
+            &quotas,
+        );
+        assert_eq!(
+            sorted_quota.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![p1.id, p2.id, p3.id]
         );
     }
 }

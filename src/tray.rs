@@ -734,6 +734,8 @@ mod tests {
                 auth_kind: "oauth".into(),
                 ..Default::default()
             },
+            note: None,
+            color_tag: crate::store::ColorTag::None,
             created_at: now,
             updated_at: now,
             last_used: None,

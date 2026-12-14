@@ -199,6 +199,31 @@ pub(crate) fn endpoint_identity(config: &str, key: Option<&str>) -> Identity {
         key: Some(fingerprint("endpoint", &format!("{config}\0{}", key.unwrap_or_default()))) }
 }
 
+struct NoopCredentials;
+impl crate::wincred::Credentials for NoopCredentials {
+    fn read(&self, _target: &str) -> Result<Option<Vec<u8>>> { Ok(None) }
+    fn write(&self, _target: &str, _user: &str, _bytes: &[u8]) -> Result<()> { Ok(()) }
+    fn delete(&self, _target: &str) -> Result<()> { Ok(()) }
+}
+
+pub fn snapshot_matches_provider(provider: ProviderId, snapshot: &Snapshot) -> bool {
+    match (provider, snapshot) {
+        (ProviderId::Codex, Snapshot::Codex(_))
+        | (ProviderId::Claude, Snapshot::Claude { .. })
+        | (ProviderId::Agy, Snapshot::Agy { .. }) => true,
+        (p, Snapshot::Endpoint { provider: sp, .. }) => p == *sp,
+        _ => false,
+    }
+}
+
+pub fn snapshot_identity(provider: ProviderId, snapshot: &Snapshot) -> Identity {
+    match provider {
+        ProviderId::Codex => Codex(PathBuf::new()).identity(snapshot),
+        ProviderId::Claude => Claude { config: PathBuf::new(), home: PathBuf::new() }.identity(snapshot),
+        ProviderId::Agy => Agy { gemini: PathBuf::new(), credentials: NoopCredentials }.identity(snapshot),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

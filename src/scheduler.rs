@@ -220,6 +220,8 @@ mod tests {
                 auth_kind: auth_kind.to_owned(),
                 ..Default::default()
             },
+            note: None,
+            color_tag: crate::store::ColorTag::None,
             created_at: now,
             updated_at: now,
             last_used: None,
