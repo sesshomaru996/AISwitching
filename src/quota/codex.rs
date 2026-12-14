@@ -55,11 +55,8 @@ pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
     };
 
     let status = resp.status().as_u16();
-    if status == 401 || status == 403 {
-        return QuotaState::Message(EXPIRED_MSG.into());
-    }
-    if !(200..300).contains(&status) {
-        return QuotaState::Error(format!("Máy chủ Codex trả về lỗi HTTP {status}"));
+    if let Some(err_state) = classify_http_error(status) {
+        return err_state;
     }
 
     let body = match resp.body_mut().read_to_string() {
@@ -68,6 +65,35 @@ pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
     };
 
     parse_usage(&body, Utc::now())
+}
+
+pub(crate) fn classify_http_error(status: u16) -> Option<QuotaState> {
+    match status {
+        401 | 403 => Some(QuotaState::Message(EXPIRED_MSG.into())),
+        429 => Some(QuotaState::RateLimited(
+            "Máy chủ Codex giới hạn tần suất (HTTP 429) — tạm dừng tự kiểm tra 30 phút".into(),
+        )),
+        s if !(200..300).contains(&s) => {
+            Some(QuotaState::Error(format!("Máy chủ Codex trả về lỗi HTTP {s}")))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_auth_expired(auth_bytes: &[u8], now: DateTime<Utc>) -> bool {
+    let Ok(auth) = parse(auth_bytes) else {
+        return true;
+    };
+    if auth["auth_mode"].as_str() == Some("apikey")
+        || (token(&auth["OPENAI_API_KEY"]).is_some()
+            && token(&auth["tokens"]["access_token"]).is_none())
+    {
+        return false;
+    }
+    let Some(access_token) = token(&auth["tokens"]["access_token"]) else {
+        return true;
+    };
+    is_jwt_expired(access_token, now)
 }
 
 fn is_jwt_expired(access_token: &str, now: DateTime<Utc>) -> bool {
@@ -223,5 +249,13 @@ mod tests {
         let apikey = br#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test1234"}"#;
         assert!(matches!(fetch(apikey), QuotaState::Message(msg) if msg.contains("API key")));
         assert!(matches!(parse_usage("{}", Utc::now()), QuotaState::Error(_)));
+    }
+
+    #[test]
+    fn classifies_http_429_as_rate_limited() {
+        assert!(matches!(classify_http_error(429), Some(QuotaState::RateLimited(_))));
+        assert!(matches!(classify_http_error(401), Some(QuotaState::Message(_))));
+        assert!(matches!(classify_http_error(500), Some(QuotaState::Error(_))));
+        assert!(classify_http_error(200).is_none());
     }
 }

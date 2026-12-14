@@ -1,0 +1,126 @@
+use crate::fsutil;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const ALLOWED_INTERVALS: [u32; 4] = [5, 15, 30, 60];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaCheckScope {
+    ActiveOnly,
+    AllOAuth,
+}
+
+impl Default for QuotaCheckScope {
+    fn default() -> Self {
+        Self::ActiveOnly
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub auto_check_quota: bool,
+    pub quota_interval_minutes: u32,
+    pub quota_check_scope: QuotaCheckScope,
+    pub low_quota_alert_enabled: bool,
+    pub low_quota_threshold_percent: u8,
+    pub minimize_to_tray_on_close: bool,
+    pub start_minimized_to_tray: bool,
+    pub launch_on_startup: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            auto_check_quota: false,
+            quota_interval_minutes: 15,
+            quota_check_scope: QuotaCheckScope::ActiveOnly,
+            low_quota_alert_enabled: true,
+            low_quota_threshold_percent: 15,
+            minimize_to_tray_on_close: true,
+            start_minimized_to_tray: false,
+            launch_on_startup: false,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn sanitize(&mut self) {
+        if !ALLOWED_INTERVALS.contains(&self.quota_interval_minutes) {
+            self.quota_interval_minutes = 15;
+        }
+        self.low_quota_threshold_percent = self.low_quota_threshold_percent.clamp(1, 95);
+    }
+}
+
+pub fn settings_path(vault_root: &Path) -> PathBuf {
+    vault_root.join("settings.json")
+}
+
+pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
+    let mut settings = fsutil::read(&settings_path(vault_root))?
+        .map(|bytes| serde_json::from_slice::<AppSettings>(&bytes).context("settings.json không hợp lệ"))
+        .transpose()?
+        .unwrap_or_default();
+    settings.sanitize();
+    Ok(settings)
+}
+
+pub fn save_settings(vault_root: &Path, settings: &AppSettings) -> Result<()> {
+    let mut clean = settings.clone();
+    clean.sanitize();
+    let bytes = serde_json::to_vec_pretty(&clean)?;
+    fsutil::atomic_write(&settings_path(vault_root), &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsutil::TestDir;
+
+    #[test]
+    fn settings_defaults_match_spec() {
+        let s = AppSettings::default();
+        assert!(!s.auto_check_quota);
+        assert_eq!(s.quota_interval_minutes, 15);
+        assert_eq!(s.quota_check_scope, QuotaCheckScope::ActiveOnly);
+        assert!(s.low_quota_alert_enabled);
+        assert_eq!(s.low_quota_threshold_percent, 15);
+        assert!(s.minimize_to_tray_on_close);
+        assert!(!s.start_minimized_to_tray);
+        assert!(!s.launch_on_startup);
+    }
+
+    #[test]
+    fn settings_roundtrip_and_sanitize() {
+        let dir = TestDir::new();
+        let raw = AppSettings {
+            auto_check_quota: true,
+            quota_interval_minutes: 99,
+            quota_check_scope: QuotaCheckScope::AllOAuth,
+            low_quota_alert_enabled: false,
+            low_quota_threshold_percent: 120,
+            minimize_to_tray_on_close: false,
+            start_minimized_to_tray: true,
+            launch_on_startup: true,
+        };
+        save_settings(&dir.0, &raw).unwrap();
+        let loaded = load_settings(&dir.0).unwrap();
+        assert!(loaded.auto_check_quota);
+        assert_eq!(loaded.quota_interval_minutes, 15);
+        assert_eq!(loaded.quota_check_scope, QuotaCheckScope::AllOAuth);
+        assert!(!loaded.low_quota_alert_enabled);
+        assert_eq!(loaded.low_quota_threshold_percent, 95);
+        assert!(!loaded.minimize_to_tray_on_close);
+        assert!(loaded.start_minimized_to_tray);
+        assert!(loaded.launch_on_startup);
+    }
+
+    #[test]
+    fn settings_missing_file_returns_defaults() {
+        let dir = TestDir::new();
+        assert_eq!(load_settings(&dir.0).unwrap(), AppSettings::default());
+    }
+}

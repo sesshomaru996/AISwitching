@@ -1,18 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod dpapi;
 mod fsutil;
+mod instance;
 mod process;
 mod providers;
 mod quota;
+mod scheduler;
+mod settings;
 mod store;
+mod tray;
 mod wincred;
 
 use crate::{
     fsutil::Transaction,
-    providers::{Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
+    providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
     quota::{QuotaReport, QuotaState, QuotaWindow},
+    scheduler::SchedulerState,
+    settings::{ALLOWED_INTERVALS, AppSettings, QuotaCheckScope},
     store::{Profile, Vault},
+    tray::{TrayAction, TrayHandle, TrayModel},
     wincred::WindowsCredentials,
 };
 use chrono::{DateTime, Local, Utc};
@@ -23,15 +31,26 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [940.0, 620.0];
 
 fn main() -> eframe::Result<()> {
+    let _single_instance = match instance::SingleInstance::acquire(instance::APP_MUTEX_NAME) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            let _ = instance::notify_existing_instance(tray::TRAY_WINDOW_CLASS);
+            return Ok(());
+        }
+        Err(_) => None,
+    };
+
     let paths = AppPaths::from_env();
     let initial_size = store::read_window_size(&paths.vault_root).unwrap_or(DEFAULT_WINDOW_SIZE);
 
@@ -86,9 +105,10 @@ impl AppPaths {
     }
 }
 
-enum BgEvent {
-    QuotaResult { id: Uuid, report: QuotaReport },
-    RunningProcesses { provider: ProviderId, procs: Vec<String> },
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivePage {
+    Provider(ProviderId),
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,9 +119,17 @@ enum NoticeKind {
     Error,
 }
 
+#[derive(Clone)]
 struct Notice {
     kind: NoticeKind,
     text: String,
+}
+
+enum ControllerCmd {
+    Tray(TrayAction),
+    CheckQuotaNow,
+    SettingsChanged,
+    Shutdown,
 }
 
 enum Modal {
@@ -110,7 +138,13 @@ enum Modal {
         snapshot: Snapshot,
         duplicate: Option<(Uuid, String)>,
     },
-    Endpoint { provider: ProviderId, name: String, base_url: String, key: String, model: String },
+    Endpoint {
+        provider: ProviderId,
+        name: String,
+        base_url: String,
+        key: String,
+        model: String,
+    },
     Rename {
         id: Uuid,
         name: String,
@@ -121,30 +155,24 @@ enum Modal {
     },
 }
 
-struct App {
+struct AppCore {
     vault_root: PathBuf,
     vault: Vault,
     codex: Codex,
     claude: Claude,
     agy: Agy<WindowsCredentials>,
-    selected: ProviderId,
     statuses: HashMap<ProviderId, Status>,
     codex_mode: Option<String>,
     running_procs: HashMap<ProviderId, Vec<String>>,
     quotas: HashMap<Uuid, QuotaReport>,
     quota_loading: HashSet<Uuid>,
-    bg_tx: Sender<BgEvent>,
-    bg_rx: Receiver<BgEvent>,
-    modal: Option<Modal>,
+    settings: AppSettings,
+    scheduler: SchedulerState,
     notice: Notice,
-    initial_size: [f32; 2],
-    last_window_size: Option<[f32; 2]>,
 }
 
-impl App {
-    fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, initial_size: [f32; 2]) -> Self {
-        configure_fonts_and_theme(&cc.egui_ctx);
-
+impl AppCore {
+    fn new(paths: AppPaths) -> Self {
         let codex = Codex(paths.codex_home);
         let claude = Claude {
             config: paths.claude_config,
@@ -155,7 +183,7 @@ impl App {
             credentials: WindowsCredentials,
         };
 
-        let (vault, notice) = match Vault::load(paths.vault_root.clone()) {
+        let (vault, mut notice) = match Vault::load(paths.vault_root.clone()) {
             Ok(vault) => (
                 vault,
                 Notice {
@@ -172,29 +200,34 @@ impl App {
             ),
         };
 
-        let (bg_tx, bg_rx) = mpsc::channel();
+        let settings = match settings::load_settings(&paths.vault_root) {
+            Ok(s) => s,
+            Err(err) => {
+                notice = Notice {
+                    kind: NoticeKind::Warning,
+                    text: format!("Lỗi đọc settings.json, dùng mặc định: {err:#}"),
+                };
+                AppSettings::default()
+            }
+        };
 
-        let mut app = Self {
+        let mut core = Self {
             vault_root: paths.vault_root,
             vault,
             codex,
             claude,
             agy,
-            selected: ProviderId::Codex,
             statuses: HashMap::new(),
             codex_mode: None,
             running_procs: HashMap::new(),
             quotas: HashMap::new(),
             quota_loading: HashSet::new(),
-            bg_tx,
-            bg_rx,
-            modal: None,
+            settings,
+            scheduler: SchedulerState::default(),
             notice,
-            initial_size,
-            last_window_size: None,
         };
-        app.refresh_all_statuses();
-        app
+        core.refresh_all_statuses();
+        core
     }
 
     fn provider(&self, id: ProviderId) -> &dyn Provider {
@@ -206,7 +239,7 @@ impl App {
     }
 
     fn refresh_all_statuses(&mut self) {
-        for pid in [ProviderId::Codex, ProviderId::Claude, ProviderId::Agy] {
+        for pid in ALL_PROVIDERS {
             let status = self.provider(pid).detect();
             self.statuses.insert(pid, status);
         }
@@ -228,29 +261,6 @@ impl App {
         };
     }
 
-    fn drain_bg_events(&mut self) {
-        while let Ok(event) = self.bg_rx.try_recv() {
-            match event {
-                BgEvent::QuotaResult { id, report } => {
-                    self.quota_loading.remove(&id);
-                    self.quotas.insert(id, report);
-                }
-                BgEvent::RunningProcesses { provider, procs } => {
-                    self.running_procs.insert(provider, procs);
-                }
-            }
-        }
-    }
-
-    fn spawn_process_check(&self, provider: ProviderId, ctx: egui::Context) {
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let procs = process::running_for(provider);
-            let _ = tx.send(BgEvent::RunningProcesses { provider, procs });
-            ctx.request_repaint();
-        });
-    }
-
     fn is_live_agy_profile(&self, id: Uuid) -> bool {
         let Some(status) = self.statuses.get(&ProviderId::Agy) else {
             return false;
@@ -261,7 +271,6 @@ impl App {
         if self.vault.active(ProviderId::Agy) == Some(id) {
             return true;
         }
-        // Fallback: compare live agy identity key with saved profile snapshot
         if let (Ok(Some(live)), Ok(saved)) = (self.agy.capture_optional(), self.vault.snapshot(id)) {
             let live_id = self.agy.identity(&live);
             let saved_id = self.agy.identity(&saved);
@@ -272,152 +281,30 @@ impl App {
         false
     }
 
-    fn start_quota_check(&mut self, profile: &Profile, ctx: &egui::Context) {
-        if self.quota_loading.contains(&profile.id) {
-            return;
+    fn live_agy_profile_id(&self) -> Option<Uuid> {
+        let active = self.vault.active(ProviderId::Agy);
+        if let Some(id) = active.filter(|id| self.is_live_agy_profile(*id)) {
+            return Some(id);
         }
-        let snapshot = match self.vault.snapshot(profile.id) {
-            Ok(snap) => snap,
-            Err(err) => {
-                self.quotas.insert(
-                    profile.id,
-                    QuotaReport::now(QuotaState::Error(format!("Không đọc được snapshot: {err:#}"))),
-                );
-                return;
-            }
-        };
-        let is_live_agy = profile.provider == ProviderId::Agy && self.is_live_agy_profile(profile.id);
-        let id = profile.id;
-        let tx = self.bg_tx.clone();
-        let ctx_clone = ctx.clone();
-        self.quota_loading.insert(id);
-        std::thread::spawn(move || {
-            let report = quota::fetch_for_snapshot(&snapshot, is_live_agy);
-            let _ = tx.send(BgEvent::QuotaResult { id, report });
-            ctx_clone.request_repaint();
-        });
+        self.vault
+            .profiles()
+            .iter()
+            .find(|p| p.provider == ProviderId::Agy && self.is_live_agy_profile(p.id))
+            .map(|p| p.id)
     }
 
-    fn action_begin_save_current(&mut self, pid: ProviderId) {
-        let provider = self.provider(pid);
-        let live = match provider.capture() {
-            Ok(snap) => snap,
-            Err(err) => {
-                self.set_notice(NoticeKind::Warning, format!("Không thể lưu: {err:#}"));
-                return;
+    fn active_map(&self) -> HashMap<ProviderId, Uuid> {
+        let mut map = HashMap::new();
+        for pid in ALL_PROVIDERS {
+            if let Some(id) = self.vault.active(pid) {
+                map.insert(pid, id);
             }
-        };
-        let identity = provider.identity(&live);
-        let info = providers::profile_info(&live);
-        let suggested_name = if info.auth_kind == "endpoint" {
-            let host = info.base_url.as_deref().and_then(|s| s.split("//").nth(1)).and_then(|s| s.split('/').next()).unwrap_or("API");
-            Some(format!("{} · {host}", identity.label.as_deref().unwrap_or("Endpoint")))
-        } else { info.email.or_else(|| identity.label.clone()) }
-            .unwrap_or_else(|| format!("{} mới", provider.display_name()));
-
-        let duplicate = match self.vault.duplicate(provider, &live) {
-            Ok(Some(dup_id)) => self
-                .vault
-                .profiles()
-                .iter()
-                .find(|p| p.id == dup_id)
-                .map(|p| (dup_id, p.name.clone())),
-            Ok(None) => None,
-            Err(err) => {
-                self.set_notice(NoticeKind::Error, format!("Không thể kiểm tra hồ sơ trùng: {err:#}"));
-                return;
-            }
-        };
-
-        if duplicate.is_none() {
-            let result = match pid {
-                ProviderId::Codex => self.vault.save(&self.codex, None, &suggested_name, live),
-                ProviderId::Claude => self.vault.save(&self.claude, None, &suggested_name, live),
-                ProviderId::Agy => self.vault.save(&self.agy, None, &suggested_name, live),
-            };
-            self.refresh_provider_status(pid);
-            match result {
-                Ok(_) => self.set_notice(NoticeKind::Success, format!("Đã lưu hồ sơ \"{suggested_name}\".")),
-                Err(err) => self.set_notice(NoticeKind::Error, format!("Lưu hồ sơ thất bại: {err:#}")),
-            }
-            return;
         }
-        self.modal = Some(Modal::SaveCurrent {
-            provider: pid,
-            snapshot: live,
-            duplicate,
-        });
+        map
     }
 
-    fn action_switch_profile(&mut self, pid: ProviderId, id: Uuid, profile_name: &str, ctx: &egui::Context) {
-        let result = match pid {
-            ProviderId::Codex => self.vault.switch(&self.codex, id),
-            ProviderId::Claude => self.vault.switch(&self.claude, id),
-            ProviderId::Agy => self.vault.switch(&self.agy, id),
-        };
-        self.refresh_provider_status(pid);
-        self.spawn_process_check(pid, ctx.clone());
-        match result {
-            Ok(()) => self.set_notice(
-                NoticeKind::Success,
-                format!(
-                    "Đã chuyển sang \"{profile_name}\". Khởi động lại phiên Codex/Claude/agy đang chạy để dùng tài khoản mới."
-                ),
-            ),
-            Err(err) => self.set_notice(NoticeKind::Error, format!("Chuyển tài khoản thất bại: {err:#}")),
-        }
-    }
-
-    fn action_update_from_current(&mut self, pid: ProviderId, id: Uuid, profile_name: &str) {
-        let live = match self.provider(pid).capture() {
-            Ok(snap) => snap,
-            Err(err) => {
-                self.set_notice(NoticeKind::Warning, format!("Không thể cập nhật: {err:#}"));
-                return;
-            }
-        };
-        let result = match pid {
-            ProviderId::Codex => self.vault.update(&self.codex, id, live),
-            ProviderId::Claude => self.vault.update(&self.claude, id, live),
-            ProviderId::Agy => self.vault.update(&self.agy, id, live),
-        };
-        self.refresh_provider_status(pid);
-        match result {
-            Ok(()) => self.set_notice(
-                NoticeKind::Success,
-                format!("Đã cập nhật hồ sơ \"{profile_name}\" từ phiên đăng nhập hiện tại."),
-            ),
-            Err(err) => self.set_notice(NoticeKind::Error, format!("Cập nhật thất bại: {err:#}")),
-        }
-    }
-
-    fn action_switch_codex_to_file_mode(&mut self) {
-        let mut tx = Transaction::default();
-        if let Err(err) = self.codex.stage_file_mode(&mut tx) {
-            self.set_notice(NoticeKind::Error, format!("Không thể đổi chế độ Codex: {err:#}"));
-            return;
-        }
-        match self.vault.commit_with_backup(ProviderId::Codex, tx) {
-            Ok(()) => {
-                self.refresh_provider_status(ProviderId::Codex);
-                self.set_notice(
-                    NoticeKind::Success,
-                    "Đã chuyển Codex sang lưu file (đã sao lưu config.toml). Hãy chạy `codex login` một lần rồi bấm Lưu tài khoản hiện tại.",
-                );
-            }
-            Err(err) => self.set_notice(NoticeKind::Error, format!("Lưu config.toml thất bại: {err:#}")),
-        }
-    }
-
-    fn open_backup_folder(&mut self) {
-        let dir = self.vault.backup_root();
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.set_notice(NoticeKind::Error, format!("Không tạo được thư mục backup: {err}"));
-            return;
-        }
-        if let Err(err) = Command::new("explorer.exe").arg(&dir).spawn() {
-            self.set_notice(NoticeKind::Error, format!("Không mở được Explorer: {err}"));
-        }
+    fn tray_model(&self) -> TrayModel {
+        tray::build_tray_model(self.vault.profiles(), &self.active_map(), &self.quotas)
     }
 
     fn active_profile_name(&self, pid: ProviderId) -> Option<String> {
@@ -428,15 +315,337 @@ impl App {
             .find(|p| p.id == active_id && p.provider == pid)
             .map(|p| p.name.clone())
     }
+
+    fn switch_profile(&mut self, pid: ProviderId, id: Uuid) -> anyhow::Result<String> {
+        let profile_name = self
+            .vault
+            .profiles()
+            .iter()
+            .find(|p| p.id == id && p.provider == pid)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| anyhow::anyhow!("Không tìm thấy hồ sơ"))?;
+
+        let result = match pid {
+            ProviderId::Codex => self.vault.switch(&self.codex, id),
+            ProviderId::Claude => self.vault.switch(&self.claude, id),
+            ProviderId::Agy => self.vault.switch(&self.agy, id),
+        };
+        self.refresh_provider_status(pid);
+        match result {
+            Ok(()) => {
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!(
+                        "Đã chuyển sang \"{profile_name}\". Khởi động lại phiên Codex/Claude/agy đang chạy để dùng tài khoản mới."
+                    ),
+                );
+                Ok(profile_name)
+            }
+            Err(err) => {
+                self.set_notice(NoticeKind::Error, format!("Chuyển tài khoản thất bại: {err:#}"));
+                Err(err)
+            }
+        }
+    }
+}
+
+struct App {
+    core: Arc<Mutex<AppCore>>,
+    tray: Arc<Mutex<Option<TrayHandle>>>,
+    cmd_tx: Sender<ControllerCmd>,
+    controller_thread: Option<std::thread::JoinHandle<()>>,
+    main_hwnd: Arc<AtomicIsize>,
+    allow_exit: Arc<AtomicBool>,
+    hwnd_captured: bool,
+    startup_hide_applied: bool,
+    page: ActivePage,
+    modal: Option<Modal>,
+    initial_size: [f32; 2],
+    last_window_size: Option<[f32; 2]>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, initial_size: [f32; 2]) -> Self {
+        configure_fonts_and_theme(&cc.egui_ctx);
+
+        let core = Arc::new(Mutex::new(AppCore::new(paths)));
+        let initial_model = core.lock().unwrap().tray_model();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ControllerCmd>();
+        let (tray_tx, tray_rx) = mpsc::channel::<TrayAction>();
+
+        let tray_handle = TrayHandle::start(initial_model, tray_tx);
+        let tray = Arc::new(Mutex::new(tray_handle));
+
+        let cmd_tx_fwd = cmd_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(action) = tray_rx.recv() {
+                if cmd_tx_fwd.send(ControllerCmd::Tray(action)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let main_hwnd = Arc::new(AtomicIsize::new(0));
+        let allow_exit = Arc::new(AtomicBool::new(false));
+
+        let core_bg = Arc::clone(&core);
+        let tray_bg = Arc::clone(&tray);
+        let ctx_bg = cc.egui_ctx.clone();
+        let hwnd_bg = Arc::clone(&main_hwnd);
+        let exit_bg = Arc::clone(&allow_exit);
+
+        let controller_thread = std::thread::Builder::new()
+            .name("aiswitching-controller".to_owned())
+            .spawn(move || {
+                run_controller(core_bg, tray_bg, ctx_bg, hwnd_bg, exit_bg, cmd_rx);
+            })
+            .ok();
+
+        Self {
+            core,
+            tray,
+            cmd_tx,
+            controller_thread,
+            main_hwnd,
+            allow_exit,
+            hwnd_captured: false,
+            startup_hide_applied: false,
+            page: ActivePage::Provider(ProviderId::Codex),
+            modal: None,
+            initial_size,
+            last_window_size: None,
+        }
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn sync_tray(&self) {
+        let model = self.core.lock().unwrap().tray_model();
+        sync_tray_model(&self.tray, model);
+    }
+
+    fn start_quota_check(&self, profile: &Profile, ctx: &egui::Context) {
+        spawn_quota_fetch(
+            Arc::clone(&self.core),
+            Arc::clone(&self.tray),
+            ctx.clone(),
+            profile.clone(),
+            false,
+        );
+    }
+
+    fn action_begin_save_current(&mut self, pid: ProviderId) {
+        let (live, suggested_name, duplicate) = {
+            let core = self.core.lock().unwrap();
+            let provider = core.provider(pid);
+            let live = match provider.capture() {
+                Ok(snap) => snap,
+                Err(err) => {
+                    drop(core);
+                    self.core
+                        .lock()
+                        .unwrap()
+                        .set_notice(NoticeKind::Warning, format!("Không thể lưu: {err:#}"));
+                    return;
+                }
+            };
+            let identity = provider.identity(&live);
+            let info = providers::profile_info(&live);
+            let suggested_name = if info.auth_kind == "endpoint" {
+                let host = info
+                    .base_url
+                    .as_deref()
+                    .and_then(|s| s.split("//").nth(1))
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("API");
+                Some(format!(
+                    "{} · {host}",
+                    identity.label.as_deref().unwrap_or("Endpoint")
+                ))
+            } else {
+                info.email.or_else(|| identity.label.clone())
+            }
+            .unwrap_or_else(|| format!("{} mới", provider.display_name()));
+
+            let duplicate = match core.vault.duplicate(provider, &live) {
+                Ok(Some(dup_id)) => core
+                    .vault
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == dup_id)
+                    .map(|p| (dup_id, p.name.clone())),
+                Ok(None) => None,
+                Err(err) => {
+                    drop(core);
+                    self.core.lock().unwrap().set_notice(
+                        NoticeKind::Error,
+                        format!("Không thể kiểm tra hồ sơ trùng: {err:#}"),
+                    );
+                    return;
+                }
+            };
+            (live, suggested_name, duplicate)
+        };
+
+        if duplicate.is_none() {
+            let mut core = self.core.lock().unwrap();
+            let AppCore {
+                vault,
+                codex,
+                claude,
+                agy,
+                ..
+            } = &mut *core;
+            let result = match pid {
+                ProviderId::Codex => vault.save(codex, None, &suggested_name, live),
+                ProviderId::Claude => vault.save(claude, None, &suggested_name, live),
+                ProviderId::Agy => vault.save(agy, None, &suggested_name, live),
+            };
+            core.refresh_provider_status(pid);
+            match result {
+                Ok(_) => core.set_notice(
+                    NoticeKind::Success,
+                    format!("Đã lưu hồ sơ \"{suggested_name}\"."),
+                ),
+                Err(err) => core.set_notice(
+                    NoticeKind::Error,
+                    format!("Lưu hồ sơ thất bại: {err:#}"),
+                ),
+            }
+            let model = core.tray_model();
+            drop(core);
+            sync_tray_model(&self.tray, model);
+            return;
+        }
+        self.modal = Some(Modal::SaveCurrent {
+            provider: pid,
+            snapshot: live,
+            duplicate,
+        });
+    }
+
+    fn action_switch_profile(&self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
+        let model = {
+            let mut core = self.core.lock().unwrap();
+            let _ = core.switch_profile(pid, id);
+            core.tray_model()
+        };
+        sync_tray_model(&self.tray, model);
+        spawn_process_check(Arc::clone(&self.core), pid, ctx.clone());
+    }
+
+    fn action_update_from_current(&self, pid: ProviderId, id: Uuid, profile_name: &str) {
+        let model = {
+            let mut core = self.core.lock().unwrap();
+            let live = match core.provider(pid).capture() {
+                Ok(snap) => snap,
+                Err(err) => {
+                    core.set_notice(NoticeKind::Warning, format!("Không thể cập nhật: {err:#}"));
+                    return;
+                }
+            };
+            let AppCore {
+                vault,
+                codex,
+                claude,
+                agy,
+                ..
+            } = &mut *core;
+            let result = match pid {
+                ProviderId::Codex => vault.update(codex, id, live),
+                ProviderId::Claude => vault.update(claude, id, live),
+                ProviderId::Agy => vault.update(agy, id, live),
+            };
+            core.refresh_provider_status(pid);
+            match result {
+                Ok(()) => core.set_notice(
+                    NoticeKind::Success,
+                    format!("Đã cập nhật hồ sơ \"{profile_name}\" từ phiên đăng nhập hiện tại."),
+                ),
+                Err(err) => core.set_notice(NoticeKind::Error, format!("Cập nhật thất bại: {err:#}")),
+            }
+            core.tray_model()
+        };
+        sync_tray_model(&self.tray, model);
+    }
+
+    fn action_switch_codex_to_file_mode(&self) {
+        let mut core = self.core.lock().unwrap();
+        let mut tx = Transaction::default();
+        if let Err(err) = core.codex.stage_file_mode(&mut tx) {
+            core.set_notice(
+                NoticeKind::Error,
+                format!("Không thể đổi chế độ Codex: {err:#}"),
+            );
+            return;
+        }
+        match core.vault.commit_with_backup(ProviderId::Codex, tx) {
+            Ok(()) => {
+                core.refresh_provider_status(ProviderId::Codex);
+                core.set_notice(
+                    NoticeKind::Success,
+                    "Đã chuyển Codex sang lưu file (đã sao lưu config.toml). Hãy chạy `codex login` một lần rồi bấm Lưu tài khoản hiện tại.",
+                );
+            }
+            Err(err) => core.set_notice(
+                NoticeKind::Error,
+                format!("Lưu config.toml thất bại: {err:#}"),
+            ),
+        }
+    }
+
+    fn open_backup_folder(&self) {
+        let dir = self.core.lock().unwrap().vault.backup_root();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.core
+                .lock()
+                .unwrap()
+                .set_notice(NoticeKind::Error, format!("Không tạo được thư mục backup: {err}"));
+            return;
+        }
+        if let Err(err) = Command::new("explorer.exe").arg(&dir).spawn() {
+            self.core
+                .lock()
+                .unwrap()
+                .set_notice(NoticeKind::Error, format!("Không mở được Explorer: {err}"));
+        }
+    }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_bg_events();
+        if !self.hwnd_captured {
+            let hwnd = tray::find_current_thread_main_window();
+            if hwnd != 0 {
+                self.main_hwnd.store(hwnd, Ordering::SeqCst);
+                self.hwnd_captured = true;
+            }
+        }
+        if !self.startup_hide_applied {
+            self.startup_hide_applied = true;
+            let start_min = self.core.lock().unwrap().settings.start_minimized_to_tray;
+            if start_min && self.tray_available() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.allow_exit.load(Ordering::SeqCst) {
+            let minimize_on_close = self.core.lock().unwrap().settings.minimize_to_tray_on_close;
+            if minimize_on_close && self.tray_available() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
 
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
             self.last_window_size = Some([rect.width(), rect.height()]);
         }
+
+        let notice = self.core.lock().unwrap().notice.clone();
 
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar")
@@ -448,7 +657,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (dot_color, text_color) = match self.notice.kind {
+                    let (dot_color, text_color) = match notice.kind {
                         NoticeKind::Info => (Color32::from_rgb(120, 165, 240), Color32::from_rgb(205, 212, 224)),
                         NoticeKind::Success => (Color32::from_rgb(76, 195, 130), Color32::from_rgb(185, 238, 205)),
                         NoticeKind::Warning => (Color32::from_rgb(235, 185, 65), Color32::from_rgb(248, 222, 150)),
@@ -456,7 +665,7 @@ impl eframe::App for App {
                     };
                     ui.colored_label(dot_color, "●");
                     ui.add(
-                        egui::Label::new(RichText::new(&self.notice.text).color(text_color).size(12.5))
+                        egui::Label::new(RichText::new(&notice.text).color(text_color).size(12.5))
                             .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -467,7 +676,7 @@ impl eframe::App for App {
                 });
             });
 
-        // Left sidebar with 3 provider cards
+        // Left sidebar with 3 provider cards + Settings button
         egui::SidePanel::left("provider_sidebar")
             .resizable(false)
             .exact_width(260.0)
@@ -486,15 +695,23 @@ impl eframe::App for App {
                 );
                 ui.add_space(12.0);
 
-                for pid in [ProviderId::Codex, ProviderId::Claude, ProviderId::Agy] {
+                for pid in ALL_PROVIDERS {
                     self.render_sidebar_card(ui, pid);
                     ui.add_space(8.0);
                 }
 
+                ui.add_space(4.0);
+                self.render_settings_nav_button(ui);
+
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT).with_cross_justify(true), |ui| {
                     if ui.button("Làm mới trạng thái").clicked() {
-                        self.refresh_all_statuses();
-                        self.set_notice(NoticeKind::Info, "Đã làm mới trạng thái 3 công cụ.");
+                        let model = {
+                            let mut core = self.core.lock().unwrap();
+                            core.refresh_all_statuses();
+                            core.set_notice(NoticeKind::Info, "Đã làm mới trạng thái 3 công cụ.");
+                            core.tray_model()
+                        };
+                        sync_tray_model(&self.tray, model);
                     }
                     ui.add_space(6.0);
                     ui.label(
@@ -512,8 +729,9 @@ impl eframe::App for App {
                     .fill(Color32::from_rgb(16, 18, 23))
                     .inner_margin(egui::Margin::same(18)),
             )
-            .show(ctx, |ui| {
-                self.render_main_panel(ui, ctx);
+            .show(ctx, |ui| match self.page {
+                ActivePage::Provider(pid) => self.render_main_panel(ui, ctx, pid),
+                ActivePage::Settings => self.render_settings_panel(ui),
             });
 
         // Modals
@@ -525,7 +743,17 @@ impl eframe::App for App {
             let changed = (size[0] - self.initial_size[0]).abs() > 2.0
                 || (size[1] - self.initial_size[1]).abs() > 2.0;
             if changed {
-                let _ = store::write_window_size(&self.vault_root, size);
+                let vault_root = self.core.lock().unwrap().vault_root.clone();
+                let _ = store::write_window_size(&vault_root, size);
+            }
+        }
+        let _ = self.cmd_tx.send(ControllerCmd::Shutdown);
+        if let Some(handle) = self.controller_thread.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.tray.lock() {
+            if let Some(mut tray) = guard.take() {
+                tray.shutdown();
             }
         }
     }
@@ -533,15 +761,20 @@ impl eframe::App for App {
 
 impl App {
     fn render_sidebar_card(&mut self, ui: &mut egui::Ui, pid: ProviderId) {
-        let selected = self.selected == pid;
-        let display_name = self.provider(pid).display_name();
-        let active_name = self.active_profile_name(pid);
-        let status = self.statuses.get(&pid);
-        let installed = status.is_some_and(|s| s.installed);
-        let logged_in = status.is_some_and(|s| s.logged_in);
-        let live_label = status.and_then(|s| s.label.as_deref());
-        let has_warning = status.is_some_and(|s| s.warning.is_some())
-            || (pid == ProviderId::Codex && matches!(self.codex_mode.as_deref(), Some("keyring" | "auto")));
+        let selected = self.page == ActivePage::Provider(pid);
+        let (display_name, active_name, installed, logged_in, live_label, has_warning) = {
+            let core = self.core.lock().unwrap();
+            let display_name = core.provider(pid).display_name();
+            let active_name = core.active_profile_name(pid);
+            let status = core.statuses.get(&pid);
+            let installed = status.is_some_and(|s| s.installed);
+            let logged_in = status.is_some_and(|s| s.logged_in);
+            let live_label = status.and_then(|s| s.label.clone());
+            let has_warning = status.is_some_and(|s| s.warning.is_some())
+                || (pid == ProviderId::Codex
+                    && matches!(core.codex_mode.as_deref(), Some("keyring" | "auto")));
+            (display_name, active_name, installed, logged_in, live_label, has_warning)
+        };
 
         let bg = if selected {
             Color32::from_rgb(35, 44, 62)
@@ -577,7 +810,7 @@ impl App {
 
                 ui.add_space(4.0);
                 let live_text = if logged_in {
-                    live_label.unwrap_or("Đã đăng nhập")
+                    live_label.as_deref().unwrap_or("Đã đăng nhập")
                 } else {
                     "Chưa đăng nhập"
                 };
@@ -621,21 +854,86 @@ impl App {
             .interact(egui::Sense::click());
 
         if resp.clicked() {
-            self.selected = pid;
+            self.page = ActivePage::Provider(pid);
         }
     }
 
-    fn render_main_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pid = self.selected;
-        let display_name = self.provider(pid).display_name();
-        let profiles: Vec<Profile> = self
-            .vault
-            .profiles()
-            .iter()
-            .filter(|p| p.provider == pid)
-            .cloned()
-            .collect();
-        let active_id = self.vault.active(pid);
+    fn render_settings_nav_button(&mut self, ui: &mut egui::Ui) {
+        let selected = self.page == ActivePage::Settings;
+        let auto_summary = {
+            let core = self.core.lock().unwrap();
+            if core.settings.auto_check_quota {
+                format!("Tự kiểm tra: {} phút", core.settings.quota_interval_minutes)
+            } else {
+                "Tự kiểm tra: Tắt".to_owned()
+            }
+        };
+
+        let bg = if selected {
+            Color32::from_rgb(35, 44, 62)
+        } else {
+            Color32::from_rgb(28, 31, 39)
+        };
+        let border = if selected {
+            Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
+        };
+
+        let resp = egui::Frame::NONE
+            .fill(bg)
+            .stroke(border)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Cài đặt").size(14.5).strong().color(Color32::WHITE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(auto_summary)
+                                .size(11.0)
+                                .color(Color32::from_rgb(155, 175, 205)),
+                        );
+                    });
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+
+        if resp.clicked() {
+            self.page = ActivePage::Settings;
+        }
+    }
+
+    fn render_main_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pid: ProviderId) {
+        let (display_name, profiles, active_id, codex_mode, status_warning, running_procs, quota_loading, quotas) = {
+            let core = self.core.lock().unwrap();
+            let display_name = core.provider(pid).display_name();
+            let profiles: Vec<Profile> = core
+                .vault
+                .profiles()
+                .iter()
+                .filter(|p| p.provider == pid)
+                .cloned()
+                .collect();
+            let active_id = core.vault.active(pid);
+            let codex_mode = core.codex_mode.clone();
+            let status_warning = core.statuses.get(&pid).and_then(|s| s.warning.clone());
+            let running_procs = core.running_procs.get(&pid).cloned().unwrap_or_default();
+            let quota_loading = core.quota_loading.clone();
+            let quotas = core.quotas.clone();
+            (
+                display_name,
+                profiles,
+                active_id,
+                codex_mode,
+                status_warning,
+                running_procs,
+                quota_loading,
+                quotas,
+            )
+        };
 
         // Header row
         ui.horizontal(|ui| {
@@ -653,7 +951,13 @@ impl App {
                 }
 
                 if pid != ProviderId::Agy && ui.button("Thêm endpoint thủ công").clicked() {
-                    self.modal = Some(Modal::Endpoint { provider: pid, name: String::new(), base_url: String::new(), key: String::new(), model: String::new() });
+                    self.modal = Some(Modal::Endpoint {
+                        provider: pid,
+                        name: String::new(),
+                        base_url: String::new(),
+                        key: String::new(),
+                        model: String::new(),
+                    });
                 }
                 if !profiles.is_empty() && ui.button("Kiểm tra tất cả").clicked() {
                     for profile in &profiles {
@@ -684,7 +988,7 @@ impl App {
 
         // Codex keyring/auto warning banner
         if pid == ProviderId::Codex {
-            if let Some(mode @ ("keyring" | "auto")) = self.codex_mode.as_deref() {
+            if let Some(mode @ ("keyring" | "auto")) = codex_mode.as_deref() {
                 ui.add_space(8.0);
                 let mut switch_to_file = false;
                 egui::Frame::NONE
@@ -714,9 +1018,9 @@ impl App {
         }
 
         // Provider detect warning (if not already explained by Codex mode banner)
-        if let Some(warning) = self.statuses.get(&pid).and_then(|s| s.warning.clone()) {
+        if let Some(warning) = status_warning {
             let skip_dup = pid == ProviderId::Codex
-                && matches!(self.codex_mode.as_deref(), Some("keyring" | "auto"));
+                && matches!(codex_mode.as_deref(), Some("keyring" | "auto"));
             if !skip_dup {
                 ui.add_space(8.0);
                 egui::Frame::NONE
@@ -736,7 +1040,7 @@ impl App {
         }
 
         // Non-blocking running process warning banner
-        if let Some(procs) = self.running_procs.get(&pid).filter(|p| !p.is_empty()) {
+        if !running_procs.is_empty() {
             ui.add_space(8.0);
             egui::Frame::NONE
                 .fill(Color32::from_rgb(52, 42, 22))
@@ -748,7 +1052,7 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "⚠ Phát hiện tiến trình đang chạy ({}) — hãy khởi động lại phiên làm việc để áp dụng tài khoản mới.",
-                            procs.join(", ")
+                            running_procs.join(", ")
                         ))
                         .color(Color32::from_rgb(248, 220, 145))
                         .size(12.0),
@@ -759,7 +1063,7 @@ impl App {
         ui.add_space(12.0);
 
         // Profile list
-        let mut pending_switch: Option<(Uuid, String)> = None;
+        let mut pending_switch: Option<Uuid> = None;
         let mut pending_update: Option<(Uuid, String)> = None;
         let mut pending_rename: Option<(Uuid, String)> = None;
         let mut pending_delete: Option<(Uuid, String)> = None;
@@ -795,8 +1099,8 @@ impl App {
 
             for profile in &profiles {
                 let is_active = active_id == Some(profile.id);
-                let is_loading_quota = self.quota_loading.contains(&profile.id);
-                let quota_report = self.quotas.get(&profile.id).cloned();
+                let is_loading_quota = quota_loading.contains(&profile.id);
+                let quota_report = quotas.get(&profile.id).cloned();
 
                 let border = if is_active {
                     Stroke::new(1.2_f32, Color32::from_rgb(76, 165, 118))
@@ -854,7 +1158,7 @@ impl App {
                                 .fill(Color32::from_rgb(46, 118, 86))
                                 .corner_radius(5.0);
                                 if ui.add(switch_btn).clicked() {
-                                    pending_switch = Some((profile.id, profile.name.clone()));
+                                    pending_switch = Some(profile.id);
                                 }
                             });
                         });
@@ -873,7 +1177,11 @@ impl App {
                         });
 
                         if profile.info.auth_kind == "endpoint" {
-                            ui.label(format!("Endpoint: {} · Model: {}", profile.info.base_url.as_deref().unwrap_or("?"), profile.info.model.as_deref().unwrap_or("?")));
+                            ui.label(format!(
+                                "Endpoint: {} · Model: {}",
+                                profile.info.base_url.as_deref().unwrap_or("?"),
+                                profile.info.model.as_deref().unwrap_or("?")
+                            ));
                         }
                         // Quota section
                         if let Some(report) = quota_report {
@@ -885,8 +1193,8 @@ impl App {
             }
         });
 
-        if let Some((id, name)) = pending_switch {
-            self.action_switch_profile(pid, id, &name, ctx);
+        if let Some(id) = pending_switch {
+            self.action_switch_profile(pid, id, ctx);
         }
         if let Some((id, name)) = pending_update {
             self.action_update_from_current(pid, id, &name);
@@ -902,6 +1210,214 @@ impl App {
         }
     }
 
+    fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
+        let (mut settings, schedule_snapshot, loading_count) = {
+            let core = self.core.lock().unwrap();
+            (
+                core.settings.clone(),
+                core.scheduler.clone(),
+                core.quota_loading.len(),
+            )
+        };
+        let original = settings.clone();
+        let prev_startup = settings.launch_on_startup;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cài đặt").size(22.0).strong().color(Color32::WHITE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(loading_count == 0, egui::Button::new("Kiểm tra quota ngay"))
+                    .clicked()
+                {
+                    let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Section 1: Quota schedule & alerts (V2-3)
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(25, 28, 36))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Kiểm tra quota định kỳ & Cảnh báo")
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.checkbox(&mut settings.auto_check_quota, "Tự kiểm tra quota");
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Chu kỳ kiểm tra:");
+                        for mins in ALLOWED_INTERVALS {
+                            if ui
+                                .selectable_label(
+                                    settings.quota_interval_minutes == mins,
+                                    format!("{mins} phút"),
+                                )
+                                .clicked()
+                            {
+                                settings.quota_interval_minutes = mins;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Phạm vi:");
+                        ui.radio_value(
+                            &mut settings.quota_check_scope,
+                            QuotaCheckScope::ActiveOnly,
+                            "Chỉ kiểm tra tài khoản đang dùng",
+                        );
+                        ui.radio_value(
+                            &mut settings.quota_check_scope,
+                            QuotaCheckScope::AllOAuth,
+                            "Tất cả hồ sơ OAuth",
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut settings.low_quota_alert_enabled, "Cảnh báo khi còn dưới");
+                        let mut threshold = i32::from(settings.low_quota_threshold_percent);
+                        let drag = egui::DragValue::new(&mut threshold)
+                            .range(1..=95)
+                            .suffix("%");
+                        if ui.add_enabled(settings.low_quota_alert_enabled, drag).changed() {
+                            settings.low_quota_threshold_percent = threshold.clamp(1, 95) as u8;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Quy tắc an toàn: chỉ gọi đọc (không làm mới/xoay vòng token), tự bỏ qua hồ sơ hết hạn, backoff khi lỗi và tạm dừng 30 phút cho công cụ gặp HTTP 429.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(142, 150, 166)),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Trạng thái bộ lập lịch:")
+                            .size(12.5)
+                            .strong()
+                            .color(Color32::from_rgb(195, 205, 220)),
+                    );
+                    let now = Utc::now();
+                    for pid in ALL_PROVIDERS {
+                        let summary = match schedule_snapshot.providers.get(&pid) {
+                            None => "chưa chạy".to_owned(),
+                            Some(st) if st.rate_limited_until.is_some_and(|u| u > now) => {
+                                let until = st.rate_limited_until.unwrap();
+                                format!("tạm dừng 429 tới {}", until.with_timezone(&Local).format("%H:%M"))
+                            }
+                            Some(st) if st.consecutive_errors > 0 => {
+                                let next = st
+                                    .next_allowed_at
+                                    .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
+                                    .unwrap_or_else(|| "?".into());
+                                format!("backoff (lỗi liên tiếp: {}), thử lại lúc {}", st.consecutive_errors, next)
+                            }
+                            Some(st) => {
+                                let last = st
+                                    .last_attempt_at
+                                    .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
+                                    .unwrap_or_else(|| "chưa chạy".into());
+                                format!("kiểm tra gần nhất lúc {last}")
+                            }
+                        };
+                        ui.label(
+                            RichText::new(format!("• {}: {summary}", pid.display_name()))
+                                .size(12.0)
+                                .color(Color32::from_rgb(168, 178, 195)),
+                        );
+                    }
+                });
+
+            ui.add_space(12.0);
+
+            // Section 2: System tray & Windows startup (V2-5)
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(25, 28, 36))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Khay hệ thống & Khởi động")
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.checkbox(
+                        &mut settings.minimize_to_tray_on_close,
+                        "Đóng cửa sổ = thu xuống khay",
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut settings.start_minimized_to_tray,
+                        "Khởi động thu nhỏ trong khay",
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut settings.launch_on_startup, "Chạy cùng Windows");
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Nhấp chuột phải vào biểu tượng ở khay hệ thống để chuyển nhanh hồ sơ, xem quota 5h, hoặc thoát hoàn toàn ứng dụng.",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(142, 150, 166)),
+                    );
+                });
+        });
+
+        settings.sanitize();
+        if settings != original {
+            let mut startup_err: Option<String> = None;
+            if settings.launch_on_startup != prev_startup {
+                if let Err(err) = autostart::apply_windows_startup(settings.launch_on_startup) {
+                    startup_err = Some(format!("{err:#}"));
+                    settings.launch_on_startup = prev_startup;
+                }
+            }
+
+            {
+                let mut core = self.core.lock().unwrap();
+                core.settings = settings.clone();
+                if let Some(err) = startup_err {
+                    core.set_notice(
+                        NoticeKind::Error,
+                        format!("Không thể cập nhật Chạy cùng Windows: {err}"),
+                    );
+                } else {
+                    match settings::save_settings(&core.vault_root, &settings) {
+                        Ok(()) => core.set_notice(NoticeKind::Success, "Đã lưu cài đặt."),
+                        Err(err) => core.set_notice(
+                            NoticeKind::Error,
+                            format!("Lưu settings.json thất bại: {err:#}"),
+                        ),
+                    }
+                }
+            }
+            let _ = self.cmd_tx.send(ControllerCmd::SettingsChanged);
+        }
+    }
+
     fn render_modal(&mut self, ctx: &egui::Context) {
         let mut close_modal = false;
         let mut action_save: Option<(ProviderId, Option<Uuid>, String, Snapshot)> = None;
@@ -911,15 +1427,39 @@ impl App {
 
         if let Some(modal) = &mut self.modal {
             match modal {
-                Modal::Endpoint { provider, name, base_url, key, model } => {
-                    egui::Window::new("Thêm endpoint thủ công").collapsible(false).show(ctx, |ui| {
-                        ui.label("Tên"); ui.text_edit_singleline(name);
-                        ui.label("Base URL"); ui.text_edit_singleline(base_url);
-                        ui.label("API key"); ui.add(egui::TextEdit::singleline(key).password(true));
-                        ui.label("Model"); ui.text_edit_singleline(model);
-                        if ui.button("Lưu").clicked() { action_endpoint = Some((*provider, name.clone(), base_url.clone(), key.clone(), model.clone())); }
-                        if ui.button("Hủy").clicked() { close_modal = true; }
-                    });
+                Modal::Endpoint {
+                    provider,
+                    name,
+                    base_url,
+                    key,
+                    model,
+                } => {
+                    egui::Window::new("Thêm endpoint thủ công")
+                        .collapsible(false)
+                        .show(ctx, |ui| {
+                            ui.label("Tên");
+                            ui.text_edit_singleline(name);
+                            ui.label("Base URL");
+                            ui.text_edit_singleline(base_url);
+                            ui.label("API key");
+                            ui.add(egui::TextEdit::singleline(key).password(true));
+                            ui.label("Model");
+                            ui.text_edit_singleline(model);
+                            ui.horizontal(|ui| {
+                                if ui.button("Lưu").clicked() {
+                                    action_endpoint = Some((
+                                        *provider,
+                                        name.clone(),
+                                        base_url.clone(),
+                                        key.clone(),
+                                        model.clone(),
+                                    ));
+                                }
+                                if ui.button("Hủy").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
                 }
                 Modal::SaveCurrent {
                     provider,
@@ -936,13 +1476,19 @@ impl App {
                                 ui.label(format!("Cập nhật hồ sơ có sẵn \"{dup_name}\"?"));
                                 ui.horizontal(|ui| {
                                     if ui.button("Cập nhật").clicked() {
-                                        action_save = Some((*provider, Some(*dup_id), dup_name.clone(), snapshot.clone()));
+                                        action_save = Some((
+                                            *provider,
+                                            Some(*dup_id),
+                                            dup_name.clone(),
+                                            snapshot.clone(),
+                                        ));
                                         close_modal = true;
                                     }
-                                    if ui.button("Hủy").clicked() { close_modal = true; }
+                                    if ui.button("Hủy").clicked() {
+                                        close_modal = true;
+                                    }
                                 });
                             }
-
                         });
                 }
                 Modal::Rename { id, name } => {
@@ -1001,41 +1547,409 @@ impl App {
             self.modal = None;
         }
         if let Some((pid, existing_id, name, snapshot)) = action_save {
-            let result = match pid {
-                ProviderId::Codex => self.vault.save(&self.codex, existing_id, &name, snapshot),
-                ProviderId::Claude => self.vault.save(&self.claude, existing_id, &name, snapshot),
-                ProviderId::Agy => self.vault.save(&self.agy, existing_id, &name, snapshot),
-            };
-            self.refresh_provider_status(pid);
-            match result {
-                Ok(_) => self.set_notice(NoticeKind::Success, format!("Đã lưu hồ sơ \"{name}\".")),
-                Err(err) => self.set_notice(NoticeKind::Error, format!("Lưu hồ sơ thất bại: {err:#}")),
+            {
+                let mut core = self.core.lock().unwrap();
+                let AppCore {
+                    vault,
+                    codex,
+                    claude,
+                    agy,
+                    ..
+                } = &mut *core;
+                let result = match pid {
+                    ProviderId::Codex => vault.save(codex, existing_id, &name, snapshot),
+                    ProviderId::Claude => vault.save(claude, existing_id, &name, snapshot),
+                    ProviderId::Agy => vault.save(agy, existing_id, &name, snapshot),
+                };
+                core.refresh_provider_status(pid);
+                match result {
+                    Ok(_) => core.set_notice(NoticeKind::Success, format!("Đã lưu hồ sơ \"{name}\".")),
+                    Err(err) => core.set_notice(NoticeKind::Error, format!("Lưu hồ sơ thất bại: {err:#}")),
+                }
             }
+            self.sync_tray();
         }
         if let Some((pid, name, url, key, model)) = action_endpoint {
-            let result = (|| -> anyhow::Result<()> {
-                let snapshot = manual_endpoint(pid, &name, &url, &key, &model)?;
-                let provider: &dyn Provider = if pid == ProviderId::Codex { &self.codex } else { &self.claude };
-                anyhow::ensure!(self.vault.duplicate(provider, &snapshot)?.is_none(), "Endpoint đã được lưu");
-                self.vault.save_with_active(provider, None, &name, snapshot, false)?;
-                Ok(())
-            })();
-            match result { Ok(()) => { self.modal = None; self.set_notice(NoticeKind::Success, "Đã lưu endpoint."); }, Err(e) => self.set_notice(NoticeKind::Error, format!("Không thể lưu endpoint: {e:#}")) }
+            let result = {
+                let mut core = self.core.lock().unwrap();
+                let res = (|| -> anyhow::Result<()> {
+                    let snapshot = manual_endpoint(pid, &name, &url, &key, &model)?;
+                    let AppCore {
+                        vault,
+                        codex,
+                        claude,
+                        ..
+                    } = &mut *core;
+                    let provider: &dyn Provider = if pid == ProviderId::Codex { codex } else { claude };
+                    anyhow::ensure!(
+                        vault.duplicate(provider, &snapshot)?.is_none(),
+                        "Endpoint đã được lưu"
+                    );
+                    vault.save_with_active(provider, None, &name, snapshot, false)?;
+                    Ok(())
+                })();
+                match &res {
+                    Ok(()) => core.set_notice(NoticeKind::Success, "Đã lưu endpoint."),
+                    Err(e) => core.set_notice(NoticeKind::Error, format!("Không thể lưu endpoint: {e:#}")),
+                }
+                res
+            };
+            if result.is_ok() {
+                self.modal = None;
+                self.sync_tray();
+            }
         }
         if let Some((id, name)) = action_rename {
-            match self.vault.rename(id, &name) {
-                Ok(()) => self.set_notice(NoticeKind::Success, format!("Đã đổi tên thành \"{name}\".")),
-                Err(err) => self.set_notice(NoticeKind::Error, format!("Đổi tên thất bại: {err:#}")),
+            {
+                let mut core = self.core.lock().unwrap();
+                match core.vault.rename(id, &name) {
+                    Ok(()) => core.set_notice(NoticeKind::Success, format!("Đã đổi tên thành \"{name}\".")),
+                    Err(err) => core.set_notice(NoticeKind::Error, format!("Đổi tên thất bại: {err:#}")),
+                }
             }
+            self.sync_tray();
         }
         if let Some((id, name)) = action_delete {
-            match self.vault.delete(id) {
-                Ok(()) => {
-                    self.quotas.remove(&id);
-                    self.set_notice(NoticeKind::Success, format!("Đã xoá hồ sơ \"{name}\"."));
+            {
+                let mut core = self.core.lock().unwrap();
+                match core.vault.delete(id) {
+                    Ok(()) => {
+                        core.quotas.remove(&id);
+                        core.set_notice(NoticeKind::Success, format!("Đã xoá hồ sơ \"{name}\"."));
+                    }
+                    Err(err) => core.set_notice(NoticeKind::Error, format!("Xoá hồ sơ thất bại: {err:#}")),
                 }
-                Err(err) => self.set_notice(NoticeKind::Error, format!("Xoá hồ sơ thất bại: {err:#}")),
             }
+            self.sync_tray();
+        }
+    }
+}
+
+fn run_controller(
+    core: Arc<Mutex<AppCore>>,
+    tray: Arc<Mutex<Option<TrayHandle>>>,
+    ctx: egui::Context,
+    main_hwnd: Arc<AtomicIsize>,
+    allow_exit: Arc<AtomicBool>,
+    cmd_rx: Receiver<ControllerCmd>,
+) {
+    let started_at = Instant::now();
+    loop {
+        match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(ControllerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(ControllerCmd::SettingsChanged) => {
+                if started_at.elapsed() >= Duration::from_secs(5) {
+                    run_scheduled_tick(&core, &tray, &ctx);
+                }
+            }
+            Ok(ControllerCmd::CheckQuotaNow) => {
+                trigger_all_quota_check(&core, &tray, &ctx);
+            }
+            Ok(ControllerCmd::Tray(action)) => match action {
+                TrayAction::OpenWindow => {
+                    tray::show_window_native(main_hwnd.load(Ordering::SeqCst));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+                TrayAction::Quit => {
+                    allow_exit.store(true, Ordering::SeqCst);
+                    tray::wake_and_close_window_native(main_hwnd.load(Ordering::SeqCst));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                    break;
+                }
+                TrayAction::SwitchProfile {
+                    provider,
+                    profile_id,
+                } => {
+                    let (res, model) = {
+                        let mut guard = core.lock().unwrap();
+                        let res = guard
+                            .switch_profile(provider, profile_id)
+                            .map_err(|e| format!("{e:#}"));
+                        let model = guard.tray_model();
+                        (res, model)
+                    };
+                    sync_tray_model(&tray, model);
+                    match res {
+                        Ok(name) => {
+                            show_tray_balloon(
+                                &tray,
+                                "AISwitching",
+                                &format!(
+                                    "Đã chuyển {} sang \"{name}\". Hãy khởi động lại phiên đang chạy.",
+                                    provider.display_name()
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            show_tray_balloon(
+                                &tray,
+                                "Chuyển tài khoản thất bại",
+                                &err,
+                                true,
+                            );
+                        }
+                    }
+                    spawn_process_check(Arc::clone(&core), provider, ctx.clone());
+                    ctx.request_repaint();
+                }
+                TrayAction::RefreshProviderQuota(pid) => {
+                    let target = {
+                        let guard = core.lock().unwrap();
+                        guard.vault.active(pid).and_then(|id| {
+                            guard.vault.profiles().iter().find(|p| p.id == id).cloned()
+                        })
+                    };
+                    if let Some(profile) = target {
+                        spawn_quota_fetch(
+                            Arc::clone(&core),
+                            Arc::clone(&tray),
+                            ctx.clone(),
+                            profile,
+                            false,
+                        );
+                    } else {
+                        show_tray_balloon(
+                            &tray,
+                            "AISwitching",
+                            &format!("Chưa có hồ sơ đang dùng cho {}.", pid.display_name()),
+                            false,
+                        );
+                    }
+                }
+                TrayAction::CheckQuotaNow => {
+                    trigger_all_quota_check(&core, &tray, &ctx);
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if started_at.elapsed() >= Duration::from_secs(5) {
+                    run_scheduled_tick(&core, &tray, &ctx);
+                }
+            }
+        }
+    }
+}
+
+fn trigger_all_quota_check(
+    core: &Arc<Mutex<AppCore>>,
+    tray: &Arc<Mutex<Option<TrayHandle>>>,
+    ctx: &egui::Context,
+) {
+    let targets: Vec<Profile> = {
+        let mut guard = core.lock().unwrap();
+        let profiles = guard.vault.profiles().to_vec();
+        let active = guard.active_map();
+        let live_agy = guard.live_agy_profile_id();
+        let scope = guard.settings.quota_check_scope;
+
+        let mut list = Vec::new();
+        for pid in ALL_PROVIDERS {
+            let ids = scheduler::select_profiles_for_scheduled_check(
+                &profiles, &active, pid, scope, live_agy,
+            );
+            for id in ids {
+                if let Some(p) = profiles.iter().find(|p| p.id == id) {
+                    list.push(p.clone());
+                }
+            }
+        }
+        if list.is_empty() {
+            guard.set_notice(
+                NoticeKind::Info,
+                "Không có hồ sơ OAuth phù hợp để kiểm tra.",
+            );
+        }
+        list
+    };
+    ctx.request_repaint();
+    for profile in targets {
+        spawn_quota_fetch(
+            Arc::clone(core),
+            Arc::clone(tray),
+            ctx.clone(),
+            profile,
+            false,
+        );
+    }
+}
+
+fn run_scheduled_tick(
+    core: &Arc<Mutex<AppCore>>,
+    tray: &Arc<Mutex<Option<TrayHandle>>>,
+    ctx: &egui::Context,
+) {
+    let now = Utc::now();
+    let (to_fetch, updated_model) = {
+        let mut guard = core.lock().unwrap();
+        if !guard.settings.auto_check_quota {
+            return;
+        }
+        let settings = guard.settings.clone();
+        let profiles = guard.vault.profiles().to_vec();
+        let active = guard.active_map();
+        let live_agy = guard.live_agy_profile_id();
+
+        let mut to_fetch = Vec::new();
+        let mut touched_state = false;
+
+        for pid in ALL_PROVIDERS {
+            if !guard.scheduler.is_provider_due(pid, &settings, now) {
+                continue;
+            }
+            let candidate_ids = scheduler::select_profiles_for_scheduled_check(
+                &profiles,
+                &active,
+                pid,
+                settings.quota_check_scope,
+                live_agy,
+            );
+
+            let mut eligible_for_provider = 0usize;
+            for id in candidate_ids {
+                if guard.quota_loading.contains(&id) {
+                    continue;
+                }
+                let Ok(snap) = guard.vault.snapshot(id) else {
+                    continue;
+                };
+                if !quota::is_snapshot_oauth(&snap) {
+                    continue;
+                }
+                if quota::is_snapshot_token_expired(&snap, now) {
+                    guard.quotas.insert(
+                        id,
+                        QuotaReport::now(QuotaState::Message(quota::EXPIRED_MSG.into())),
+                    );
+                    touched_state = true;
+                    continue;
+                }
+                if let Some(profile) = profiles.iter().find(|p| p.id == id) {
+                    eligible_for_provider += 1;
+                    to_fetch.push(profile.clone());
+                }
+            }
+
+            if eligible_for_provider == 0 {
+                guard.scheduler.mark_skipped_cycle(pid, &settings, now);
+                touched_state = true;
+            }
+        }
+
+        let model = touched_state.then(|| guard.tray_model());
+        (to_fetch, model)
+    };
+
+    if let Some(model) = updated_model {
+        sync_tray_model(tray, model);
+        ctx.request_repaint();
+    }
+
+    for profile in to_fetch {
+        spawn_quota_fetch(
+            Arc::clone(core),
+            Arc::clone(tray),
+            ctx.clone(),
+            profile,
+            true,
+        );
+    }
+}
+
+fn spawn_quota_fetch(
+    core: Arc<Mutex<AppCore>>,
+    tray: Arc<Mutex<Option<TrayHandle>>>,
+    ctx: egui::Context,
+    profile: Profile,
+    is_scheduled: bool,
+) {
+    let (snapshot, is_live_agy) = {
+        let mut guard = core.lock().unwrap();
+        if guard.quota_loading.contains(&profile.id) {
+            return;
+        }
+        let snapshot = match guard.vault.snapshot(profile.id) {
+            Ok(snap) => snap,
+            Err(err) => {
+                guard.quotas.insert(
+                    profile.id,
+                    QuotaReport::now(QuotaState::Error(format!(
+                        "Không đọc được snapshot: {err:#}"
+                    ))),
+                );
+                let model = guard.tray_model();
+                drop(guard);
+                sync_tray_model(&tray, model);
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let is_live_agy =
+            profile.provider == ProviderId::Agy && guard.is_live_agy_profile(profile.id);
+        guard.quota_loading.insert(profile.id);
+        (snapshot, is_live_agy)
+    };
+    ctx.request_repaint();
+
+    std::thread::spawn(move || {
+        let report = quota::fetch_for_snapshot(&snapshot, is_live_agy);
+        let (alerts, model) = {
+            let mut guard = core.lock().unwrap();
+            guard.quota_loading.remove(&profile.id);
+            guard.quotas.insert(profile.id, report.clone());
+            if is_scheduled || matches!(report.state, QuotaState::RateLimited(_)) {
+                let settings = guard.settings.clone();
+                guard
+                    .scheduler
+                    .record_outcome(profile.provider, &report.state, &settings, Utc::now());
+            }
+            let settings = guard.settings.clone();
+            let alerts = guard
+                .scheduler
+                .evaluate_low_quota_alerts(&profile, &report, &settings);
+            let model = guard.tray_model();
+            (alerts, model)
+        };
+
+        sync_tray_model(&tray, model);
+        for alert in alerts {
+            let (title, body) = scheduler::format_low_quota_alert(&alert);
+            show_tray_balloon(&tray, &title, &body, true);
+        }
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let procs = process::running_for(provider);
+        {
+            let mut guard = core.lock().unwrap();
+            guard.running_procs.insert(provider, procs);
+        }
+        ctx.request_repaint();
+    });
+}
+
+fn sync_tray_model(tray: &Mutex<Option<TrayHandle>>, model: TrayModel) {
+    if let Ok(guard) = tray.lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle.update_model(model);
+        }
+    }
+}
+
+fn show_tray_balloon(
+    tray: &Mutex<Option<TrayHandle>>,
+    title: &str,
+    body: &str,
+    is_warning: bool,
+) {
+    if let Ok(guard) = tray.lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle.show_balloon(title, body, is_warning);
         }
     }
 }
@@ -1050,23 +1964,52 @@ fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
         });
 }
 
-fn manual_endpoint(pid: ProviderId, name: &str, url: &str, key: &str, model: &str) -> anyhow::Result<Snapshot> {
-                anyhow::ensure!(!name.trim().is_empty() && !key.is_empty() && !model.trim().is_empty(), "Điền đầy đủ thông tin");
-                anyhow::ensure!((url.starts_with("https://") || url.starts_with("http://")) && !url.contains(['@', '?', '#', ' ', '\n', '\r']), "Base URL không hợp lệ");
-                let snapshot = if pid == ProviderId::Codex {
-                    let mut doc = toml_edit::DocumentMut::new();
-                    doc["model_provider"] = toml_edit::value("aiswitching"); doc["model"] = toml_edit::value(model);
-                    doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
-                    doc["model_providers"]["aiswitching"] = toml_edit::Item::Table(toml_edit::Table::new());
-                    doc["model_providers"]["aiswitching"]["name"] = toml_edit::value(name);
-                    doc["model_providers"]["aiswitching"]["base_url"] = toml_edit::value(url);
-                    doc["model_providers"]["aiswitching"]["wire_api"] = toml_edit::value("responses");
-                    doc["model_providers"]["aiswitching"]["requires_openai_auth"] = toml_edit::value(true);
-                    Snapshot::Endpoint { provider: pid, auth: Some(serde_json::to_vec(&serde_json::json!({"auth_mode":"apikey","OPENAI_API_KEY":key}))?), config: doc.to_string() }
-                } else {
-                    Snapshot::Endpoint { provider: pid, auth: None, config: serde_json::to_string(&serde_json::json!({"ANTHROPIC_BASE_URL":url,"ANTHROPIC_AUTH_TOKEN":key,"ANTHROPIC_MODEL":model}))? }
-                };
-                Ok(snapshot)
+fn manual_endpoint(
+    pid: ProviderId,
+    name: &str,
+    url: &str,
+    key: &str,
+    model: &str,
+) -> anyhow::Result<Snapshot> {
+    anyhow::ensure!(
+        !name.trim().is_empty() && !key.is_empty() && !model.trim().is_empty(),
+        "Điền đầy đủ thông tin"
+    );
+    anyhow::ensure!(
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && !url.contains(['@', '?', '#', ' ', '\n', '\r']),
+        "Base URL không hợp lệ"
+    );
+    let snapshot = if pid == ProviderId::Codex {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["model_provider"] = toml_edit::value("aiswitching");
+        doc["model"] = toml_edit::value(model);
+        doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
+        doc["model_providers"]["aiswitching"] = toml_edit::Item::Table(toml_edit::Table::new());
+        doc["model_providers"]["aiswitching"]["name"] = toml_edit::value(name);
+        doc["model_providers"]["aiswitching"]["base_url"] = toml_edit::value(url);
+        doc["model_providers"]["aiswitching"]["wire_api"] = toml_edit::value("responses");
+        doc["model_providers"]["aiswitching"]["requires_openai_auth"] = toml_edit::value(true);
+        Snapshot::Endpoint {
+            provider: pid,
+            auth: Some(serde_json::to_vec(&serde_json::json!({
+                "auth_mode": "apikey",
+                "OPENAI_API_KEY": key
+            }))?),
+            config: doc.to_string(),
+        }
+    } else {
+        Snapshot::Endpoint {
+            provider: pid,
+            auth: None,
+            config: serde_json::to_string(&serde_json::json!({
+                "ANTHROPIC_BASE_URL": url,
+                "ANTHROPIC_AUTH_TOKEN": key,
+                "ANTHROPIC_MODEL": model
+            }))?,
+        }
+    };
+    Ok(snapshot)
 }
 
 #[cfg(test)]
@@ -1075,12 +2018,17 @@ mod endpoint_form_tests {
     #[test]
     fn manual_endpoint_validates_and_masks_both_providers() {
         for pid in [ProviderId::Codex, ProviderId::Claude] {
-            let snapshot = manual_endpoint(pid, "Test", "https://example.test/v1", "secret-1234", "model").unwrap();
+            let snapshot =
+                manual_endpoint(pid, "Test", "https://example.test/v1", "secret-1234", "model")
+                    .unwrap();
             let info = providers::profile_info(&snapshot);
             assert_eq!(info.base_url.as_deref(), Some("https://example.test/v1"));
             assert_eq!(info.model.as_deref(), Some("model"));
             assert!(!serde_json::to_string(&info).unwrap().contains("secret"));
-            assert!(manual_endpoint(pid, "Test", "https://user:secret@example.test", "key", "model").is_err());
+            assert!(
+                manual_endpoint(pid, "Test", "https://user:secret@example.test", "key", "model")
+                    .is_err()
+            );
         }
     }
 }
@@ -1105,9 +2053,19 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                             Some(p) => format!("Quota ({p})"),
                             None => "Quota".to_owned(),
                         };
-                        ui.label(RichText::new(title).size(12.0).strong().color(Color32::from_rgb(200, 208, 224)));
+                        ui.label(
+                            RichText::new(title)
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::from_rgb(200, 208, 224)),
+                        );
                         if *limit_reached {
-                            badge(ui, "Đã chạm giới hạn", Color32::from_rgb(95, 32, 32), Color32::from_rgb(255, 165, 165));
+                            badge(
+                                ui,
+                                "Đã chạm giới hạn",
+                                Color32::from_rgb(95, 32, 32),
+                                Color32::from_rgb(255, 165, 165),
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1126,6 +2084,16 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                 QuotaState::Message(msg) => {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(msg).size(12.0).color(Color32::from_rgb(235, 195, 95)));
+                        ui.label(
+                            RichText::new(format!("· cập nhật lúc {fetched_hm}"))
+                                .size(11.0)
+                                .color(Color32::from_rgb(125, 134, 150)),
+                        );
+                    });
+                }
+                QuotaState::RateLimited(msg) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(msg).size(12.0).color(Color32::from_rgb(245, 165, 75)));
                         ui.label(
                             RichText::new(format!("· cập nhật lúc {fetched_hm}"))
                                 .size(11.0)

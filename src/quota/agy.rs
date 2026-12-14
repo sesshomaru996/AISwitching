@@ -1,5 +1,5 @@
 use super::{EXPIRED_MSG, QuotaState, QuotaWindow, TIMEOUT_SECS};
-use crate::providers::executable;
+use crate::providers::{executable, parse, token};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
@@ -72,6 +72,14 @@ pub fn fetch_live() -> QuotaState {
 
     let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     if !status.success() {
+        if combined_lower.contains("429")
+            || combined_lower.contains("too many requests")
+            || combined_lower.contains("rate limit")
+        {
+            return QuotaState::RateLimited(
+                "Máy chủ agy giới hạn tần suất (429) — tạm dừng tự kiểm tra 30 phút".into(),
+            );
+        }
         if combined_lower.contains("401")
             || combined_lower.contains("403")
             || combined_lower.contains("unauthenticated")
@@ -84,6 +92,19 @@ pub fn fetch_live() -> QuotaState {
     }
 
     parse_usage(&stdout)
+}
+
+pub(crate) fn is_primary_expired(primary_bytes: &[u8], now: DateTime<Utc>) -> bool {
+    let Ok(value) = parse(primary_bytes) else {
+        return true;
+    };
+    if token(&value["token"]["access_token"]).is_none() {
+        return true;
+    }
+    match value.pointer("/token/expiry").and_then(parse_reset_time) {
+        Some(expiry) => expiry <= now,
+        None => false,
+    }
 }
 
 pub fn parse_usage(raw: &str) -> QuotaState {

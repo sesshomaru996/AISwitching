@@ -17,9 +17,15 @@ use std::{env, path::PathBuf};
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId { Codex, Claude, Agy }
 
+pub const ALL_PROVIDERS: [ProviderId; 3] = [ProviderId::Codex, ProviderId::Claude, ProviderId::Agy];
+
 impl ProviderId {
     pub fn slug(self) -> &'static str {
         match self { Self::Codex => "codex", Self::Claude => "claude", Self::Agy => "agy" }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self { Self::Codex => "Codex", Self::Claude => "Claude Code", Self::Agy => "agy" }
     }
 }
 

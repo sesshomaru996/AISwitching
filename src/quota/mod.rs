@@ -2,7 +2,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
-use crate::providers::Snapshot;
+use crate::providers::{Snapshot, parse, token};
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ pub enum QuotaState {
         limit_reached: bool,
     },
     Message(String),
+    RateLimited(String),
     Error(String),
 }
 
@@ -72,6 +73,46 @@ pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool) -> QuotaReport
     QuotaReport::now(state)
 }
 
+pub fn is_snapshot_oauth(snapshot: &Snapshot) -> bool {
+    match snapshot {
+        Snapshot::Endpoint { .. } => false,
+        Snapshot::Codex(bytes) => match parse(bytes) {
+            Ok(auth) => {
+                !(auth["auth_mode"].as_str() == Some("apikey")
+                    || (token(&auth["OPENAI_API_KEY"]).is_some()
+                        && token(&auth["tokens"]["access_token"]).is_none()))
+            }
+            Err(_) => true,
+        },
+        Snapshot::Claude { .. } | Snapshot::Agy { .. } => true,
+    }
+}
+
+pub fn is_snapshot_token_expired(snapshot: &Snapshot, now: DateTime<Utc>) -> bool {
+    match snapshot {
+        Snapshot::Endpoint { .. } => false,
+        Snapshot::Codex(bytes) => codex::is_auth_expired(bytes, now),
+        Snapshot::Claude { credentials, .. } => claude::is_credentials_expired(credentials, now),
+        Snapshot::Agy { primary, .. } => agy::is_primary_expired(primary, now),
+    }
+}
+
+pub fn select_five_hour_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
+    windows
+        .iter()
+        .find(|w| !w.disabled && is_five_hour_label(&w.label))
+        .or_else(|| windows.iter().find(|w| !w.disabled))
+        .or_else(|| windows.first())
+}
+
+fn is_five_hour_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    lower.contains("5 giờ")
+        || lower.contains("5h")
+        || lower.contains("5 hour")
+        || lower.contains("five_hour")
+}
+
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
@@ -79,5 +120,117 @@ mod endpoint_tests {
     fn endpoint_quota_never_uses_network() {
         let snapshot = Snapshot::Endpoint { provider: crate::providers::ProviderId::Claude, auth: None, config: "{}".into() };
         assert!(matches!(fetch_for_snapshot(&snapshot, false).state, QuotaState::Message(s) if s == "Không áp dụng"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ProviderId;
+
+    #[test]
+    fn detects_oauth_and_expired_snapshots_without_network() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let endpoint = Snapshot::Endpoint {
+            provider: ProviderId::Codex,
+            auth: None,
+            config: String::new(),
+        };
+        assert!(!is_snapshot_oauth(&endpoint));
+        assert!(!is_snapshot_token_expired(&endpoint, now));
+
+        let codex_apikey = Snapshot::Codex(
+            br#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-1234"}"#.to_vec(),
+        );
+        assert!(!is_snapshot_oauth(&codex_apikey));
+
+        // {"exp":1699999000} -> eyJleHAiOjE2OTk5OTkwMDB9
+        let codex_expired = Snapshot::Codex(
+            br#"{"auth_mode":"chatgpt","tokens":{"access_token":"e30.eyJleHAiOjE2OTk5OTkwMDB9.sig"}}"#.to_vec(),
+        );
+        assert!(is_snapshot_oauth(&codex_expired));
+        assert!(is_snapshot_token_expired(&codex_expired, now));
+
+        // {"exp":1700001000} -> eyJleHAiOjE3MDAwMDEwMDB9
+        let codex_valid = Snapshot::Codex(
+            br#"{"auth_mode":"chatgpt","tokens":{"access_token":"e30.eyJleHAiOjE3MDAwMDEwMDB9.sig"}}"#.to_vec(),
+        );
+        assert!(!is_snapshot_token_expired(&codex_valid, now));
+
+        let claude_expired = Snapshot::Claude {
+            credentials: br#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1699999000000}}"#.to_vec(),
+            account: None,
+        };
+        assert!(is_snapshot_oauth(&claude_expired));
+        assert!(is_snapshot_token_expired(&claude_expired, now));
+
+        let claude_valid = Snapshot::Claude {
+            credentials: br#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1700001000000}}"#.to_vec(),
+            account: None,
+        };
+        assert!(!is_snapshot_token_expired(&claude_valid, now));
+
+        let agy_expired = Snapshot::Agy {
+            primary: br#"{"token":{"access_token":"a","refresh_token":"r","token_type":"Bearer","expiry":"2020-01-01T00:00:00Z"}}"#.to_vec(),
+            unified: None,
+        };
+        assert!(is_snapshot_oauth(&agy_expired));
+        assert!(is_snapshot_token_expired(&agy_expired, now));
+
+        let agy_valid = Snapshot::Agy {
+            primary: br#"{"token":{"access_token":"a","refresh_token":"r","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}}"#.to_vec(),
+            unified: None,
+        };
+        assert!(!is_snapshot_token_expired(&agy_valid, now));
+    }
+
+    #[test]
+    fn selects_five_hour_window_with_fallback() {
+        let windows = vec![
+            QuotaWindow {
+                label: "Tuần (7 ngày)".into(),
+                remaining_percent: 40.0,
+                reset_at: None,
+                disabled: false,
+            },
+            QuotaWindow {
+                label: "5 giờ".into(),
+                remaining_percent: 72.0,
+                reset_at: None,
+                disabled: false,
+            },
+        ];
+        assert_eq!(select_five_hour_window(&windows).unwrap().label, "5 giờ");
+
+        let agy_windows = vec![
+            QuotaWindow {
+                label: "Disabled (5h)".into(),
+                remaining_percent: 0.0,
+                reset_at: None,
+                disabled: true,
+            },
+            QuotaWindow {
+                label: "Gemini Pro (5h)".into(),
+                remaining_percent: 85.0,
+                reset_at: None,
+                disabled: false,
+            },
+        ];
+        assert_eq!(
+            select_five_hour_window(&agy_windows).unwrap().label,
+            "Gemini Pro (5h)"
+        );
+
+        let fallback_windows = vec![QuotaWindow {
+            label: "7 ngày".into(),
+            remaining_percent: 60.0,
+            reset_at: None,
+            disabled: false,
+        }];
+        assert_eq!(
+            select_five_hour_window(&fallback_windows).unwrap().label,
+            "7 ngày"
+        );
     }
 }

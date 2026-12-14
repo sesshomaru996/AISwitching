@@ -40,11 +40,8 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
     };
 
     let status = resp.status().as_u16();
-    if status == 401 || status == 403 {
-        return QuotaState::Message(EXPIRED_MSG.into());
-    }
-    if !(200..300).contains(&status) {
-        return QuotaState::Error(format!("Máy chủ Claude trả về lỗi HTTP {status}"));
+    if let Some(err_state) = classify_http_error(status) {
+        return err_state;
     }
 
     let body = match resp.body_mut().read_to_string() {
@@ -53,6 +50,30 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
     };
 
     parse_usage(&body)
+}
+
+pub(crate) fn classify_http_error(status: u16) -> Option<QuotaState> {
+    match status {
+        401 | 403 => Some(QuotaState::Message(EXPIRED_MSG.into())),
+        429 => Some(QuotaState::RateLimited(
+            "Máy chủ Claude giới hạn tần suất (HTTP 429) — tạm dừng tự kiểm tra 30 phút".into(),
+        )),
+        s if !(200..300).contains(&s) => {
+            Some(QuotaState::Error(format!("Máy chủ Claude trả về lỗi HTTP {s}")))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_credentials_expired(credentials_bytes: &[u8], now: DateTime<Utc>) -> bool {
+    let Ok(creds) = parse(credentials_bytes) else {
+        return true;
+    };
+    let oauth = &creds["claudeAiOauth"];
+    if token(&oauth["accessToken"]).is_none() {
+        return true;
+    }
+    is_expired(&oauth["expiresAt"], now)
 }
 
 pub(crate) fn is_expired(expires_at: &Value, now: DateTime<Utc>) -> bool {
@@ -147,5 +168,13 @@ mod tests {
         assert!(is_expired(&json!(1_699_999_000_000i64), now));
         assert!(!is_expired(&json!(1_700_001_000_000i64), now));
         assert!(is_expired(&json!(1_699_999_000i64), now));
+    }
+
+    #[test]
+    fn classifies_http_429_as_rate_limited() {
+        assert!(matches!(classify_http_error(429), Some(QuotaState::RateLimited(_))));
+        assert!(matches!(classify_http_error(403), Some(QuotaState::Message(_))));
+        assert!(matches!(classify_http_error(502), Some(QuotaState::Error(_))));
+        assert!(classify_http_error(200).is_none());
     }
 }
