@@ -26,6 +26,7 @@ impl ProviderId {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub enum Snapshot {
     Codex(Vec<u8>),
+    Endpoint { provider: ProviderId, auth: Option<Vec<u8>>, config: String },
     Claude { credentials: Vec<u8>, account: Option<Value> },
     Agy { primary: Vec<u8>, unified: Option<Vec<u8>> },
 }
@@ -134,11 +135,23 @@ pub struct ProfileInfo {
     pub account_id: Option<String>,
     pub auth_kind: String,
     pub expires_at: Option<String>,
+    #[serde(default)] pub base_url: Option<String>,
+    #[serde(default)] pub model: Option<String>,
 }
 
 pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
     let string = |value: &Value| token(value).map(str::to_owned);
     match snapshot {
+        Snapshot::Endpoint { provider, config, .. } => {
+            let (url, model) = match provider {
+                ProviderId::Claude => { let v: Value = serde_json::from_str(config).unwrap_or_default(); (string(&v["ANTHROPIC_BASE_URL"]), string(&v["ANTHROPIC_MODEL"])) }
+                ProviderId::Codex => { let doc = config.parse::<toml_edit::DocumentMut>().unwrap_or_default();
+                    let id = doc.get("model_provider").and_then(|v| v.as_str()).unwrap_or("");
+                    (doc.get("openai_base_url").and_then(|v| v.as_str()).or_else(|| doc.get("model_providers").and_then(|v| v.get(id)).and_then(|v| v.get("base_url")).and_then(|v| v.as_str())).map(str::to_owned), doc.get("model").and_then(|v| v.as_str()).map(str::to_owned)) }
+                _ => (None, None),
+            };
+            ProfileInfo { auth_kind: "endpoint".into(), base_url: url.filter(|s| !s.contains('@') && !s.contains('?') && !s.contains('#')), model, ..Default::default() }
+        },
         Snapshot::Codex(bytes) => {
             let auth = parse(bytes).unwrap_or_default();
             let claims = token(&auth["tokens"]["id_token"]).and_then(jwt).unwrap_or_default();
@@ -159,7 +172,7 @@ pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
                 email: string(&account["emailAddress"]), display_name: string(&account["displayName"]),
                 organization: string(&account["organizationName"]), account_id: string(&account["accountUuid"]),
                 auth_kind: "oauth".into(),
-                expires_at: creds["claudeAiOauth"]["expiresAt"].as_i64().map(|v| v.to_string()),
+                expires_at: creds["claudeAiOauth"]["expiresAt"].as_i64().map(|v| v.to_string()), ..Default::default()
             }
         }
         Snapshot::Agy { primary, .. } => {
@@ -172,6 +185,12 @@ pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
             }
         }
     }
+}
+
+pub(crate) fn endpoint_identity(config: &str, key: Option<&str>) -> Identity {
+    let tail = key.map(|s| if s.chars().count() > 4 { s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>() } else { String::new() }).unwrap_or_default();
+    Identity { label: Some(format!("API key ••••{tail}")), plan: None,
+        key: Some(fingerprint("endpoint", &format!("{config}\0{}", key.unwrap_or_default()))) }
 }
 
 #[cfg(test)]

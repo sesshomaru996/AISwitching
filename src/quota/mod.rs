@@ -58,6 +58,7 @@ pub(crate) fn http_agent() -> ureq::Agent {
 
 pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool) -> QuotaReport {
     let state = match snapshot {
+        Snapshot::Endpoint { .. } => QuotaState::Message("Không áp dụng".into()),
         Snapshot::Codex(bytes) => codex::fetch(bytes),
         Snapshot::Claude { credentials, .. } => claude::fetch(credentials),
         Snapshot::Agy { .. } => {
@@ -69,4 +70,14 @@ pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool) -> QuotaReport
         }
     };
     QuotaReport::now(state)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    #[test]
+    fn endpoint_quota_never_uses_network() {
+        let snapshot = Snapshot::Endpoint { provider: crate::providers::ProviderId::Claude, auth: None, config: "{}".into() };
+        assert!(matches!(fetch_for_snapshot(&snapshot, false).state, QuotaState::Message(s) if s == "Không áp dụng"));
+    }
 }

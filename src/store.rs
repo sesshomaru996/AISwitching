@@ -80,6 +80,10 @@ impl Vault {
     pub fn save(
         &mut self, provider: &dyn Provider, id: Option<Uuid>, name: &str, live: Snapshot,
     ) -> Result<Uuid> {
+        self.save_with_active(provider, id, name, live, true)
+    }
+
+    pub fn save_with_active(&mut self, provider: &dyn Provider, id: Option<Uuid>, name: &str, live: Snapshot, id_was_live: bool) -> Result<Uuid> {
         let name = clean_name(name)?;
         let identity = provider.identity(&live);
         let info = profile_info(&live);
@@ -102,7 +106,7 @@ impl Vault {
             });
             id
         };
-        next.active.insert(provider.id(), id);
+        if id_was_live { next.active.insert(provider.id(), id); }
         let mut tx = Transaction::default();
         self.stage_snapshot(&mut tx, id, &live)?;
         self.finish(provider.id(), next, tx)?;
@@ -249,6 +253,18 @@ mod tests {
             r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"e30.{email_b64_payload}.sig","access_token":"acc","refresh_token":"{refresh}","account_id":"{account_id}"}}}}"#
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn manual_endpoint_save_stays_inactive_and_detects_duplicate() {
+        let root = TestDir::new(); let home = TestDir::new();
+        let codex = Codex(home.0.clone()); let mut vault = Vault::empty(root.0.clone());
+        let snap = Snapshot::Endpoint { provider: ProviderId::Codex, auth: Some(br#"{"OPENAI_API_KEY":"fixture-1234"}"#.to_vec()), config: "openai_base_url = 'https://example.test'\nmodel = 'm'\n".into() };
+        let id = vault.save_with_active(&codex, None, "Example", snap.clone(), false).unwrap();
+        assert_eq!(vault.active(ProviderId::Codex), None);
+        assert_eq!(vault.duplicate(&codex, &snap).unwrap(), Some(id));
+        assert_eq!(vault.profiles()[0].info.auth_kind, "endpoint");
+        assert!(!std::fs::read_to_string(root.0.join("profiles.json")).unwrap().contains("fixture-1234"));
     }
 
     #[test]

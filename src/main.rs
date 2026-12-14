@@ -110,6 +110,7 @@ enum Modal {
         snapshot: Snapshot,
         duplicate: Option<(Uuid, String)>,
     },
+    Endpoint { provider: ProviderId, name: String, base_url: String, key: String, model: String },
     Rename {
         id: Uuid,
         name: String,
@@ -307,7 +308,11 @@ impl App {
             }
         };
         let identity = provider.identity(&live);
-        let suggested_name = providers::profile_info(&live).email.or_else(|| identity.label.clone())
+        let info = providers::profile_info(&live);
+        let suggested_name = if info.auth_kind == "endpoint" {
+            let host = info.base_url.as_deref().and_then(|s| s.split("//").nth(1)).and_then(|s| s.split('/').next()).unwrap_or("API");
+            Some(format!("{} · {host}", identity.label.as_deref().unwrap_or("Endpoint")))
+        } else { info.email.or_else(|| identity.label.clone()) }
             .unwrap_or_else(|| format!("{} mới", provider.display_name()));
 
         let duplicate = match self.vault.duplicate(provider, &live) {
@@ -319,7 +324,7 @@ impl App {
                 .map(|p| (dup_id, p.name.clone())),
             Ok(None) => None,
             Err(err) => {
-                self.set_notice(NoticeKind::Error, format!("Kh?ng th? ki?m tra h? s? tr?ng: {err:#}"));
+                self.set_notice(NoticeKind::Error, format!("Không thể kiểm tra hồ sơ trùng: {err:#}"));
                 return;
             }
         };
@@ -332,8 +337,8 @@ impl App {
             };
             self.refresh_provider_status(pid);
             match result {
-                Ok(_) => self.set_notice(NoticeKind::Success, format!("?? l?u h? s? \"{suggested_name}\".")),
-                Err(err) => self.set_notice(NoticeKind::Error, format!("L?u h? s? th?t b?i: {err:#}")),
+                Ok(_) => self.set_notice(NoticeKind::Success, format!("Đã lưu hồ sơ \"{suggested_name}\".")),
+                Err(err) => self.set_notice(NoticeKind::Error, format!("Lưu hồ sơ thất bại: {err:#}")),
             }
             return;
         }
@@ -647,6 +652,9 @@ impl App {
                     self.action_begin_save_current(pid);
                 }
 
+                if pid != ProviderId::Agy && ui.button("Thêm endpoint thủ công").clicked() {
+                    self.modal = Some(Modal::Endpoint { provider: pid, name: String::new(), base_url: String::new(), key: String::new(), model: String::new() });
+                }
                 if !profiles.is_empty() && ui.button("Kiểm tra tất cả").clicked() {
                     for profile in &profiles {
                         self.start_quota_check(profile, ctx);
@@ -864,6 +872,9 @@ impl App {
                             ui.label(RichText::new(used_str).size(12.0).color(Color32::from_rgb(138, 146, 162)));
                         });
 
+                        if profile.info.auth_kind == "endpoint" {
+                            ui.label(format!("Endpoint: {} · Model: {}", profile.info.base_url.as_deref().unwrap_or("?"), profile.info.model.as_deref().unwrap_or("?")));
+                        }
                         // Quota section
                         if let Some(report) = quota_report {
                             ui.add_space(8.0);
@@ -894,11 +905,22 @@ impl App {
     fn render_modal(&mut self, ctx: &egui::Context) {
         let mut close_modal = false;
         let mut action_save: Option<(ProviderId, Option<Uuid>, String, Snapshot)> = None;
+        let mut action_endpoint: Option<(ProviderId, String, String, String, String)> = None;
         let mut action_rename: Option<(Uuid, String)> = None;
         let mut action_delete: Option<(Uuid, String)> = None;
 
         if let Some(modal) = &mut self.modal {
             match modal {
+                Modal::Endpoint { provider, name, base_url, key, model } => {
+                    egui::Window::new("Thêm endpoint thủ công").collapsible(false).show(ctx, |ui| {
+                        ui.label("Tên"); ui.text_edit_singleline(name);
+                        ui.label("Base URL"); ui.text_edit_singleline(base_url);
+                        ui.label("API key"); ui.add(egui::TextEdit::singleline(key).password(true));
+                        ui.label("Model"); ui.text_edit_singleline(model);
+                        if ui.button("Lưu").clicked() { action_endpoint = Some((*provider, name.clone(), base_url.clone(), key.clone(), model.clone())); }
+                        if ui.button("Hủy").clicked() { close_modal = true; }
+                    });
+                }
                 Modal::SaveCurrent {
                     provider,
                     snapshot,
@@ -911,13 +933,13 @@ impl App {
                         .show(ctx, |ui| {
                             ui.set_min_width(380.0);
                             if let Some((dup_id, dup_name)) = duplicate.as_ref() {
-                                ui.label(format!("C?p nh?t h? s? c? s?n \"{dup_name}\"?"));
+                                ui.label(format!("Cập nhật hồ sơ có sẵn \"{dup_name}\"?"));
                                 ui.horizontal(|ui| {
-                                    if ui.button("C?p nh?t").clicked() {
+                                    if ui.button("Cập nhật").clicked() {
                                         action_save = Some((*provider, Some(*dup_id), dup_name.clone(), snapshot.clone()));
                                         close_modal = true;
                                     }
-                                    if ui.button("Hu?").clicked() { close_modal = true; }
+                                    if ui.button("Hủy").clicked() { close_modal = true; }
                                 });
                             }
 
@@ -990,6 +1012,16 @@ impl App {
                 Err(err) => self.set_notice(NoticeKind::Error, format!("Lưu hồ sơ thất bại: {err:#}")),
             }
         }
+        if let Some((pid, name, url, key, model)) = action_endpoint {
+            let result = (|| -> anyhow::Result<()> {
+                let snapshot = manual_endpoint(pid, &name, &url, &key, &model)?;
+                let provider: &dyn Provider = if pid == ProviderId::Codex { &self.codex } else { &self.claude };
+                anyhow::ensure!(self.vault.duplicate(provider, &snapshot)?.is_none(), "Endpoint đã được lưu");
+                self.vault.save_with_active(provider, None, &name, snapshot, false)?;
+                Ok(())
+            })();
+            match result { Ok(()) => { self.modal = None; self.set_notice(NoticeKind::Success, "Đã lưu endpoint."); }, Err(e) => self.set_notice(NoticeKind::Error, format!("Không thể lưu endpoint: {e:#}")) }
+        }
         if let Some((id, name)) = action_rename {
             match self.vault.rename(id, &name) {
                 Ok(()) => self.set_notice(NoticeKind::Success, format!("Đã đổi tên thành \"{name}\".")),
@@ -1016,6 +1048,41 @@ fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).color(fg));
         });
+}
+
+fn manual_endpoint(pid: ProviderId, name: &str, url: &str, key: &str, model: &str) -> anyhow::Result<Snapshot> {
+                anyhow::ensure!(!name.trim().is_empty() && !key.is_empty() && !model.trim().is_empty(), "Điền đầy đủ thông tin");
+                anyhow::ensure!((url.starts_with("https://") || url.starts_with("http://")) && !url.contains(['@', '?', '#', ' ', '\n', '\r']), "Base URL không hợp lệ");
+                let snapshot = if pid == ProviderId::Codex {
+                    let mut doc = toml_edit::DocumentMut::new();
+                    doc["model_provider"] = toml_edit::value("aiswitching"); doc["model"] = toml_edit::value(model);
+                    doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
+                    doc["model_providers"]["aiswitching"] = toml_edit::Item::Table(toml_edit::Table::new());
+                    doc["model_providers"]["aiswitching"]["name"] = toml_edit::value(name);
+                    doc["model_providers"]["aiswitching"]["base_url"] = toml_edit::value(url);
+                    doc["model_providers"]["aiswitching"]["wire_api"] = toml_edit::value("responses");
+                    doc["model_providers"]["aiswitching"]["requires_openai_auth"] = toml_edit::value(true);
+                    Snapshot::Endpoint { provider: pid, auth: Some(serde_json::to_vec(&serde_json::json!({"auth_mode":"apikey","OPENAI_API_KEY":key}))?), config: doc.to_string() }
+                } else {
+                    Snapshot::Endpoint { provider: pid, auth: None, config: serde_json::to_string(&serde_json::json!({"ANTHROPIC_BASE_URL":url,"ANTHROPIC_AUTH_TOKEN":key,"ANTHROPIC_MODEL":model}))? }
+                };
+                Ok(snapshot)
+}
+
+#[cfg(test)]
+mod endpoint_form_tests {
+    use super::*;
+    #[test]
+    fn manual_endpoint_validates_and_masks_both_providers() {
+        for pid in [ProviderId::Codex, ProviderId::Claude] {
+            let snapshot = manual_endpoint(pid, "Test", "https://example.test/v1", "secret-1234", "model").unwrap();
+            let info = providers::profile_info(&snapshot);
+            assert_eq!(info.base_url.as_deref(), Some("https://example.test/v1"));
+            assert_eq!(info.model.as_deref(), Some("model"));
+            assert!(!serde_json::to_string(&info).unwrap().contains("secret"));
+            assert!(manual_endpoint(pid, "Test", "https://user:secret@example.test", "key", "model").is_err());
+        }
+    }
 }
 
 fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {

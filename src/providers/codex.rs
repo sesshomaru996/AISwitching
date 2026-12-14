@@ -45,7 +45,34 @@ impl Provider for Codex {
 
     fn capture_optional(&self) -> Result<Option<Snapshot>> {
         self.require_file()?;
-        let Some(bytes) = fsutil::read(&self.0.join("auth.json"))? else { return Ok(None) };
+        let (_, doc) = self.config()?;
+        let auth_bytes = fsutil::read(&self.0.join("auth.json"))?;
+        let auth_value = auth_bytes.as_deref().map(parse).transpose()?.unwrap_or_default();
+        let custom = doc.get("model_provider").and_then(|v| v.as_str()).is_some_and(|v| v != "openai")
+            || doc.get("openai_base_url").is_some();
+        if custom || token(&auth_value["OPENAI_API_KEY"]).is_some() {
+            let mut selected = DocumentMut::new();
+            for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] {
+                if let Some(item) = doc.get(key) { selected[key] = item.clone(); }
+            }
+            if let Some(id) = doc.get("model_provider").and_then(|v| v.as_str()) {
+                if let Some(item) = doc.get("model_providers").and_then(|v| v.get(id)) {
+                    selected["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
+                    selected["model_providers"].as_table_mut().unwrap().insert(id, item.clone());
+                }
+            }
+            let auth = if token(&auth_value["OPENAI_API_KEY"]).is_some() {
+                if auth_value.get("tokens").is_some() || auth_value["auth_mode"] == "chatgpt" {
+                    let mut value = auth_value.clone();
+                    let object = value.as_object_mut().context("auth.json phải là object")?;
+                    object.shift_remove("tokens");
+                    object.insert("auth_mode".into(), serde_json::json!("apikey"));
+                    Some(serde_json::to_vec(&value)?)
+                } else { auth_bytes }
+            } else { None };
+            return Ok(Some(Snapshot::Endpoint { provider: ProviderId::Codex, auth, config: selected.to_string() }));
+        }
+        let Some(bytes) = auth_bytes else { return Ok(None) };
         let auth = parse(&bytes)?;
         if auth.is_null() || auth.as_object().is_some_and(|obj| obj.is_empty()) {
             return Ok(None);
@@ -60,12 +87,41 @@ impl Provider for Codex {
 
     fn apply(&self, snapshot: &Snapshot, tx: &mut Transaction<'_>) -> Result<()> {
         self.require_file()?;
-        let Snapshot::Codex(bytes) = snapshot else { bail!("Snapshot không phải của Codex") };
-        validate(&parse(bytes)?)?;
-        tx.file(&self.0.join("auth.json"), Some(bytes.clone()))
+        let (raw, mut doc) = self.config()?;
+        let previous = doc.get("model_provider").and_then(|v| v.as_str()).map(str::to_owned);
+        let current_auth = fsutil::read(&self.0.join("auth.json"))?.as_deref().map(parse).transpose()?.unwrap_or_default();
+        let clear = matches!(snapshot, Snapshot::Endpoint { .. }) || previous.as_deref().is_some_and(|id| id != "openai") || doc.get("openai_base_url").is_some() || token(&current_auth["OPENAI_API_KEY"]).is_some();
+        if clear { for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] { doc.remove(key); } }
+        if let Some(id) = previous.filter(|id| id != "openai") {
+            if let Some(table) = doc.get_mut("model_providers").and_then(|v| v.as_table_mut()) { table.remove(&id); }
+        }
+        match snapshot {
+            Snapshot::Endpoint { provider: ProviderId::Codex, auth, config } => {
+                let selected: DocumentMut = config.parse().context("Cấu hình endpoint Codex không hợp lệ")?;
+                for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] {
+                    if let Some(item) = selected.get(key) { doc[key] = item.clone(); }
+                }
+                if let Some(id) = selected.get("model_provider").and_then(|v| v.as_str()) {
+                    if let Some(item) = selected.get("model_providers").and_then(|v| v.get(id)) {
+                        if doc.get("model_providers").is_none() { doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new()); }
+                        doc["model_providers"].as_table_mut().context("model_providers phải là table")?.insert(id, item.clone());
+                    }
+                }
+                if let Some(bytes) = auth { parse(bytes)?; }
+                tx.file(&self.0.join("auth.json"), auth.clone())?;
+            }
+            Snapshot::Codex(bytes) => { validate(&parse(bytes)?)?; tx.file(&self.0.join("auth.json"), Some(bytes.clone()))?; }
+            _ => bail!("Snapshot không phải của Codex"),
+        }
+        tx.file_from(&self.0.join("config.toml"), raw, Some(doc.to_string().into_bytes()));
+        Ok(())
     }
 
     fn identity(&self, snapshot: &Snapshot) -> Identity {
+        if let Snapshot::Endpoint { provider: ProviderId::Codex, auth, config } = snapshot {
+            let key = auth.as_deref().and_then(|b| parse(b).ok()).and_then(|v| token(&v["OPENAI_API_KEY"]).map(str::to_owned));
+            return super::endpoint_identity(config, key.as_deref());
+        }
         let Snapshot::Codex(bytes) = snapshot else { return Identity::default() };
         let Ok(auth) = parse(bytes) else { return Identity::default() };
         if let Some(key) = token(&auth["OPENAI_API_KEY"]).filter(|_| auth["auth_mode"] != "chatgpt") {
@@ -109,6 +165,23 @@ fn validate(auth: &serde_json::Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::fsutil::TestDir;
+
+    #[test]
+    fn endpoint_capture_merge_and_oauth_cleanup() {
+        let root = TestDir::new();
+        let codex = Codex(root.0.clone());
+        std::fs::write(root.0.join("auth.json"), br#"{"OPENAI_API_KEY":"test-secret-1234"}"#).unwrap();
+        std::fs::write(root.0.join("config.toml"), "model_provider = 'custom'\nmodel = 'm'\nother = true\n[model_providers.custom]\nbase_url = 'https://example.test/v1'\nwire_api = 'responses'\n[model_providers.keep]\nname = 'keep'\n").unwrap();
+        let endpoint = codex.capture().unwrap();
+        assert_eq!(super::super::profile_info(&endpoint).base_url.as_deref(), Some("https://example.test/v1"), "{endpoint:?}");
+        assert!(!codex.identity(&endpoint).label.unwrap().contains("test-secret"));
+        let oauth = Snapshot::Codex(br#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture"}}"#.to_vec());
+        let mut tx = Transaction::default(); codex.apply(&oauth, &mut tx).unwrap(); tx.commit().unwrap();
+        let clean = std::fs::read_to_string(root.0.join("config.toml")).unwrap();
+        assert!(!clean.contains("custom")); assert!(clean.contains("keep")); assert!(clean.contains("other = true"));
+        let mut tx = Transaction::default(); codex.apply(&endpoint, &mut tx).unwrap(); tx.commit().unwrap();
+        assert_eq!(codex.capture().unwrap(), endpoint);
+    }
 
     #[test]
     fn detects_file_default_and_edits_only_the_mode() {

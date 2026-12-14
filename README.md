@@ -35,8 +35,9 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 - **Không hiển thị / không ghi log token**: kiểm tra quota chỉ gọi HTTPS GET chỉ đọc tới endpoint chính chủ (`chatgpt.com`, `api.anthropic.com`) hoặc chạy `agy usage --json`, tuyệt đối không làm mới/xoay vòng token.
 - **Lưu ý bảo mật**: dữ liệu hồ sơ vẫn phụ thuộc vào quyền truy cập tài khoản Windows của bạn; không chia sẻ thư mục `%APPDATA%\AISwitching\`.
 
-## Tr?ng th?i SPEC v2
+## Trạng thái SPEC v2
 
-- L?u t?i kho?n hi?n t?i t? ??t t?n theo email khi c? v? h?i c?p nh?t n?u tr?ng; th?ng tin h? s? ???c tr?ch xu?t t? d? li?u ??ng nh?p.
-- C?c t?nh n?ng c?n l?i c?a SPEC v2 (endpoint, l?ch ki?m tra quota, khay h? th?ng, ??ng nh?p c?ch ly v? c?c c?i ti?n b? sung) ch?a ho?n th?nh.
-- T? chuy?n khi h?t quota l? ? t??ng t??ng lai, hi?n kh?ng ???c h? tr?.
+- **V2-1:** Tự đặt tên và lưu thông tin nhận dạng khi lưu phiên hiện tại; hỏi cập nhật khi phát hiện trùng.
+- **V2-2:** Có thể lưu cấu hình API endpoint Codex hoặc Claude hiện tại, hoặc chọn **Thêm endpoint thủ công**. Khóa API được che trên giao diện; hồ sơ lưu bằng DPAPI. Khi chuyển, các khóa endpoint được merge vào cấu hình, các khóa chế độ cũ được dọn và có backup/rollback. Quota không áp dụng cho endpoint.
+- **V2-3 đến V2-6:** Chưa triển khai các tính năng mới; kiểm tra quota thủ công và backup vẫn hoạt động theo v1.
+- Tự chuyển khi hết quota là ý tưởng tương lai, hiện không được hỗ trợ.
