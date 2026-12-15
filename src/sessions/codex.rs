@@ -351,7 +351,7 @@ fn read_index(codex_home: &Path) -> HashMap<String, CodexIndexEntry> {
     parse_index_bytes(&bytes)
 }
 
-fn collect_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth == 0 {
         return;
     }

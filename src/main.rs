@@ -13,6 +13,7 @@ mod quota;
 mod scheduler;
 mod sessions;
 mod settings;
+mod stats;
 mod store;
 mod tray;
 mod vault_crypto;
@@ -127,6 +128,7 @@ impl AppPaths {
 enum ActivePage {
     Provider(ProviderId),
     Sessions,
+    Stats,
     Settings,
 }
 
@@ -472,6 +474,7 @@ impl AppCore {
 }
 
 struct App {
+    stats: stats::Dashboard,
     logo: egui::TextureHandle,
     core: Arc<Mutex<AppCore>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
@@ -509,6 +512,7 @@ impl App {
             gemini_dir: paths.gemini_dir.clone(),
         };
 
+        let stats = stats::Dashboard::new(scan_paths.clone(), paths.vault_root.clone(), cc.egui_ctx.clone());
         let core = Arc::new(Mutex::new(AppCore::new(paths)));
         let initial_model = core.lock().unwrap().tray_model();
 
@@ -565,6 +569,7 @@ impl App {
 
         Self {
             logo: branding::sidebar_logo(&cc.egui_ctx),
+            stats,
             core,
             tray,
             cmd_tx,
@@ -982,6 +987,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.stats.poll(&self.core);
         ctx.request_repaint_after(Duration::from_secs(30));
         if !self.hwnd_captured {
             let hwnd = tray::find_current_thread_main_window();
@@ -1093,6 +1099,10 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                         self.render_sessions_nav_button(ui);
                         ui.add_space(6.0);
+                        if ui.add_sized([ui.available_width(), 36.0], egui::Button::new("Thống kê").selected(self.page == ActivePage::Stats)).clicked() {
+                            self.page = ActivePage::Stats;
+                        }
+                        ui.add_space(6.0);
                         self.render_settings_nav_button(ui);
 
                         ui.add_space(12.0);
@@ -1134,6 +1144,7 @@ impl eframe::App for App {
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.render_sessions_panel(ui, ctx));
                 }
+                ActivePage::Stats => self.stats.show(ui, &self.core),
                 ActivePage::Settings => self.render_settings_panel(ui),
             });
 
@@ -1789,6 +1800,7 @@ impl App {
                     if let Some(report) = quota_report {
                         ui.add_space(8.0);
                         render_quota_report(ui, &report);
+                        self.stats.quota(ui, profile.id, &report);
                         if let Some(error) = errors.get(&profile.id) {
                             ui.colored_label(Color32::LIGHT_RED, error);
                         }
@@ -2432,6 +2444,8 @@ impl App {
         ui.add_space(10.0);
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            stats::editor(ui, &mut settings.prices);
+            ui.separator();
             ui.strong("Ghi nhớ lựa chọn");
             ui.horizontal_wrapped(|ui| {
                 ui.radio_value(&mut settings.switch_policy, Policy::Ask, "Hỏi mỗi lần");

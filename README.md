@@ -2,6 +2,16 @@
 
 Ứng dụng Windows native (Rust + `egui`/`eframe`) giúp lưu trữ và chuyển đổi tài khoản đăng nhập cục bộ cho **Codex CLI**, **Claude Code** và **agy (Antigravity CLI)**.
 
+## Thống kê
+
+Mở **Thống kê** để lọc theo công cụ, hồ sơ, mô hình, dự án và ngày địa phương (hai đầu đều được tính). Tuần bắt đầu từ thứ Hai. Chọn chỉ số trên biểu đồ, rê chuột để xem giá trị, bấm tiêu đề bảng để sắp xếp. **Xuất CSV / JSON** ghi dữ liệu đã lọc theo kỳ và bốn chiều vào `%APPDATA%\AISwitching\stats-*`. File có tên hồ sơ và đường dẫn dự án, không có hội thoại; kiểm tra trước khi chia sẻ.
+
+- Khi khởi động hoặc bấm **Làm mới**, luồng nền chỉ đọc log JSONL, tiếp tục từ offset đã lưu. `stats_index.json` trong cùng thư mục chứa đường dẫn, kích thước, mtime, trạng thái khử trùng và số liệu theo giờ kèm mốc số để tách kỳ quota. Chỉ mục không đọc được sẽ được dựng lại. Có thể xóa riêng chỉ mục khi đã đóng ứng dụng để quét lại từ đầu.
+- Phiên được đếm một lần trong mỗi nhóm có hoạt động, không cộng số phiên giữa các nhóm. Claude tính riêng file subagent, loại tool result khỏi lượt người dùng và khử trùng ID trong từng file. Thời gian cộng theo từng log, bỏ khoảng cách trên 10 phút nên các phiên song song có thể chồng nhau.
+- Codex dùng token_count cuối lượt, lấy chênh lệch tổng tích lũy hoặc last_token_usage, trừ cache đọc khỏi input. Reasoning không cộng thêm vào output. Không đọc archive nén hoặc DB. agy dùng transcript và workspace từ history; mô hình có thể không rõ, trường token thiếu hiện 0.
+- Hồ sơ suy từ lần chuyển gần nhất của cùng công cụ tại thời điểm hoạt động; trước mốc đầu là không rõ. Phiên mở sẵn có thể vẫn dùng tài khoản cũ. Dưới hồ sơ, số liệu log cho cửa sổ 5 giờ / 7 ngày chỉ hiện khi biết kỳ reset và có dữ liệu ghép được; không phải phần trăm quota máy chủ.
+- **Cài đặt → Bảng giá API** lưu trong `settings.json`, USD/triệu token cho input, output, cache đọc, cache ghi. Tiền tố dài nhất thắng. Giá API công khai chỉ là ước tính, có thể sai/cũ, không phải hóa đơn thuê bao. Thiếu giá cho token trong nhóm: không rõ (CSV trống, JSON null).
+
 ## Yêu cầu & Cách build
 
 - Windows 10/11 (x64)

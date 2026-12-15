@@ -18,9 +18,10 @@ impl Default for QuotaCheckScope {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub prices: Vec<crate::stats::Rate>,
     pub switch_policy: crate::process::Policy,
     pub auto_check_quota: bool,
     pub quota_interval_minutes: u32,
@@ -46,6 +47,7 @@ impl Default for AppSettings {
             start_minimized_to_tray: false,
             launch_on_startup: false,
             session_notifications_enabled: true,
+            prices: crate::stats::defaults(),
         }
     }
 }
@@ -113,6 +115,7 @@ mod tests {
             start_minimized_to_tray: true,
             launch_on_startup: true,
             session_notifications_enabled: false,
+            prices: crate::stats::defaults(),
         };
         save_settings(&dir.0, &raw).unwrap();
         let loaded = load_settings(&dir.0).unwrap();
