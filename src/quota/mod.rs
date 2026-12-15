@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod agy;
 pub mod claude;
 pub mod codex;
@@ -8,9 +9,10 @@ use std::time::Duration;
 
 pub const EXPIRED_MSG: &str =
     "Token hết hạn — mở công cụ đó một lần để làm mới rồi bấm Cập nhật từ hiện tại";
+const INACTIVE_AGY_MSG: &str = "Chuyển sang rồi kiểm tra";
 pub const TIMEOUT_SECS: u64 = 15;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuotaWindow {
     pub label: String,
     pub remaining_percent: f32,
@@ -18,7 +20,7 @@ pub struct QuotaWindow {
     pub disabled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum QuotaState {
     Ok {
         plan: Option<String>,
@@ -30,7 +32,7 @@ pub enum QuotaState {
     Error(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuotaReport {
     pub state: QuotaState,
     pub fetched_at: DateTime<Utc>,
@@ -66,7 +68,7 @@ pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool) -> QuotaReport
             if is_live_agy {
                 agy::fetch_live()
             } else {
-                QuotaState::Message("Chuyển sang rồi kiểm tra".into())
+                QuotaState::Message(INACTIVE_AGY_MSG.into())
             }
         }
     };
@@ -105,7 +107,7 @@ pub fn select_five_hour_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> 
         .or_else(|| windows.first())
 }
 
-fn is_five_hour_label(label: &str) -> bool {
+pub fn is_five_hour_label(label: &str) -> bool {
     let lower = label.to_ascii_lowercase();
     lower.contains("5 giờ")
         || lower.contains("5h")

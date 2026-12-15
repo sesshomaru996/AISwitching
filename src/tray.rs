@@ -1,10 +1,10 @@
 use crate::{
     instance::WM_APP_ACTIVATE,
     providers::{ALL_PROVIDERS, ProviderId},
-    quota::{QuotaReport, QuotaState, select_five_hour_window},
+    quota::{cache::{Entry, QuotaCache, age, stale}, is_five_hour_label},
     store::Profile,
 };
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use std::{
     collections::{HashMap, VecDeque},
     ptr,
@@ -27,7 +27,7 @@ use windows_sys::Win32::{
             AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DispatchMessageW, EnumThreadWindows, GW_OWNER, GetCursorPos,
             GetMessageW, GetWindow, GWLP_USERDATA, HICON, HMENU, IDI_APPLICATION, IsIconic,
-            IsWindowVisible, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+            IsWindowVisible, LoadIconW, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
             MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE,
             SW_SHOW, SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
             TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE,
@@ -55,176 +55,120 @@ pub enum TrayAction {
     Quit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TraySubmenuItem {
-    pub label: String,
-    pub checked: bool,
-    pub enabled: bool,
-    pub action: Option<TrayAction>,
+const LABEL_LIMIT: usize = 48;
+
+#[derive(Clone)]
+struct Tool {
+    pid: ProviderId,
+    profiles: Vec<(Uuid, String)>,
+    active: Option<Uuid>,
+    quota: Option<Entry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrayMenuEntry {
-    Header(String),
-    Separator,
-    Submenu {
-        title: String,
-        items: Vec<TraySubmenuItem>,
-    },
-    Action {
-        label: String,
-        action: TrayAction,
-        enabled: bool,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TrayModel {
-    pub tooltip: String,
-    pub entries: Vec<TrayMenuEntry>,
+    tooltip: String,
+    tools: Vec<Tool>,
+}
+
+#[derive(Default)]
+struct MenuItem {
+    label: String,
+    enabled: bool,
+    action: Option<TrayAction>,
+    children: Vec<MenuItem>,
+    separator: bool,
+}
+
+impl MenuItem {
+    fn plain(label: &str, action: Option<TrayAction>) -> Self {
+        Self {
+            label: shorten(label, ""),
+            enabled: action.is_some(),
+            action,
+            ..Default::default()
+        }
+    }
+}
+
+// Reserve room for quota and age even when the account name is long.
+fn shorten(label: &str, suffix: &str) -> String {
+    let text = label.replace(char::is_control, " ");
+    let available = LABEL_LIMIT.saturating_sub(suffix.chars().count());
+    let mut out: String = text.trim().chars().take(available).collect();
+    if text.trim().chars().count() > available && available > 0 {
+        out.pop();
+        out.push('…');
+    }
+    out.push_str(suffix);
+    out
 }
 
 pub fn build_tray_model(
     profiles: &[Profile],
     active: &HashMap<ProviderId, Uuid>,
-    quotas: &HashMap<Uuid, QuotaReport>,
+    quotas: &QuotaCache,
 ) -> TrayModel {
-    build_tray_model_with_fmt(profiles, active, quotas, |dt| {
-        dt.with_timezone(&Local).format("%H:%M").to_string()
-    })
-}
-
-pub fn build_tray_model_with_fmt<F>(
-    profiles: &[Profile],
-    active: &HashMap<ProviderId, Uuid>,
-    quotas: &HashMap<Uuid, QuotaReport>,
-    format_hm: F,
-) -> TrayModel
-where
-    F: Fn(DateTime<Utc>) -> String,
-{
-    let mut entries = Vec::new();
-    entries.push(TrayMenuEntry::Header("AISwitching".to_owned()));
-    entries.push(TrayMenuEntry::Separator);
-
-    let mut tooltip_lines = vec!["AISwitching".to_owned()];
-
+    let mut tooltip = String::from("AISwitching");
+    let mut tools = Vec::new();
     for pid in ALL_PROVIDERS {
-        let provider_profiles: Vec<&Profile> = profiles
-            .iter()
-            .filter(|p| p.provider == pid)
-            .collect();
-        let active_id = active.get(&pid).copied();
-        let active_profile = active_id.and_then(|id| {
-            provider_profiles.iter().copied().find(|p| p.id == id)
-        });
-
-        let active_label = active_profile
-            .map(|p| p.name.as_str())
-            .unwrap_or("Chưa chọn");
-        tooltip_lines.push(format!("{}: {}", pid.display_name(), active_label));
-
-        let items = if provider_profiles.is_empty() {
-            vec![TraySubmenuItem {
-                label: "(Chưa có hồ sơ)".to_owned(),
-                checked: false,
-                enabled: false,
-                action: None,
-            }]
-        } else {
-            provider_profiles
-                .iter()
-                .map(|profile| TraySubmenuItem {
-                    label: profile.name.clone(),
-                    checked: active_id == Some(profile.id),
-                    enabled: true,
-                    action: Some(TrayAction::SwitchProfile {
-                        provider: pid,
-                        profile_id: profile.id,
-                    }),
-                })
-                .collect()
-        };
-
-        entries.push(TrayMenuEntry::Submenu {
-            title: format!("{}: {}", pid.display_name(), active_label),
-            items,
-        });
-
-        let quota_label = format_quick_quota_line(
-            active_profile.and_then(|p| quotas.get(&p.id)),
-            &format_hm,
-        );
-        entries.push(TrayMenuEntry::Action {
-            label: quota_label,
-            action: TrayAction::RefreshProviderQuota(pid),
-            enabled: active_profile.is_some(),
+        let profiles: Vec<_> = profiles.iter().filter(|p| p.provider == pid)
+            .map(|p| (p.id, p.name.clone())).collect();
+        let current = profiles.iter().find(|(id, _)| Some(id) == active.get(&pid));
+        let name = current.map_or("Chưa chọn", |(_, name)| name.as_str());
+        tooltip.push_str(&format!("\n{}: {name}", pid.display_name()));
+        let active = current.map(|(id, _)| *id);
+        tools.push(Tool {
+            pid, profiles, active,
+            quota: active.and_then(|id| quotas.get(pid, id)).cloned(),
         });
     }
-
-    entries.push(TrayMenuEntry::Separator);
-    entries.push(TrayMenuEntry::Action {
-        label: "Mở cửa sổ".to_owned(),
-        action: TrayAction::OpenWindow,
-        enabled: true,
-    });
-    entries.push(TrayMenuEntry::Action {
-        label: "Kiểm tra quota ngay".to_owned(),
-        action: TrayAction::CheckQuotaNow,
-        enabled: true,
-    });
-    entries.push(TrayMenuEntry::Separator);
-    entries.push(TrayMenuEntry::Action {
-        label: "Thoát".to_owned(),
-        action: TrayAction::Quit,
-        enabled: true,
-    });
-
-    let tooltip = truncate_utf16_str(&tooltip_lines.join("\n"), 127);
-
-    TrayModel { tooltip, entries }
+    TrayModel { tooltip: truncate_utf16_str(&tooltip, 127), tools }
 }
 
-fn format_quick_quota_line<F>(report: Option<&QuotaReport>, format_hm: &F) -> String
-where
-    F: Fn(DateTime<Utc>) -> String,
-{
-    let Some(report) = report else {
-        return "  Quota: chưa kiểm tra (bấm để kiểm tra)".to_owned();
-    };
-    let checked_hm = format_hm(report.fetched_at);
-    match &report.state {
-        QuotaState::Ok { windows, .. } => {
-            if let Some(win) = select_five_hour_window(windows) {
-                let pct = win.remaining_percent.clamp(0.0, 100.0);
-                match win.reset_at {
-                    Some(reset) => format!(
-                        "  5h: {:.0}% còn · reset {} (đã kiểm tra {})",
-                        pct,
-                        format_hm(reset),
-                        checked_hm
-                    ),
-                    None => format!("  5h: {:.0}% còn (đã kiểm tra {})", pct, checked_hm),
+impl TrayModel {
+    // Evaluate age at popup time, even if the main window has been hidden for hours.
+    fn menu(&self, now: DateTime<Utc>) -> Vec<MenuItem> {
+        let mut rows = vec![MenuItem::plain("AISwitching", None)];
+        for tool in &self.tools {
+            let pid = tool.pid;
+            let name = tool.profiles.iter().find(|(id, _)| Some(*id) == tool.active)
+                .map_or("Chưa chọn", |(_, name)| name.as_str());
+            let mut suffix = String::new();
+            let mut line = "Quota: chưa kiểm tra (bấm để kiểm tra)".to_owned();
+            if let Some(entry) = &tool.quota {
+                if let Some(w) = entry.window().filter(|w| is_five_hour_label(&w.label)) {
+                    suffix = format!(" · 5h {:.0}%", w.remaining_percent);
+                    if stale(&entry.report, now) {
+                        suffix.push_str(" · cũ");
+                    }
                 }
-            } else {
-                format!("  Quota: không có dữ liệu (đã kiểm tra {checked_hm})")
+                line = shorten(&entry.summary(), &format!(" · {}", age(&entry.report, now)));
             }
+            let mut children = vec![MenuItem::plain(&line,
+                tool.active.map(|_| TrayAction::RefreshProviderQuota(pid)))];
+            if let Some(error) = tool.quota.as_ref().and_then(Entry::error_label) {
+                children.push(MenuItem::plain(&error, None));
+            }
+            if tool.profiles.is_empty() {
+                children.push(MenuItem::plain("(Chưa có hồ sơ)", None));
+            }
+            for &(id, ref name) in &tool.profiles {
+                let mark = if Some(id) == tool.active { "●" } else { "○" };
+                children.push(MenuItem::plain(&format!("{mark} {name}"),
+                    Some(TrayAction::SwitchProfile { provider: pid, profile_id: id })));
+            }
+            rows.push(MenuItem {
+                label: shorten(&format!("{}: {name}", pid.display_name()), &suffix),
+                enabled: true, children, ..Default::default()
+            });
         }
-        QuotaState::Message(msg)
-        | QuotaState::RateLimited(msg)
-        | QuotaState::Error(msg) => {
-            let short = truncate_chars(msg, 48);
-            format!("  Quota: {short} (đã kiểm tra {checked_hm})")
-        }
+        rows.push(MenuItem { separator: true, ..Default::default() });
+        rows.push(MenuItem::plain("Mở cửa sổ", Some(TrayAction::OpenWindow)));
+        rows.push(MenuItem::plain("Kiểm tra quota ngay", Some(TrayAction::CheckQuotaNow)));
+        rows.push(MenuItem::plain("Thoát", Some(TrayAction::Quit)));
+        rows
     }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
 }
 
 pub(crate) fn truncate_utf16_str(text: &str, max_units: usize) -> String {
@@ -481,65 +425,44 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+unsafe fn append_items(menu: HMENU, items: &[MenuItem], actions: &mut Vec<TrayAction>) {
+    for item in items {
+        if item.separator {
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+            continue;
+        }
+        let mut flags = MF_STRING;
+        if !item.enabled {
+            flags |= MF_GRAYED;
+        }
+        let id = if !item.children.is_empty() {
+            let sub = unsafe { CreatePopupMenu() };
+            if sub.is_null() {
+                continue;
+            }
+            unsafe { append_items(sub, &item.children, actions) };
+            flags |= MF_POPUP;
+            sub as usize
+        } else if let Some(action) = &item.action {
+            actions.push(action.clone());
+            actions.len()
+        } else {
+            0
+        };
+        let label = wide(&item.label.replace('&', "&&"));
+        if unsafe { AppendMenuW(menu, flags, id, label.as_ptr()) } == 0 && flags & MF_POPUP != 0 {
+            unsafe { DestroyMenu(id as HMENU) };
+        }
+    }
+}
+
 unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
     let root_menu = unsafe { CreatePopupMenu() };
     if root_menu.is_null() {
         return;
     }
-
-    let mut actions: Vec<TrayAction> = Vec::new();
-    let mut submenus: Vec<HMENU> = Vec::new();
-
-    for entry in &state.model.entries {
-        match entry {
-            TrayMenuEntry::Header(text) => {
-                let w = wide(text);
-                unsafe { AppendMenuW(root_menu, MF_STRING | MF_GRAYED, 0, w.as_ptr()) };
-            }
-            TrayMenuEntry::Separator => {
-                unsafe { AppendMenuW(root_menu, MF_SEPARATOR, 0, ptr::null()) };
-            }
-            TrayMenuEntry::Submenu { title, items } => {
-                let sub = unsafe { CreatePopupMenu() };
-                if !sub.is_null() {
-                    submenus.push(sub);
-                    for item in items {
-                        let mut flags = MF_STRING;
-                        if item.checked {
-                            flags |= MF_CHECKED;
-                        }
-                        if !item.enabled {
-                            flags |= MF_GRAYED;
-                        }
-                        let cmd_id = if let Some(action) = &item.action {
-                            actions.push(action.clone());
-                            actions.len()
-                        } else {
-                            0
-                        };
-                        let w = wide(&item.label);
-                        unsafe { AppendMenuW(sub, flags, cmd_id, w.as_ptr()) };
-                    }
-                    let w_title = wide(title);
-                    unsafe { AppendMenuW(root_menu, MF_POPUP, sub as usize, w_title.as_ptr()) };
-                }
-            }
-            TrayMenuEntry::Action {
-                label,
-                action,
-                enabled,
-            } => {
-                actions.push(action.clone());
-                let cmd_id = actions.len();
-                let mut flags = MF_STRING;
-                if !enabled {
-                    flags |= MF_GRAYED;
-                }
-                let w = wide(label);
-                unsafe { AppendMenuW(root_menu, flags, cmd_id, w.as_ptr()) };
-            }
-        }
-    }
+    let mut actions = Vec::new();
+    unsafe { append_items(root_menu, &state.model.menu(Utc::now()), &mut actions) };
 
     let mut pt = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt) };
@@ -564,9 +487,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
         }
     }
 
-    for sub in submenus {
-        unsafe { DestroyMenu(sub) };
-    }
+    // DestroyMenu recursively releases attached submenus.
     unsafe { DestroyMenu(root_menu) };
 }
 
@@ -720,7 +641,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{providers::ProfileInfo, quota::QuotaWindow};
+    use crate::{providers::ProfileInfo, quota::{QuotaWindow,QuotaReport,QuotaState}};
 
     fn make_profile(provider: ProviderId, name: &str) -> Profile {
         let now = Utc::now();
@@ -743,110 +664,45 @@ mod tests {
     }
 
     #[test]
-    fn builds_tray_menu_with_submenus_checkmarks_and_5h_quota() {
-        let p_codex_1 = make_profile(ProviderId::Codex, "work@example.com");
-        let p_codex_2 = make_profile(ProviderId::Codex, "personal@example.com");
-        let p_claude = make_profile(ProviderId::Claude, "claude@example.com");
-        let profiles = vec![p_codex_1.clone(), p_codex_2.clone(), p_claude.clone()];
-
-        let mut active = HashMap::new();
-        active.insert(ProviderId::Codex, p_codex_1.id);
-        active.insert(ProviderId::Claude, p_claude.id);
-
-        let reset = DateTime::from_timestamp(1_700_050_200, 0).unwrap();
-        let fetched = DateTime::from_timestamp(1_700_040_000, 0).unwrap();
-        let mut quotas = HashMap::new();
-        quotas.insert(
-            p_codex_1.id,
-            QuotaReport {
-                state: QuotaState::Ok {
-                    plan: Some("plus".into()),
-                    windows: vec![QuotaWindow {
-                        label: "5 giờ".into(),
-                        remaining_percent: 72.0,
-                        reset_at: Some(reset),
-                        disabled: false,
-                    }],
-                    limit_reached: false,
-                },
-                fetched_at: fetched,
+    fn tray_tree_uses_cached_quota_and_plain_items() {
+        let pid = ProviderId::Codex;
+        let a = make_profile(pid, &"ồ".repeat(90));
+        let b = make_profile(pid, "second");
+        let active = HashMap::from([(pid, a.id)]);
+        let mut cache = QuotaCache::default();
+        let now = Utc::now();
+        cache.record(pid, a.id, QuotaReport {
+            fetched_at: now,
+            state: QuotaState::Ok {
+                plan: None,
+                limit_reached: false,
+                windows: vec![QuotaWindow {
+                    label: "5 giờ".into(),
+                    remaining_percent: 90.,
+                    reset_at: Some(now),
+                    disabled: false,
+                }],
             },
-        );
-
-        let model = build_tray_model_with_fmt(&profiles, &active, &quotas, |dt| {
-            dt.format("%H:%M").to_string()
         });
-
-        assert!(matches!(&model.entries[0], TrayMenuEntry::Header(h) if h == "AISwitching"));
-
-        // Codex submenu
-        match &model.entries[2] {
-            TrayMenuEntry::Submenu { title, items } => {
-                assert_eq!(title, "Codex: work@example.com");
-                assert_eq!(items.len(), 2);
-                assert!(items[0].checked);
-                assert!(!items[1].checked);
-                assert_eq!(
-                    items[1].action,
-                    Some(TrayAction::SwitchProfile {
-                        provider: ProviderId::Codex,
-                        profile_id: p_codex_2.id,
-                    })
-                );
-            }
-            other => panic!("expected Codex submenu, got {other:?}"),
+        let model = build_tray_model(&[a, b], &active, &cache);
+        let rows = model.menu(now);
+        assert_eq!(rows.len(), 8);
+        assert!(rows[4].separator);
+        assert!(rows[1..4].iter().all(|r| !r.children.is_empty()));
+        assert!(rows[5..].iter().all(|r| r.action.is_some()));
+        for row in rows.iter().chain(rows.iter().flat_map(|r| &r.children)) {
+            assert!(row.label.chars().count() <= 48);
+            assert!(!row.label.starts_with(' '));
         }
-
-        // Codex quick 5h quota line
-        match &model.entries[3] {
-            TrayMenuEntry::Action { label, action, enabled } => {
-                assert!(*enabled);
-                assert_eq!(*action, TrayAction::RefreshProviderQuota(ProviderId::Codex));
-                assert!(label.contains("5h: 72% còn"));
-                assert!(label.contains("reset"));
-                assert!(label.contains("đã kiểm tra"));
-            }
-            other => panic!("expected Codex quota line, got {other:?}"),
-        }
-
-        assert!(model.tooltip.contains("Codex: work@example.com"));
-        assert!(model.tooltip.contains("Claude Code: claude@example.com"));
-        assert!(model.tooltip.contains("agy: Chưa chọn"));
-    }
-
-    #[test]
-    fn builds_tray_menu_for_empty_and_missing_quota_states() {
-        let model = build_tray_model_with_fmt(&[], &HashMap::new(), &HashMap::new(), |_| {
-            "00:00".into()
-        });
-        let submenus: Vec<_> = model
-            .entries
-            .iter()
-            .filter_map(|e| match e {
-                TrayMenuEntry::Submenu { title, items } => Some((title, items)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(submenus.len(), 3);
-        for (title, items) in submenus {
-            assert!(title.ends_with("Chưa chọn"));
-            assert_eq!(items.len(), 1);
-            assert!(!items[0].enabled);
-        }
-        assert!(model.entries.iter().any(|e| matches!(
-            e,
-            TrayMenuEntry::Action {
-                action: TrayAction::OpenWindow,
-                ..
-            }
-        )));
-        assert!(model.entries.iter().any(|e| matches!(
-            e,
-            TrayMenuEntry::Action {
-                action: TrayAction::Quit,
-                ..
-            }
-        )));
+        assert!(rows[1].label.contains("5h 90%"));
+        let sub = &rows[1].children;
+        assert!(sub[0].label.contains("90%"));
+        assert!(sub[0].label.contains("đã kiểm tra"));
+        assert!(sub[0].label.contains("cũ"));
+        assert_eq!(sub[0].action, Some(TrayAction::RefreshProviderQuota(pid)));
+        assert!(sub[1].label.starts_with("● ") && sub[1].label.ends_with('…'));
+        assert!(sub[2].label.starts_with("○ "));
+        assert!(!rows[2].children[0].enabled);
     }
 
     #[test]
@@ -860,7 +716,7 @@ mod tests {
         active.insert(ProviderId::Claude, p2.id);
         active.insert(ProviderId::Agy, p3.id);
 
-        let model = build_tray_model(&[p1, p2, p3], &active, &HashMap::new());
+        let model = build_tray_model(&[p1, p2, p3], &active, &QuotaCache::default());
         assert!(model.tooltip.encode_utf16().count() <= 127);
     }
 }

@@ -22,7 +22,7 @@ use crate::{
     login::{LoginMode, LoginSession, LoginState},
     logs::{LogBuffer, LogLevel},
     providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
-    quota::{QuotaReport, QuotaState, QuotaWindow},
+    quota::{QuotaReport, QuotaState, QuotaWindow, cache::{QuotaCache, age}},
     scheduler::SchedulerState,
     sessions::{
         EventKind, SessionEvent, SessionMonitor, SessionScanPaths, SessionStats, SessionStatus,
@@ -232,7 +232,7 @@ struct AppCore {
     statuses: HashMap<ProviderId, Status>,
     codex_mode: Option<String>,
     running_procs: HashMap<ProviderId, Vec<String>>,
-    quotas: HashMap<Uuid, QuotaReport>,
+    quotas: QuotaCache,
     quota_loading: HashSet<Uuid>,
     settings: AppSettings,
     scheduler: SchedulerState,
@@ -291,6 +291,10 @@ impl AppCore {
             &notice.text,
         );
 
+        let quotas = QuotaCache::load(&paths.vault_root).unwrap_or_else(|_| {
+            logs.push(LogLevel::Warn, "Không đọc được quota_cache.json.");
+            QuotaCache::default()
+        });
         let mut core = Self {
             vault_root: paths.vault_root,
             vault,
@@ -300,7 +304,7 @@ impl AppCore {
             statuses: HashMap::new(),
             codex_mode: None,
             running_procs: HashMap::new(),
-            quotas: HashMap::new(),
+            quotas,
             quota_loading: HashSet::new(),
             settings,
             scheduler: SchedulerState::default(),
@@ -391,6 +395,17 @@ impl AppCore {
             }
         }
         map
+    }
+
+    fn save_quotas(&mut self) {
+        if self.quotas.save(&self.vault_root).is_err() {
+            self.logs.push(LogLevel::Warn, "Không lưu được quota_cache.json.");
+        }
+    }
+
+    fn record_quota(&mut self, pid: ProviderId, id: Uuid, report: QuotaReport) {
+        self.quotas.record(pid, id, report);
+        self.save_quotas();
     }
 
     fn tray_model(&self) -> TrayModel {
@@ -957,6 +972,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_secs(30));
         if !self.hwnd_captured {
             let hwnd = tray::find_current_thread_main_window();
             if hwnd != 0 {
@@ -1142,7 +1158,7 @@ impl eframe::App for App {
 impl App {
     fn render_sidebar_card(&mut self, ui: &mut egui::Ui, pid: ProviderId) {
         let selected = self.page == ActivePage::Provider(pid);
-        let (display_name, active_name, installed, logged_in, live_label, has_warning) = {
+        let (display_name, active_name, installed, logged_in, live_label, has_warning, quota) = {
             let core = self.core.lock().unwrap();
             let display_name = core.provider(pid).display_name();
             let active_name = core.active_profile_name(pid);
@@ -1153,7 +1169,8 @@ impl App {
             let has_warning = status.is_some_and(|s| s.warning.is_some())
                 || (pid == ProviderId::Codex
                     && matches!(core.codex_mode.as_deref(), Some("keyring" | "auto")));
-            (display_name, active_name, installed, logged_in, live_label, has_warning)
+            let quota = core.vault.active(pid).and_then(|id| core.quotas.get(pid, id)).cloned();
+            (display_name, active_name, installed, logged_in, live_label, has_warning, quota)
         };
 
         let bg = if selected {
@@ -1219,6 +1236,13 @@ impl App {
                     .wrap(),
                 );
 
+                if let Some(entry) = quota {
+                    ui.label(RichText::new(entry.summary()).size(12.0));
+                    ui.weak(age(&entry.report, Utc::now()));
+                    if let Some(error) = entry.error_label() {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                    }
+                }
                 if has_warning {
                     ui.add_space(2.0);
                     ui.label(
@@ -1334,7 +1358,7 @@ impl App {
     }
 
     fn render_main_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pid: ProviderId) {
-        let (display_name, profiles, active_id, codex_mode, status_warning, running_procs, quota_loading, quotas) = {
+        let (display_name, profiles, active_id, codex_mode, status_warning, running_procs, quota_loading, quotas, errors) = {
             let core = self.core.lock().unwrap();
             let display_name = core.provider(pid).display_name();
             let profiles: Vec<Profile> = core
@@ -1349,7 +1373,16 @@ impl App {
             let status_warning = core.statuses.get(&pid).and_then(|s| s.warning.clone());
             let running_procs = core.running_procs.get(&pid).cloned().unwrap_or_default();
             let quota_loading = core.quota_loading.clone();
-            let quotas = core.quotas.clone();
+            let mut quotas = HashMap::new();
+            let mut errors = HashMap::new();
+            for p in &profiles {
+                if let Some(entry) = core.quotas.get(pid, p.id) {
+                    quotas.insert(p.id, entry.report.clone());
+                    if let Some(error) = entry.error_label() {
+                        errors.insert(p.id, error);
+                    }
+                }
+            }
             (
                 display_name,
                 profiles,
@@ -1359,6 +1392,7 @@ impl App {
                 running_procs,
                 quota_loading,
                 quotas,
+                errors,
             )
         };
 
@@ -1735,6 +1769,9 @@ impl App {
                     if let Some(report) = quota_report {
                         ui.add_space(8.0);
                         render_quota_report(ui, &report);
+                        if let Some(error) = errors.get(&profile.id) {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
                     }
                 });
             ui.add_space(8.0);
@@ -3252,9 +3289,13 @@ impl App {
         if let Some((id, name)) = action_delete {
             {
                 let mut core = self.core.lock().unwrap();
+                let provider = core.vault.profiles().iter().find(|p| p.id == id).map(|p| p.provider);
                 match core.vault.delete(id) {
                     Ok(()) => {
-                        core.quotas.remove(&id);
+                        if let Some(pid) = provider {
+                            core.quotas.remove(pid, id);
+                            core.save_quotas();
+                        }
                         core.set_notice(NoticeKind::Success, format!("Đã xoá hồ sơ \"{name}\"."));
                     }
                     Err(err) => core.set_notice(NoticeKind::Error, format!("Xoá hồ sơ thất bại: {err:#}")),
@@ -3508,8 +3549,8 @@ fn run_scheduled_tick(
                     continue;
                 }
                 if quota::is_snapshot_token_expired(&snap, now) {
-                    guard.quotas.insert(
-                        id,
+                    guard.record_quota(
+                        pid, id,
                         QuotaReport::now(QuotaState::Message(quota::EXPIRED_MSG.into())),
                     );
                     touched_state = true;
@@ -3556,17 +3597,15 @@ fn spawn_quota_fetch(
 ) {
     let (snapshot, is_live_agy) = {
         let mut guard = core.lock().unwrap();
-        if guard.quota_loading.contains(&profile.id) {
+        if guard.quota_loading.contains(&profile.id) || !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
             return;
         }
         let snapshot = match guard.vault.snapshot(profile.id) {
             Ok(snap) => snap,
-            Err(err) => {
-                guard.quotas.insert(
-                    profile.id,
-                    QuotaReport::now(QuotaState::Error(format!(
-                        "Không đọc được snapshot: {err:#}"
-                    ))),
+            Err(_) => {
+                guard.record_quota(
+                    profile.provider, profile.id,
+                    QuotaReport::now(QuotaState::Error("Không đọc được snapshot".into())),
                 );
                 let model = guard.tray_model();
                 drop(guard);
@@ -3587,7 +3626,11 @@ fn spawn_quota_fetch(
         let (alerts, model) = {
             let mut guard = core.lock().unwrap();
             guard.quota_loading.remove(&profile.id);
-            guard.quotas.insert(profile.id, report.clone());
+            // Deletion can race a background check. Do not resurrect its cache.
+            if !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
+                return;
+            }
+            guard.record_quota(profile.provider, profile.id, report.clone());
             if is_scheduled || matches!(report.state, QuotaState::RateLimited(_)) {
                 let settings = guard.settings.clone();
                 guard
@@ -4069,7 +4112,7 @@ mod endpoint_form_tests {
 }
 
 fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
-    let fetched_hm = report.fetched_at.with_timezone(&Local).format("%H:%M");
+    let checked = age(report, Utc::now());
     egui::Frame::NONE
         .fill(Color32::from_rgb(19, 22, 29))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 43, 54)))
@@ -4103,7 +4146,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                             );
                         }
                         ui.label(
-                            RichText::new(format!("cập nhật lúc {fetched_hm}"))
+                            RichText::new(checked)
                                 .size(11.0)
                                 .color(Color32::from_rgb(125, 134, 150)),
                         );
@@ -4118,7 +4161,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(msg).size(12.0).color(Color32::from_rgb(235, 195, 95)));
                         ui.label(
-                            RichText::new(format!("· cập nhật lúc {fetched_hm}"))
+                            RichText::new(checked)
                                 .size(11.0)
                                 .color(Color32::from_rgb(125, 134, 150)),
                         );
@@ -4128,7 +4171,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(msg).size(12.0).color(Color32::from_rgb(245, 165, 75)));
                         ui.label(
-                            RichText::new(format!("· cập nhật lúc {fetched_hm}"))
+                            RichText::new(checked)
                                 .size(11.0)
                                 .color(Color32::from_rgb(125, 134, 150)),
                         );
@@ -4138,7 +4181,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(err).size(12.0).color(Color32::from_rgb(240, 125, 125)));
                         ui.label(
-                            RichText::new(format!("· cập nhật lúc {fetched_hm}"))
+                            RichText::new(checked)
                                 .size(11.0)
                                 .color(Color32::from_rgb(125, 134, 150)),
                         );

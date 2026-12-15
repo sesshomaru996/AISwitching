@@ -31,6 +31,9 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 4. Bấm **Sửa** trên thẻ hồ sơ để đổi tên, thêm **Ghi chú** và gắn **Nhãn màu**; dùng thanh tìm kiếm, lọc theo nhãn màu và sắp xếp theo **Dùng gần nhất** / **Quota còn nhiều** / **Tên A–Z**.
 5. Khi muốn đổi tài khoản, bấm **Chuyển** ở hồ sơ tương ứng (hoặc chọn nhanh từ menu khay hệ thống). Nếu phát hiện tiến trình công cụ đang chạy, ứng dụng sẽ cảnh báo và hỏi **Chuyển vẫn tiếp tục**; sau khi chuyển xong sẽ hiện thông báo balloon và nhắc khởi động lại các phiên đang chạy.
 6. Bấm **Kiểm tra quota** (hoặc **Kiểm tra tất cả**) để xem hạn mức còn lại theo yêu cầu.
+   - Kết quả gần nhất được ghi nguyên tử vào `%APPDATA%\AISwitching\quota_cache.json` theo công cụ và ID hồ sơ, không lưu token. Ứng dụng đọc lại khi mở; chuyển hồ sơ không mất kết quả, xóa hồ sơ sẽ xóa cache tương ứng.
+   - Thẻ hồ sơ, thẻ công cụ và menu khay hiện giờ kiểm tra. Nhãn **cũ** xuất hiện sau hơn một giờ hoặc khi đã tới mốc reset. Lỗi mạng, 401/403 hoặc 429 được ghi kèm thời điểm lỗi, không thay thế quota tốt trước đó.
+   - Nhấp phải biểu tượng khay để xem hồ sơ đang dùng và quota 5h nếu có. Bấm dòng đầu trong menu con để kiểm tra lại; **●** là hồ sơ đang dùng, **○** là hồ sơ khác. Nhãn dài được rút gọn còn tối đa 48 ký tự.
    - Với **agy**: chỉ kiểm tra trực tiếp cho tài khoản đang đăng nhập (`agy usage --json`).
 7. Bấm **Nhật ký** ở thanh trạng thái dưới cùng để xem 200 dòng log gần nhất (mọi token/JWT/API key đều được che tự động) hoặc bấm **Mở thư mục backup**.
 8. Mở tab **Phiên** ở thanh bên trái để theo dõi các phiên chạy của Codex, Claude Code và agy:
@@ -60,7 +63,7 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 - **V2-2 (Xong):** Lưu cấu hình API endpoint Codex hoặc Claude hiện tại hoặc **Thêm endpoint thủ công**; che API key trên giao diện; merge/cleanup khi chuyển đổi giữa OAuth và endpoint với backup/rollback.
 - **V2-3 (Xong):** Trang **Cài đặt** với lưu trữ `%APPDATA%\AISwitching\settings.json`, bộ lập lịch nền (chu kỳ 5/15/30/60 phút, phạm vi tài khoản đang dùng hoặc tất cả hồ sơ OAuth, bỏ qua token hết hạn, backoff lỗi, tạm dừng 30 phút khi HTTP 429) và cảnh báo ngưỡng quota thấp.
 - **V2-4 (Xong):** Nút **Thêm tài khoản** dùng CLI chính thức trong thư mục tạm cô lập cho Codex (`codex login` và `codex login --device-auth`, có hủy/timeout 10 phút) và Claude Code (`claude auth login` kèm fallback mở console `claude` để gõ `/login`); agy giữ hướng dẫn thủ công.
-- **V2-5 (Xong):** Khay hệ thống Win32 (thu xuống khay khi đóng, menu chuyển nhanh từng công cụ có dấu kiểm & thông báo balloon, dòng quota 5h cập nhật gần nhất, tooltip tài khoản đang dùng, single-instance đưa cửa sổ hiện có lên trước, tùy chọn khởi động thu nhỏ và chạy cùng Windows).
+- **V2-5 (Xong):** Khay hệ thống Win32 (thu xuống khay khi đóng, menu chuyển nhanh từng công cụ có tiền tố ●/○ & thông báo balloon, dòng quota 5h cập nhật gần nhất, tooltip tài khoản đang dùng, single-instance đưa cửa sổ hiện có lên trước, tùy chọn khởi động thu nhỏ và chạy cùng Windows).
 - **V2-6 (Xong):** Thông báo balloon khi chuyển xong hoặc quota thấp; xuất/nhập kho mã hoá AES-256-GCM + PBKDF2-HMAC-SHA256; cảnh báo tiến trình đang chạy kèm **Chuyển vẫn tiếp tục**; ghi chú + nhãn màu; tìm kiếm/lọc/sắp xếp; bảng nhật ký 200 dòng che token và nút **Mở thư mục backup**.
 - Tự chuyển khi hết quota là ý tưởng tương lai, hiện không được hỗ trợ.
 
