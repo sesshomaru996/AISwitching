@@ -21,8 +21,7 @@ impl SingleInstance {
         let handle = unsafe { CreateMutexW(ptr::null(), 0, wide_name.as_ptr()) };
         if handle.is_null() {
             return Err(anyhow!(
-                "Không tạo được mutex single-instance: {}",
-                io::Error::last_os_error()
+                tr!("instance.mutex", error=io::Error::last_os_error())
             ));
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {

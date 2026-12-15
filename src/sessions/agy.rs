@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use super::{
     EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
     file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
@@ -13,7 +14,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const AGY_PARTIAL_NOTE: &str = "agy: chỉ xem được trạng thái/nhật ký";
 
 #[derive(Clone, Debug)]
 pub struct AgyHistoryEntry {
@@ -166,7 +166,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                 }
                 if let Some(calls) = v["tool_calls"].as_array() {
                     for call in calls {
-                        let name = json_str(&call["name"]).unwrap_or_else(|| "tool".into());
+                        let name = json_str(&call["name"]).unwrap_or_else(|| t("sessions.tool").into());
                         let args_text = if call["args"].is_null() {
                             String::new()
                         } else {
@@ -199,7 +199,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                     .as_array()
                     .is_some_and(|arr| !arr.is_empty())
                 {
-                    text.push_str("\n[đã rút gọn]");
+                    text.push_str(t("sessions.shortened"));
                 }
                 if !text.is_empty() {
                     parsed.events.push(SessionEvent {
@@ -223,11 +223,11 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
             "ERROR_MESSAGE" => {
                 let msg = json_str(&v["error"])
                     .or_else(|| json_str(&v["content"]))
-                    .unwrap_or_else(|| "Lỗi không xác định".into());
+                    .unwrap_or_else(|| t("sessions.unknown_error").into());
                 parsed.events.push(SessionEvent {
                     time: ts,
                     kind: EventKind::System,
-                    text: format!("[Lỗi] {msg}"),
+                    text: tr!("sessions.error", message = msg),
                     tool_name: None,
                 });
             }
@@ -327,7 +327,7 @@ pub fn scan_sessions(
                 let title = hist
                     .and_then(|h| h.display.clone())
                     .or(parsed.title)
-                    .unwrap_or_else(|| format!("Phiên agy {}", truncate_text(&id, 12)));
+                    .unwrap_or_else(|| tr!("sessions.fallback", tool = "agy", id = truncate_text(&id, 12)));
                 let project_dir = hist.and_then(|h| h.workspace.clone());
 
                 summaries.push(SessionSummary {
@@ -392,7 +392,7 @@ pub fn scan_sessions(
             let status = determine_status(false, has_lock || agy_proc_running, last_activity, now);
             let title = hist
                 .and_then(|h| h.display.clone())
-                .unwrap_or_else(|| format!("Phiên agy {}", truncate_text(&id, 12)));
+                .unwrap_or_else(|| tr!("sessions.fallback", tool = "agy", id = truncate_text(&id, 12)));
 
             summaries.push(SessionSummary {
                 pid: None,
@@ -409,7 +409,7 @@ pub fn scan_sessions(
                 file_size,
                 tokens: TokenUsage::default(),
                 partial_only: true,
-                note: Some(AGY_PARTIAL_NOTE.to_owned()),
+                note: Some(t("sessions.partial").to_owned()),
             });
         }
     }
@@ -456,8 +456,8 @@ mod tests {
     #[test]
     fn parses_agy_fixture_and_handles_partial_sessions() {
         assert_eq!(
-            decode_workspace_uri("file:///d%3A/Projects/demo-app").as_deref(),
-            Some("D:\\Projects\\demo-app")
+            decode_workspace_uri("file:///c%3A/Projects/demo-app").as_deref(),
+            Some("C:\\Projects\\demo-app")
         );
 
         let fixture_dir = Path::new("tests/fixtures/sessions/agy");
@@ -477,7 +477,7 @@ mod tests {
         assert!(parsed.events.iter().any(|e| e.kind == EventKind::ToolCall && e.tool_name.as_deref() == Some("read_file")));
         assert!(parsed.events.iter().any(|e| e.kind == EventKind::ToolResult));
         assert!(parsed.events.iter().any(|e| e.kind == EventKind::Assistant));
-        assert!(parsed.events.iter().any(|e| e.kind == EventKind::System && e.text.contains("[Lỗi]")));
+        assert!(parsed.events.iter().any(|e| e.kind == EventKind::System && e.text.starts_with(tr!("sessions.error", message = "").as_str())));
 
         // Verify scan_sessions handles both full transcript (22222222) and partial history/db-only session (33333333)
         let tmp = TestDir::new();
@@ -502,20 +502,20 @@ mod tests {
             .iter()
             .all(|s| s.status != super::super::SessionStatus::Running));
         assert_eq!(full.note, None);
-        assert_eq!(full.project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
+        assert_eq!(full.project_dir.as_deref(), Some("C:\\Projects\\demo-app"));
 
         let partial = scanned
             .iter()
             .find(|s| s.id == "33333333-3333-4333-8333-333333333333")
             .unwrap();
         assert!(partial.partial_only);
-        assert_eq!(partial.note.as_deref(), Some(AGY_PARTIAL_NOTE));
+        assert_eq!(partial.note.as_deref(), Some(t("sessions.partial")));
         assert!(partial.log_path.is_none());
 
         let (partial_events, truncated) = super::super::load_session_events(partial).unwrap();
         assert!(!truncated);
         assert!(partial_events
             .iter()
-            .any(|e| e.text.contains(AGY_PARTIAL_NOTE)));
+            .any(|e| e.text.contains(t("sessions.partial"))));
     }
 }

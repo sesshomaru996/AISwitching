@@ -93,7 +93,7 @@ fn stop(c: &mut impl Control) -> Result<()> {
     if !c.wait() {
         c.force()?;
     }
-    ensure!(c.clear()?, "Vẫn còn tiến trình hoặc có phiên mới. Chưa chuyển tài khoản.");
+    ensure!(c.clear()?, crate::i18n::t("process.running"));
     Ok(())
 }
 
@@ -148,7 +148,7 @@ impl Control for WindowsControl {
                 }
             }
         }
-        ensure!(self.exited(Duration::from_secs(2)), "Chưa đóng hết tiến trình");
+        ensure!(self.exited(Duration::from_secs(2)), crate::i18n::t("process.close"));
         Ok(())
     }
 
@@ -169,14 +169,14 @@ pub fn stop_confirmed(tool: ProviderId, approved: &[RunningProcess]) -> Result<(
     // Validate the entire set before posting any messages. Pin handles across the
     // grace period so PID reuse cannot redirect forced termination.
     for p in targets(tool)? {
-        ensure!(approved_target(&p, approved), "Danh sách tiến trình thay đổi. Hãy kiểm tra lại.");
+        ensure!(approved_target(&p, approved), crate::i18n::t("process.changed"));
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
         let raw = unsafe { OpenProcess(access, 0, p.pid) };
         if raw.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        ensure!(creation_time(raw) == p.creation_filetime, "PID đã thay đổi");
+        ensure!(creation_time(raw) == p.creation_filetime, crate::i18n::t("process.pid"));
         control.handles.push((p.pid, handle));
     }
     stop(&mut control)

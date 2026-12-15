@@ -1,4 +1,4 @@
-use super::{EXPIRED_MSG, QuotaState, QuotaWindow, TIMEOUT_SECS};
+use super::{expired_message, QuotaState, QuotaWindow, TIMEOUT_SECS};
 use crate::providers::{executable, parse, token};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -13,7 +13,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn fetch_live() -> QuotaState {
     let Some(exe) = executable("agy") else {
-        return QuotaState::Error("Không tìm thấy lệnh agy trong PATH".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.missing").into());
     };
 
     let Ok(mut child) = Command::new(exe)
@@ -26,7 +26,7 @@ pub fn fetch_live() -> QuotaState {
         .stderr(Stdio::piped())
         .spawn()
     else {
-        return QuotaState::Error("Không thể khởi chạy lệnh agy usage".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.start").into());
     };
 
     let stdout_handle = child.stdout.take().map(|mut out| {
@@ -60,7 +60,7 @@ pub fn fetch_live() -> QuotaState {
     };
 
     let Some(status) = status else {
-        return QuotaState::Error("Hết thời gian chờ lệnh agy usage (15s)".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.timeout").into());
     };
 
     let stdout = stdout_handle
@@ -77,7 +77,7 @@ pub fn fetch_live() -> QuotaState {
             || combined_lower.contains("rate limit")
         {
             return QuotaState::RateLimited(
-                "Máy chủ agy giới hạn tần suất (429) — tạm dừng tự kiểm tra 30 phút".into(),
+                crate::i18n::t("quota.agy.limited").into(),
             );
         }
         if combined_lower.contains("401")
@@ -86,9 +86,9 @@ pub fn fetch_live() -> QuotaState {
             || combined_lower.contains("expired")
             || combined_lower.contains("not logged in")
         {
-            return QuotaState::Message(EXPIRED_MSG.into());
+            return QuotaState::Message(expired_message().into());
         }
-        return QuotaState::Error("Lệnh agy usage thất bại".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.failed").into());
     }
 
     parse_usage(&stdout)
@@ -110,7 +110,7 @@ pub(crate) fn is_primary_expired(primary_bytes: &[u8], now: DateTime<Utc>) -> bo
 pub fn parse_usage(raw: &str) -> QuotaState {
     let trimmed = raw.trim();
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-        return QuotaState::Error("Không đọc được quota agy".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.read").into());
     };
 
     let groups = value
@@ -119,7 +119,7 @@ pub fn parse_usage(raw: &str) -> QuotaState {
         .and_then(Value::as_array);
 
     let Some(groups) = groups else {
-        return QuotaState::Error("Không đọc được quota agy".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.read").into());
     };
 
     let mut windows = Vec::new();
@@ -137,7 +137,7 @@ pub fn parse_usage(raw: &str) -> QuotaState {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .or_else(|| bucket.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                .unwrap_or("Bucket");
+                .unwrap_or(crate::i18n::t("quota.agy.bucket"));
             let window = bucket
                 .get("window")
                 .and_then(Value::as_str)
@@ -163,7 +163,7 @@ pub fn parse_usage(raw: &str) -> QuotaState {
     }
 
     if windows.is_empty() {
-        return QuotaState::Error("Không đọc được quota agy".into());
+        return QuotaState::Error(crate::i18n::t("quota.agy.read").into());
     }
 
     let limit_reached = windows

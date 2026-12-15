@@ -60,7 +60,7 @@ pub trait Provider {
     fn identity(&self, snapshot: &Snapshot) -> Identity;
 
     fn capture(&self) -> Result<Snapshot> {
-        self.capture_optional()?.context("Chưa có dữ liệu đăng nhập")
+        self.capture_optional()?.context(crate::i18n::t("providers.mod.missing"))
     }
 
     fn detect(&self) -> (Status, Option<Snapshot>) {
@@ -86,7 +86,7 @@ pub fn executable(name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value> {
-    serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("Dữ liệu JSON không hợp lệ"))
+    serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!(crate::i18n::t("providers.mod.json")))
 }
 
 pub(crate) fn token(value: &Value) -> Option<&str> {
@@ -106,7 +106,7 @@ pub(crate) fn decode_base64(input: &str, url: bool) -> Result<Vec<u8>> {
     let data = input.trim_end_matches('=');
     let padding = input.len() - data.len();
     ensure!(padding <= 2 && (padding == 0 || input.len() % 4 == 0) && data.len() % 4 != 1,
-        "Mã base64 không hợp lệ");
+        crate::i18n::t("providers.mod.base64"));
     let mut output = Vec::with_capacity(data.len() / 4 * 3 + 2);
     let mut carry = 0u16;
     let mut bits = 0;
@@ -119,7 +119,7 @@ pub(crate) fn decode_base64(input: &str, url: bool) -> Result<Vec<u8>> {
             b'_' if url => 63,
             b'+' if !url => 62,
             b'/' if !url => 63,
-            _ => anyhow::bail!("Mã base64 không hợp lệ"),
+            _ => anyhow::bail!(crate::i18n::t("providers.mod.base64")),
         };
         carry = (carry << 6) | u16::from(value);
         bits += 6;
@@ -129,7 +129,7 @@ pub(crate) fn decode_base64(input: &str, url: bool) -> Result<Vec<u8>> {
             carry &= (1 << bits) - 1;
         }
     }
-    ensure!(carry == 0, "Mã base64 không hợp lệ");
+    ensure!(carry == 0, crate::i18n::t("providers.mod.base64"));
     Ok(output)
 }
 
@@ -195,7 +195,7 @@ pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
 
 pub(crate) fn endpoint_identity(config: &str, key: Option<&str>) -> Identity {
     let tail = key.map(|s| if s.chars().count() > 4 { s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>() } else { String::new() }).unwrap_or_default();
-    Identity { label: Some(format!("API key ••••{tail}")), plan: None,
+    Identity { label: Some(tr!("providers.key", tail = tail)), plan: None,
         key: Some(fingerprint("endpoint", &format!("{config}\0{}", key.unwrap_or_default()))) }
 }
 

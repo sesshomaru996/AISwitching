@@ -46,27 +46,27 @@ impl Provider for Claude {
         let settings_path = self.config.join("settings.json");
         let old_settings = fsutil::read(&settings_path)?;
         let mut settings = old_settings.as_deref().map(parse).transpose()?.unwrap_or_else(|| json!({}));
-        let root = settings.as_object_mut().context("settings.json phải là object")?;
-        let env = root.entry("env").or_insert_with(|| json!({})).as_object_mut().context("env phải là object")?;
+        let root = settings.as_object_mut().context(crate::i18n::t("providers.claude.settings"))?;
+        let env = root.entry("env").or_insert_with(|| json!({})).as_object_mut().context(crate::i18n::t("providers.claude.env"))?;
         env.retain(|k, _| !endpoint_key(k));
         let path = self.global()?;
         let old = fsutil::read(&path)?;
         let account = match snapshot {
             Snapshot::Endpoint { provider: ProviderId::Claude, config, .. } => {
                 let selected: Value = serde_json::from_str(config)?;
-                for (key, value) in selected.as_object().context("Endpoint phải là object")? {
-                    ensure!(endpoint_key(key), "Khóa endpoint không hợp lệ");
+                for (key, value) in selected.as_object().context(crate::i18n::t("providers.claude.object"))? {
+                    ensure!(endpoint_key(key), crate::i18n::t("providers.claude.key"));
                     env.insert(key.clone(), value.clone());
                 }
                 tx.file(&self.config.join(".credentials.json"), None)?;
                 None
             }
             Snapshot::Claude { credentials, account } => {
-                ensure!(token(&parse(credentials)?["claudeAiOauth"]["accessToken"]).is_some(), "Thiếu access token Claude");
+                ensure!(token(&parse(credentials)?["claudeAiOauth"]["accessToken"]).is_some(), crate::i18n::t("providers.claude.access"));
                 tx.file(&self.config.join(".credentials.json"), Some(credentials.clone()))?;
                 account.clone()
             }
-            _ => bail!("Snapshot không phải của Claude"),
+            _ => bail!(crate::i18n::t("providers.claude.mismatch")),
         };
         let merged = merge(old.as_deref(), account)?;
         tx.file_from(&path, old, Some(merged));
@@ -89,7 +89,7 @@ impl Provider for Claude {
             (Some(email), Some(org)) => format!("{email} · {org}"),
             (Some(email), None) => email.to_owned(),
             (None, Some(org)) => org.to_owned(),
-            _ => "Claude (chưa rõ email)".into(),
+            _ => crate::i18n::t("providers.claude.unknown").into(),
         };
         let credentials = parse(credentials).unwrap_or_default();
         let plan = token(&credentials["claudeAiOauth"]["subscriptionType"]).map(str::to_owned);
@@ -105,7 +105,7 @@ fn endpoint_key(key: &str) -> bool {
 
 fn merge(old: Option<&[u8]>, account: Option<Value>) -> Result<Vec<u8>> {
     let mut config = old.map(parse).transpose()?.unwrap_or_else(|| json!({}));
-    let keys = config.as_object_mut().context("Cấu hình Claude phải là JSON object")?;
+    let keys = config.as_object_mut().context(crate::i18n::t("providers.claude.config"))?;
     if let Some(account) = account {
         keys.insert("oauthAccount".into(), account);
     } else {

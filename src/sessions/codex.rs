@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use super::{
     EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
     file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
@@ -149,7 +150,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         let text = if !summary_text.is_empty() {
                             summary_text
                         } else if payload["encrypted_content"].as_str().is_some() {
-                            "(Nội dung suy luận đã được mã hoá)".to_owned()
+                            t("sessions.encrypted").to_owned()
                         } else {
                             continue;
                         };
@@ -161,7 +162,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         });
                     }
                     "function_call" => {
-                        let name = json_str(&payload["name"]).unwrap_or_else(|| "function".into());
+                        let name = json_str(&payload["name"]).unwrap_or_else(|| t("sessions.function").into());
                         let text = json_str(&payload["arguments"]).unwrap_or_default();
                         parsed.events.push(SessionEvent {
                             time: ts,
@@ -171,7 +172,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         });
                     }
                     "custom_tool_call" => {
-                        let name = json_str(&payload["name"]).unwrap_or_else(|| "tool".into());
+                        let name = json_str(&payload["name"]).unwrap_or_else(|| t("sessions.tool").into());
                         let text = value_to_text(&payload["input"]);
                         parsed.events.push(SessionEvent {
                             time: ts,
@@ -217,24 +218,24 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             parsed.events.push(SessionEvent {
                                 time: ts,
                                 kind: EventKind::System,
-                                text: format!("[Lỗi] {err}"),
+                                text: tr!("sessions.error", message = err),
                                 tool_name: None,
                             });
                         } else {
                             parsed.events.push(SessionEvent {
                                 time: ts,
                                 kind: EventKind::System,
-                                text: "Hoàn thành lượt chạy".to_owned(),
+                                text: t("sessions.complete").to_owned(),
                                 tool_name: None,
                             });
                         }
                     }
                     "turn_aborted" => {
-                        let reason = json_str(&payload["reason"]).unwrap_or_else(|| "bị hủy".into());
+                        let reason = json_str(&payload["reason"]).unwrap_or_else(|| t("sessions.cancelled").into());
                         parsed.events.push(SessionEvent {
                             time: ts,
                             kind: EventKind::System,
-                            text: format!("Lượt chạy bị hủy: {reason}"),
+                            text: tr!("sessions.aborted", reason = reason),
                             tool_name: None,
                         });
                     }
@@ -315,7 +316,7 @@ pub fn scan_sessions(
         let title = idx_entry
             .and_then(|e| e.thread_name.clone())
             .or(parsed.title)
-            .unwrap_or_else(|| format!("Phiên Codex {}", truncate_text(&id, 12)));
+            .unwrap_or_else(|| tr!("sessions.fallback", tool = "Codex", id = truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
             pid: None,
@@ -544,7 +545,7 @@ mod tests {
             parsed.id.as_deref(),
             Some("00000000-0000-7000-8000-000000000001")
         );
-        assert_eq!(parsed.project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
+        assert_eq!(parsed.project_dir.as_deref(), Some("C:\\Projects\\demo-app"));
         assert_eq!(parsed.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(parsed.tokens.effective_total(), 1350);
         assert_eq!(parsed.tokens.input_tokens, 1200);

@@ -1,4 +1,4 @@
-use super::{EXPIRED_MSG, QuotaReport, QuotaState, QuotaWindow, is_five_hour_label, select_five_hour_window};
+use super::{QuotaReport, QuotaState, QuotaWindow, is_five_hour_label, select_five_hour_window};
 use crate::{fsutil, logs::mask_secrets, providers::ProviderId};
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,12 +16,13 @@ pub struct Entry {
     pub error: Option<QuotaReport>,
 }
 
-// HTTP 401/403 and locally expired credentials both produce EXPIRED_MSG.
+// HTTP 401/403 and locally expired credentials both signal an expired token.
 // An inactive agy profile also cannot be refreshed until it is selected.
 fn failed(state: &QuotaState) -> bool {
     match state {
         QuotaState::Error(_) | QuotaState::RateLimited(_) => true,
-        QuotaState::Message(s) => s == EXPIRED_MSG || s == super::INACTIVE_AGY_MSG,
+        QuotaState::Message(s) => crate::i18n::matches("quota.mod.expired", s)
+            || crate::i18n::matches("quota.mod.inactive", s),
         QuotaState::Ok { .. } => false,
     }
 }
@@ -86,12 +87,12 @@ pub fn age(report: &QuotaReport, now: DateTime<Utc>) -> String {
     let when = if checked.date_naive() == today {
         checked.format("%H:%M").to_string()
     } else if Some(checked.date_naive()) == today.pred_opt() {
-        format!("hôm qua {}", checked.format("%H:%M"))
+        tr!("quota.cache.yesterday", time = checked.format("%H:%M"))
     } else {
         checked.format("%d/%m %H:%M").to_string()
     };
-    let tag = if stale(report, now) { " · cũ" } else { "" };
-    format!("đã kiểm tra {when}{tag}")
+    let tag = if stale(report, now) { crate::i18n::t("quota.cache.stale") } else { "" };
+    tr!("quota.cache.checked", when = when, tag = tag)
 }
 
 impl Entry {
@@ -104,16 +105,16 @@ impl Entry {
 
     pub fn summary(&self) -> String {
         if let Some(w) = self.window() {
-            let label = if is_five_hour_label(&w.label) { "5h" } else { &w.label };
+            let label = if is_five_hour_label(&w.label) { crate::i18n::t("quota.cache.short").to_owned() } else { crate::i18n::relocalize(&w.label) };
             let mut text = format!("{}: {:.0}%", label, w.remaining_percent);
             if let Some(reset) = w.reset_at {
-                text.push_str(&format!(" · reset {}", reset.with_timezone(&Local).format("%H:%M")));
+                text.push_str(&tr!("quota.cache.reset", time = reset.with_timezone(&Local).format("%H:%M")));
             }
             return text;
         }
         match &self.report.state {
-            QuotaState::Ok { .. } => "Quota: không có dữ liệu".into(),
-            QuotaState::Message(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => s.clone(),
+            QuotaState::Ok { .. } => crate::i18n::t("quota.cache.empty").into(),
+            QuotaState::Message(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => crate::i18n::relocalize(s),
         }
     }
 
@@ -124,13 +125,14 @@ impl Entry {
             _ => return None,
         };
         let time = error.fetched_at.with_timezone(&Local).format("%d/%m %H:%M");
-        Some(format!("Lỗi {time}: {msg}"))
+        Some(tr!("quota.cache.error", time = time, msg = crate::i18n::relocalize(msg)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quota::expired_message;
     use crate::providers::ProviderId::{Claude, Codex};
 
     fn sample() -> QuotaReport {
@@ -138,7 +140,7 @@ mod tests {
             plan: None,
             limit_reached: false,
             windows: vec![QuotaWindow {
-                label: "5 giờ".into(),
+                label: crate::i18n::t("quota.claude.five_hours").into(),
                 remaining_percent: 90.,
                 reset_at: Some(Utc::now() + Duration::minutes(15)),
                 disabled: false,
@@ -152,15 +154,15 @@ mod tests {
         let id = Uuid::new_v4();
         let other = Uuid::new_v4();
         cache.record(Codex, id, sample());
-        cache.record(Codex, other, QuotaReport::now(QuotaState::Message(EXPIRED_MSG.into())));
-        cache.record(Claude, id, QuotaReport::now(QuotaState::Message("Không áp dụng".into())));
+        cache.record(Codex, other, QuotaReport::now(QuotaState::Message(expired_message().into())));
+        cache.record(Claude, id, QuotaReport::now(QuotaState::Message(crate::i18n::t("quota.mod.na").into())));
         let bytes = serde_json::to_vec(&cache).unwrap();
         let mut loaded: QuotaCache = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(cache, loaded);
         loaded.remove(Codex, id);
         assert!(loaded.get(Codex, id).is_none());
         assert!(loaded.get(Claude, id).is_some());
-        assert_eq!(loaded.get(Codex, other).unwrap().summary(), EXPIRED_MSG);
+        assert_eq!(loaded.get(Codex, other).unwrap().summary(), expired_message());
     }
 
     #[test]
@@ -189,11 +191,11 @@ mod tests {
     fn age_marks_reset_and_old_checks() {
         let mut r = sample();
         let now = r.fetched_at;
-        assert!(!age(&r, now).contains("cũ"));
-        assert!(age(&r, now + Duration::minutes(16)).contains("cũ"));
-        r.state = QuotaState::Message(EXPIRED_MSG.into());
-        assert!(!age(&r, now + Duration::minutes(60)).contains("cũ"));
-        assert!(age(&r, now + Duration::minutes(61)).contains("cũ"));
-        assert!(age(&r, now + Duration::days(1)).contains("hôm qua"));
+        assert!(!age(&r, now).contains(crate::i18n::t("quota.cache.stale")));
+        assert!(age(&r, now + Duration::minutes(16)).contains(crate::i18n::t("quota.cache.stale")));
+        r.state = QuotaState::Message(expired_message().into());
+        assert!(!age(&r, now + Duration::minutes(60)).contains(crate::i18n::t("quota.cache.stale")));
+        assert!(age(&r, now + Duration::minutes(61)).contains(crate::i18n::t("quota.cache.stale")));
+        assert!(age(&r, now + Duration::days(1)).contains(&tr!("quota.cache.yesterday", time = "")));
     }
 }

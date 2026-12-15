@@ -7,9 +7,10 @@ use crate::providers::{Snapshot, parse, token};
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
-pub const EXPIRED_MSG: &str =
-    "Token hết hạn — mở công cụ đó một lần để làm mới rồi bấm Cập nhật từ hiện tại";
-const INACTIVE_AGY_MSG: &str = "Chuyển sang rồi kiểm tra";
+pub fn expired_message() -> &'static str {
+    crate::i18n::t("quota.mod.expired")
+}
+
 pub const TIMEOUT_SECS: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -61,14 +62,14 @@ pub(crate) fn http_agent() -> ureq::Agent {
 
 pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool) -> QuotaReport {
     let state = match snapshot {
-        Snapshot::Endpoint { .. } => QuotaState::Message("Không áp dụng".into()),
+        Snapshot::Endpoint { .. } => QuotaState::Message(crate::i18n::t("quota.mod.na").into()),
         Snapshot::Codex(bytes) => codex::fetch(bytes),
         Snapshot::Claude { credentials, .. } => claude::fetch(credentials),
         Snapshot::Agy { .. } => {
             if is_live_agy {
                 agy::fetch_live()
             } else {
-                QuotaState::Message(INACTIVE_AGY_MSG.into())
+                QuotaState::Message(crate::i18n::t("quota.mod.inactive").into())
             }
         }
     };
@@ -107,9 +108,16 @@ pub fn select_five_hour_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> 
         .or_else(|| windows.first())
 }
 
+pub fn is_seven_day_label(label: &str) -> bool {
+    crate::i18n::matches("quota.claude.seven_days", label)
+        || crate::i18n::matches("quota.codex.weekly", label)
+        || crate::i18n::matches("quota.codex.week", label)
+        || label == "seven_day"
+}
+
 pub fn is_five_hour_label(label: &str) -> bool {
     let lower = label.to_ascii_lowercase();
-    lower.contains("5 giờ")
+    crate::i18n::matches("quota.claude.five_hours", &lower)
         || lower.contains("5h")
         || lower.contains("5 hour")
         || lower.contains("five_hour")
@@ -121,7 +129,7 @@ mod endpoint_tests {
     #[test]
     fn endpoint_quota_never_uses_network() {
         let snapshot = Snapshot::Endpoint { provider: crate::providers::ProviderId::Claude, auth: None, config: "{}".into() };
-        assert!(matches!(fetch_for_snapshot(&snapshot, false).state, QuotaState::Message(s) if s == "Không áp dụng"));
+        assert!(matches!(fetch_for_snapshot(&snapshot, false).state, QuotaState::Message(s) if s == crate::i18n::t("quota.mod.na")));
     }
 }
 
@@ -129,6 +137,21 @@ mod endpoint_tests {
 mod tests {
     use super::*;
     use crate::providers::ProviderId;
+
+    #[test]
+    fn recognizes_cached_windows_in_either_language() {
+        for raw in [
+            include_str!("../../assets/i18n/en.json"),
+            include_str!("../../assets/i18n/vi.json"),
+        ] {
+            let catalog: std::collections::HashMap<String, String> = serde_json::from_str(raw).unwrap();
+            assert!(is_five_hour_label(&catalog["quota.claude.five_hours"]));
+            assert!(is_seven_day_label(&catalog["quota.claude.seven_days"]));
+            assert!(is_seven_day_label(&catalog["quota.codex.weekly"]));
+            assert!(!is_seven_day_label(&catalog["quota.claude.sonnet"]));
+            assert!(!is_seven_day_label(&catalog["quota.claude.opus"]));
+        }
+    }
 
     #[test]
     fn detects_oauth_and_expired_snapshots_without_network() {
@@ -191,19 +214,19 @@ mod tests {
     fn selects_five_hour_window_with_fallback() {
         let windows = vec![
             QuotaWindow {
-                label: "Tuần (7 ngày)".into(),
+                label: crate::i18n::t("quota.codex.weekly").into(),
                 remaining_percent: 40.0,
                 reset_at: None,
                 disabled: false,
             },
             QuotaWindow {
-                label: "5 giờ".into(),
+                label: crate::i18n::t("quota.claude.five_hours").into(),
                 remaining_percent: 72.0,
                 reset_at: None,
                 disabled: false,
             },
         ];
-        assert_eq!(select_five_hour_window(&windows).unwrap().label, "5 giờ");
+        assert_eq!(select_five_hour_window(&windows).unwrap().label, crate::i18n::t("quota.claude.five_hours"));
 
         let agy_windows = vec![
             QuotaWindow {
@@ -225,14 +248,14 @@ mod tests {
         );
 
         let fallback_windows = vec![QuotaWindow {
-            label: "7 ngày".into(),
+            label: crate::i18n::t("quota.claude.seven_days").into(),
             remaining_percent: 60.0,
             reset_at: None,
             disabled: false,
         }];
         assert_eq!(
             select_five_hour_window(&fallback_windows).unwrap().label,
-            "7 ngày"
+            crate::i18n::t("quota.claude.seven_days")
         );
     }
 }

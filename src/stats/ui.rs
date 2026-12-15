@@ -1,3 +1,4 @@
+use crate::i18n::t as translate;
 use super::*;
 use crate::{AppCore, quota::{QuotaReport, QuotaState}};
 use eframe::egui::{self, Color32, Ui};
@@ -8,22 +9,24 @@ use std::{
 use uuid::Uuid;
 use chrono::NaiveDate;
 
-const NOTE: &str =
-    "Ước tính theo giá API công khai, có thể sai/cũ; người dùng gói thuê bao không trả đúng số này.";
-const DIM: [&str; 4] = ["Công cụ", "Hồ sơ", "Mô hình", "Dự án"];
-const METRIC: [&str; 10] =
-    ["Phiên", "Lượt", "Gọi công cụ", "Input", "Output",
-"Cache đọc", "Cache ghi", "Reasoning", "Thời gian", "USD"];
-const UNKNOWN: &str = "Không rõ";
+
+fn dimensions() -> [&'static str; 4] {
+    [translate("stats.tool"), translate("stats.profile"), translate("stats.model"), translate("stats.project")]
+}
+fn metrics() -> [&'static str; 10] {
+    [translate("stats.sessions"), translate("stats.turns"), translate("stats.calls"), translate("stats.input"), translate("stats.output"),
+translate("stats.cache_read"), translate("stats.cache_write"), translate("stats.reason"), translate("stats.duration"), "USD"]
+}
+
 pub fn editor(ui: &mut Ui, rates: &mut Vec<Rate>) {
-    ui.collapsing("Bảng giá API · USD / 1 triệu token", |ui| {
-        ui.label(NOTE);
-        ui.small("Ưu tiên tiền tố dài nhất. Tự lưu khi chỉnh sửa.");
+    ui.collapsing(translate("stats.prices"), |ui| {
+        ui.label(translate("stats.estimate"));
+        ui.small(translate("stats.prices_help"));
         let mut remove = None;
         egui::ScrollArea::horizontal().show(ui, |ui| {
             egui::Grid::new("prices").striped(true).show(ui, |ui| {
                 for label in
-                    ["Tiền tố", "Input", "Output", "Đọc", "Ghi"] {
+                    [translate("stats.prefix"), translate("stats.input"), translate("stats.output"), translate("stats.read"), translate("stats.write")] {
                     ui.strong(label);
                 }
                 ui.end_row();
@@ -32,13 +35,13 @@ pub fn editor(ui: &mut Ui, rates: &mut Vec<Rate>) {
                     for p in &mut r.usd {
                         ui.add(egui::DragValue::new(p).speed(0.01).range(0.0..=1e9).max_decimals(6));
                     }
-                    if ui.small_button("Xóa").clicked() { remove = Some(i); }
+                    if ui.small_button(translate("stats.remove")).clicked() { remove = Some(i); }
                     ui.end_row();
                 }
             });
         });
         if let Some(i) = remove { rates.remove(i); }
-        if ui.button("+ Thêm mô hình").clicked() {
+        if ui.button(translate("stats.add")).clicked() {
             rates.push(Rate { prefix: String::new(), usd: [0.; 4] });
         }
     });
@@ -66,7 +69,7 @@ fn dataset(index: Index, mut switches: Vec<SwitchHistoryEntry>,
     switches.sort_by_key(|s| s.from);
     let name =
         |s: &SwitchHistoryEntry|
-        format!("{} · {}",names.get(&s.profile_id).or(s.profile_name.as_ref()).map(String::as_str).unwrap_or(UNKNOWN),&s.profile_id.to_string()[..8]);
+        format!("{} · {}",names.get(&s.profile_id).or(s.profile_name.as_ref()).map(String::as_str).unwrap_or(translate("stats.unknown")),&s.profile_id.to_string()[..8]);
     let mut histories: HashMap<ProviderId, Vec<_>> = HashMap::new();
     for s in &switches {
         histories.entry(s.provider).or_default().push(s);
@@ -121,10 +124,10 @@ fn dataset(index: Index, mut switches: Vec<SwitchHistoryEntry>,
             for ((_, _, i), (time, n)) in groups {
                 let mut key =
                     [tool.display_name().into(),
-                if i == 0 { UNKNOWN.into() } else { name(history[i - 1]) },
+                if i == 0 { translate("stats.unknown").into() } else { name(history[i - 1]) },
                 b.model.clone(), project.clone()];
                 for (val, set) in key.iter_mut().zip(&mut d.choices) {
-                    if val.is_empty() { *val = UNKNOWN.into(); }
+                    if val.is_empty() { *val = translate("stats.unknown").into(); }
                     set.insert(val.clone());
                 }
                 d.rows.push(Row { session, time, key, n });
@@ -190,10 +193,10 @@ impl Sum {
     fn label(&self, i: usize) -> String {
         if i == 9 {
             if self.unknown || self.n.tokens() == 0 {
-                UNKNOWN.into()
+                translate("stats.unknown").into()
             } else { format!("{:.4} USD",self.cost) }
         } else if i == 8 {
-            format!("{}h {:02}m {:02}s",self.n.seconds/3600,self.n.seconds/60%60,self.n.seconds%60)
+            format!("{:02}:{:02}:{:02}", self.n.seconds/3600, self.n.seconds/60%60, self.n.seconds%60)
         } else { format!("{:.0}",self.values()[i]) }
     }
 }
@@ -269,6 +272,7 @@ pub struct Dashboard {
     ctx: egui::Context,
     rx: Option<mpsc::Receiver<Event>>,
     status: String,
+    refresh_language: bool,
     data: Data,
     filter: Filter,
     cached: Option<(Filter, NaiveDate, Vec<Rate>)>,
@@ -289,6 +293,7 @@ impl Dashboard {
             ctx,
             rx: None,
             status: String::new(),
+            refresh_language: false,
             data: Data::default(),
             filter: Filter {
                 by: 1,
@@ -318,7 +323,7 @@ impl Dashboard {
         let ctx = self.ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        self.status = "Đang tìm nhật ký…".into();
+        self.status = translate("stats.search").into();
         std::thread::spawn(move || {
             let files = discover(&paths);
             let count = files.len();
@@ -335,12 +340,24 @@ impl Dashboard {
             ctx.request_repaint();
         });
     }
+    pub fn language_changed(&mut self) {
+        // Refresh translated dimension values once any in-flight index write finishes.
+        self.refresh_language = true;
+        for selected in &mut self.filter.selected {
+            if crate::i18n::matches("stats.unknown", selected) {
+                *selected = translate("stats.unknown").into();
+            }
+        }
+    }
     pub fn poll(&mut self, core: &Arc<Mutex<AppCore>>) {
-        if self.status.is_empty() { self.start(core); }
+        if self.rx.is_none() && (self.status.is_empty() || self.refresh_language) {
+            self.refresh_language = false;
+            self.start(core);
+        }
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(Event::Progress(i, m)) =>
-                    self.status = format!("Đang lập chỉ mục {i}/{m}"),
+                    self.status = tr!("stats.index", current = i, total = m),
                 Ok(Event::Done(result)) => {
                     self.rx = None;
                     match result {
@@ -348,15 +365,15 @@ impl Dashboard {
                             self.data = data;
                             self.cached = None;
                             self.status =
-                                format!("Cập nhật lúc {} · bỏ qua {} file không đọc được", Local::now().format("%H:%M:%S"), self.data.skipped);
+                                tr!("stats.updated", time = Local::now().format("%H:%M:%S"), count = self.data.skipped);
                         }
-                        Err(e) => self.status = format!("Lỗi chỉ mục: {e}"),
+                        Err(e) => self.status = tr!("stats.index_error", error = e),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
                     self.rx = None;
-                    self.status = "Quét bị gián đoạn".into();
+                    self.status = translate("stats.interrupted").into();
                 }
             }
         }
@@ -370,7 +387,7 @@ impl Dashboard {
             let hours =
                 if crate::quota::is_five_hour_label(&w.label) {
                 5
-            } else if matches!(w.label.as_str(),"7 ngày"|"Tuần (7 ngày)")
+            } else if crate::quota::is_seven_day_label(&w.label)
             {
                 168
             } else { continue };
@@ -382,14 +399,14 @@ impl Dashboard {
                     n.add(v);
                 }
             }
-            ui.small(format!("Log kỳ {} · {} lượt · {} token · {} lần gọi công cụ (ước tính)",w.label,n.turns,n.tokens(),n.tools));
+            ui.small(tr!("stats.window", period = crate::i18n::relocalize(&w.label), turns = n.turns, tokens = n.tokens(), calls = n.tools));
         }
     }
     pub fn show(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Thống kê");
+            ui.heading(translate("stats.title"));
             if ui.add_enabled(self.rx.is_none(),
-            egui::Button::new("Làm mới")).clicked() {
+            egui::Button::new(translate("stats.refresh"))).clicked() {
                 self.start(core);
             }
             if self.rx.is_some() { ui.spinner(); }
@@ -397,14 +414,14 @@ impl Dashboard {
         });
         egui::ScrollArea::vertical().id_salt("analytics").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                select(ui, "Gộp", &mut self.filter.by,
-                &["Giờ", "Ngày", "Tuần", "Tháng", "Năm"]);
-                select(ui, "Kỳ", &mut self.filter.span,
-                &["Hôm nay", "7 ngày", "30 ngày", "90 ngày", "Năm nay",
-                "Tùy chọn"]);
+                select(ui, translate("stats.group"), &mut self.filter.by,
+                &[translate("stats.hour"), translate("stats.day"), translate("stats.week"), translate("stats.month"), translate("stats.year")]);
+                select(ui, translate("stats.period"), &mut self.filter.span,
+                &[translate("stats.today"), translate("stats.days7"), translate("stats.days30"), translate("stats.days90"), translate("stats.this_year"),
+                translate("stats.custom")]);
                 if self.filter.span == 5 {
                     for s in &mut self.filter.dates {
-                        ui.add(egui::TextEdit::singleline(s).desired_width(92.).hint_text("YYYY-MM-DD"));
+                        ui.add(egui::TextEdit::singleline(s).desired_width(92.).hint_text(translate("stats.date_hint")));
                     }
                 }
             });
@@ -412,12 +429,12 @@ impl Dashboard {
                 for (i, s) in self.filter.selected.iter_mut().enumerate() {
                     egui::ComboBox::from_id_salt(("filters",
                         i)).selected_text(if s.is_empty() {
-                        DIM[i]
+                        dimensions()[i]
                     } else {
                         s.as_str()
                     }).width(132.).show_ui(ui, |ui| {
                         ui.selectable_value(s, String::new(),
-                            format!("Tất cả · {}",DIM[i]));
+                            tr!("stats.all", dimension = dimensions()[i]));
                         for v in &self.data.choices[i] {
                             ui.selectable_value(s, v.clone(), v);
                         }
@@ -428,7 +445,7 @@ impl Dashboard {
             let Some(range) =
                 self.filter.range(today) else {
                 ui.colored_label(Color32::LIGHT_RED,
-                    "Nhập YYYY-MM-DD, ngày đầu không sau ngày cuối.");
+                    translate("stats.date_error"));
                 return
             };
             let key =
@@ -441,21 +458,21 @@ impl Dashboard {
             }
             let r = &self.report;
             ui.horizontal_wrapped(|ui| {
-                ui.small(format!("{} → {} · giờ địa phương",range.0,range.1));
+                ui.small(tr!("stats.range", start = range.0, end = range.1));
                 for ext in ["CSV", "JSON"] {
-                    if ui.button(format!("Xuất {ext}")).clicked() {
+                    if ui.button(tr!("stats.export", ext = ext)).clicked() {
                         let path =
                             self.root.join(format!("stats-{}.{}",Local::now().format("%Y%m%d-%H%M%S-%f"),ext.to_lowercase()));
                         self.status =
                             match r.bytes(ext == "JSON").and_then(|b| fsutil::atomic_write(&path, &b)) {
-                            Ok(()) => format!("Đã lưu {}",path.display()),
-                            Err(e) => format!("Lỗi xuất: {e}"),
+                            Ok(()) => tr!("stats.saved", path = path.display()),
+                            Err(e) => tr!("stats.export_error", error = e),
                         };
                     }
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                for (i, label) in METRIC.iter().enumerate() {
+                for (i, label) in metrics().iter().enumerate() {
                     ui.group(|ui| {
                         ui.set_min_width(108.);
                         ui.small(*label);
@@ -463,17 +480,16 @@ impl Dashboard {
                     });
                 }
             });
-            ui.small(format!("TB {} giây/phiên · bỏ khoảng nghỉ >10 phút · Input không gồm cache Codex · Reasoning nằm trong output.",r.total.n.seconds/r.total.sessions.len().max(1)
-            as u64));
-            ui.small(NOTE);
-            ui.small("agy: chỉ transcript JSONL; token, cache hoặc reasoning không ghi hiển thị 0. Hồ sơ suy theo lịch đổi, có thể khác phiên đang mở.");
+            ui.small(tr!("stats.avg", seconds = r.total.n.seconds / r.total.sessions.len().max(1) as u64));
+            ui.small(translate("stats.estimate"));
+            ui.small(translate("stats.agy_note"));
             ui.separator();
-            select(ui, "Biểu đồ", &mut self.metric, &METRIC[..9]);
+            select(ui, translate("stats.chart"), &mut self.metric, &metrics()[..9]);
             chart(ui, r, self.metric);
-            ui.collapsing(format!("Mốc đổi hồ sơ ({})",r.marks.len()),
+            ui.collapsing(tr!("stats.marks", count = r.marks.len()),
                 |ui| { for (_, s) in &r.marks { ui.label(s); } });
             ui.separator();
-            select(ui, "Chi tiết", &mut self.dim, &DIM);
+            select(ui, translate("stats.detail"), &mut self.dim, &dimensions());
             let mut rows: Vec<_> = r.details[self.dim].iter().collect();
             rows.sort_by(|(a, x), (b, y)|
                 {
@@ -488,7 +504,7 @@ impl Dashboard {
             egui::ScrollArea::horizontal().id_salt("details").show(ui, |ui| {
                 egui::Grid::new("stats_table").striped(true).show(ui, |ui| {
                     for i in [10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
-                        let label = if i == 10 { DIM[self.dim] } else { METRIC[i] };
+                        let label = if i == 10 { dimensions()[self.dim] } else { metrics()[i] };
                         let suffix =
                             if self.sort != i {
                             ""
@@ -507,11 +523,11 @@ impl Dashboard {
                 });
             });
             for i in [3, 2] {
-                ui.strong(format!("Top {} · theo lượt",DIM[i]));
+                ui.strong(tr!("stats.top", dimension = dimensions()[i]));
                 let mut items: Vec<_> = r.details[i].iter().collect();
                 items.sort_by_key(|(_, s)| std::cmp::Reverse(s.n.turns));
                 for (k, s) in items.into_iter().take(5) {
-                    ui.label(format!("{} lượt · {} token   {k}",s.n.turns,s.n.tokens()));
+                    ui.label(tr!("stats.item", turns = s.n.turns, tokens = s.n.tokens(), name = k));
                 }
             }
             heatmap(ui, &r.heat);
@@ -526,11 +542,11 @@ fn select(ui: &mut Ui, label: &str, i: &mut usize, list: &[&str]) {
 
 fn chart(ui: &mut Ui, r: &Report, i: usize) {
     if r.series.is_empty() {
-        ui.label("Không có phiên trong bộ lọc này.");
+        ui.label(translate("stats.empty"));
         return;
     }
     let max = r.series.values().map(|s| s.values()[i]).fold(1., f64::max);
-    ui.small(format!("Đỉnh {max:.0} · chỉ hiện kỳ có dữ liệu · vạch vàng: đổi hồ sơ"));
+    ui.small(tr!("stats.peak", peak = format!("{max:.0}")));
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 135.),
         egui::Sense::hover());
@@ -553,7 +569,7 @@ fn chart(ui: &mut Ui, r: &Report, i: usize) {
             p.vline(x, rect.y_range(), (1., Color32::GOLD));
         }
         if hover {
-            response.clone().on_hover_text(format!("{label} · {}: {}",METRIC[i],s.label(i)));
+            response.clone().on_hover_text(format!("{label} · {}: {}",metrics()[i],s.label(i)));
         }
     }
     ui.horizontal_wrapped(|ui| {
@@ -564,13 +580,13 @@ fn chart(ui: &mut Ui, r: &Report, i: usize) {
 }
 
 fn heatmap(ui: &mut Ui, heat: &[[u64; 24]; 7]) {
-    ui.strong("Lượt theo giờ · 00–23h");
+    ui.strong(translate("stats.hourly"));
     let max = (*heat.iter().flatten().max().unwrap()).max(1) as f32;
     let width = ((ui.available_width() - 42.) / 24.).clamp(3., 32.);
     for (i, row) in heat.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.;
-            let day = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"][i];
+            let day = [translate("stats.mon"), translate("stats.tue"), translate("stats.wed"), translate("stats.thu"), translate("stats.fri"), translate("stats.sat"), translate("stats.sun")][i];
             ui.add_sized([28., 16.], egui::Label::new(day));
             for (j, n) in row.iter().enumerate() {
                 let (rect, resp) =
@@ -578,7 +594,7 @@ fn heatmap(ui: &mut Ui, heat: &[[u64; 24]; 7]) {
                     egui::Sense::hover());
                 ui.painter().rect_filled(rect.shrink(1.), 2.,
                     crate::branding::VIOLET.gamma_multiply(0.18 + 0.82 * (*n as f32 / max).sqrt()));
-                resp.on_hover_text(format!("{day} {j:02}h · {n} lượt"));
+                resp.on_hover_text(tr!("stats.cell", day = day, hour = format!("{j:02}"), turns = n));
             }
         });
     }

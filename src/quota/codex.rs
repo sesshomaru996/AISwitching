@@ -1,4 +1,4 @@
-use super::{EXPIRED_MSG, QuotaState, QuotaWindow, http_agent};
+use super::{expired_message, QuotaState, QuotaWindow, http_agent};
 use crate::providers::{jwt, parse, token};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -8,22 +8,22 @@ const USER_AGENT: &str = "codex_cli_rs/0.0 (Windows)";
 
 pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
     let Ok(auth) = parse(auth_bytes) else {
-        return QuotaState::Error("Dữ liệu auth Codex không hợp lệ".into());
+        return QuotaState::Error(crate::i18n::t("quota.codex.invalid").into());
     };
 
     if auth["auth_mode"].as_str() == Some("apikey")
         || (token(&auth["OPENAI_API_KEY"]).is_some()
             && token(&auth["tokens"]["access_token"]).is_none())
     {
-        return QuotaState::Message("Không có quota (chế độ API key)".into());
+        return QuotaState::Message(crate::i18n::t("quota.codex.key").into());
     }
 
     let Some(access_token) = token(&auth["tokens"]["access_token"]) else {
-        return QuotaState::Error("Thiếu access token Codex".into());
+        return QuotaState::Error(crate::i18n::t("providers.codex.access").into());
     };
 
     if is_jwt_expired(access_token, Utc::now()) {
-        return QuotaState::Message(EXPIRED_MSG.into());
+        return QuotaState::Message(expired_message().into());
     }
 
     let account_id_owned = token(&auth["tokens"]["account_id"])
@@ -51,7 +51,7 @@ pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
 
     let mut resp = match req.call() {
         Ok(r) => r,
-        Err(_) => return QuotaState::Error("Không kết nối được tới máy chủ Codex (timeout/mạng)".into()),
+        Err(_) => return QuotaState::Error(crate::i18n::t("quota.codex.connect").into()),
     };
 
     let status = resp.status().as_u16();
@@ -61,7 +61,7 @@ pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
 
     let body = match resp.body_mut().read_to_string() {
         Ok(text) => text,
-        Err(_) => return QuotaState::Error("Không đọc được phản hồi quota Codex".into()),
+        Err(_) => return QuotaState::Error(crate::i18n::t("quota.codex.response").into()),
     };
 
     parse_usage(&body, Utc::now())
@@ -69,12 +69,12 @@ pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
 
 pub(crate) fn classify_http_error(status: u16) -> Option<QuotaState> {
     match status {
-        401 | 403 => Some(QuotaState::Message(EXPIRED_MSG.into())),
+        401 | 403 => Some(QuotaState::Message(expired_message().into())),
         429 => Some(QuotaState::RateLimited(
-            "Máy chủ Codex giới hạn tần suất (HTTP 429) — tạm dừng tự kiểm tra 30 phút".into(),
+            crate::i18n::t("quota.codex.limited").into(),
         )),
         s if !(200..300).contains(&s) => {
-            Some(QuotaState::Error(format!("Máy chủ Codex trả về lỗi HTTP {s}")))
+            Some(QuotaState::Error(tr!("quota.codex.http", s = s)))
         }
         _ => None,
     }
@@ -108,10 +108,10 @@ fn is_jwt_expired(access_token: &str, now: DateTime<Utc>) -> bool {
 
 pub fn parse_usage(raw: &str, now: DateTime<Utc>) -> QuotaState {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return QuotaState::Error("Không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.codex.read").into());
     };
     let Some(obj) = value.as_object() else {
-        return QuotaState::Error("Không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.codex.read").into());
     };
 
     let plan = obj
@@ -121,7 +121,7 @@ pub fn parse_usage(raw: &str, now: DateTime<Utc>) -> QuotaState {
         .map(str::to_owned);
 
     let Some(rate_limit) = obj.get("rate_limit").and_then(Value::as_object) else {
-        return QuotaState::Error("Không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.codex.read").into());
     };
 
     let limit_reached = rate_limit
@@ -131,18 +131,18 @@ pub fn parse_usage(raw: &str, now: DateTime<Utc>) -> QuotaState {
 
     let mut windows = Vec::new();
     if let Some(primary) = rate_limit.get("primary_window").and_then(Value::as_object) {
-        if let Some(w) = parse_window(primary, "5 giờ", now) {
+        if let Some(w) = parse_window(primary, crate::i18n::t("quota.claude.five_hours"), now) {
             windows.push(w);
         }
     }
     if let Some(secondary) = rate_limit.get("secondary_window").and_then(Value::as_object) {
-        if let Some(w) = parse_window(secondary, "Tuần", now) {
+        if let Some(w) = parse_window(secondary, crate::i18n::t("quota.codex.week"), now) {
             windows.push(w);
         }
     }
 
     if windows.is_empty() {
-        return QuotaState::Error("Không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.codex.read").into());
     }
 
     QuotaState::Ok {
@@ -186,19 +186,25 @@ fn parse_window(
 
 fn format_window_seconds(secs: i64) -> String {
     if secs <= 0 {
-        return "Cửa sổ".to_owned();
+        return crate::i18n::t("quota.codex.window").to_owned();
+    }
+    match secs {
+        86400 => return crate::i18n::t("quota.codex.one_day").to_owned(),
+        3600 => return crate::i18n::t("quota.codex.one_hour").to_owned(),
+        60..=119 => return crate::i18n::t("quota.codex.one_minute").to_owned(),
+        _ => {}
     }
     if secs % 86400 == 0 {
         let days = secs / 86400;
         if days == 7 {
-            "Tuần (7 ngày)".to_owned()
+            crate::i18n::t("quota.codex.weekly").to_owned()
         } else {
-            format!("{days} ngày")
+            tr!("quota.codex.days", days = days)
         }
     } else if secs % 3600 == 0 {
-        format!("{} giờ", secs / 3600)
+        tr!("quota.codex.hours", hours = secs / 3600)
     } else {
-        format!("{} phút", secs / 60)
+        tr!("quota.codex.minutes", minutes = secs / 60)
     }
 }
 
@@ -233,10 +239,10 @@ mod tests {
                 assert_eq!(plan.as_deref(), Some("plus"));
                 assert!(!limit_reached);
                 assert_eq!(windows.len(), 2);
-                assert_eq!(windows[0].label, "5 giờ");
+                assert_eq!(windows[0].label, crate::i18n::t("quota.claude.five_hours"));
                 assert!((windows[0].remaining_percent - 77.5).abs() < 0.01);
                 assert_eq!(windows[0].reset_at, DateTime::from_timestamp(1790000000, 0));
-                assert_eq!(windows[1].label, "Tuần (7 ngày)");
+                assert_eq!(windows[1].label, crate::i18n::t("quota.codex.weekly"));
                 assert!((windows[1].remaining_percent - 35.0).abs() < 0.01);
                 assert_eq!(windows[1].reset_at, Some(now + Duration::seconds(86400)));
             }

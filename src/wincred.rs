@@ -27,7 +27,7 @@ impl Credentials for WindowsCredentials {
             if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
                 return Ok(None);
             }
-            return Err(error).context("Không đọc được Credential Manager");
+            return Err(error).context(crate::i18n::t("wincred.read"));
         }
         let value = unsafe {
             let value = &*credential;
@@ -43,7 +43,7 @@ impl Credentials for WindowsCredentials {
     }
 
     fn write(&self, target: &str, user: &str, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() <= MAX_BLOB, "Credential vượt quá 2560 byte");
+        ensure!(bytes.len() <= MAX_BLOB, crate::i18n::t("wincred.size"));
         let mut target = wide(target);
         let mut user = wide(user);
         let value = CREDENTIALW {
@@ -56,7 +56,7 @@ impl Credentials for WindowsCredentials {
             ..unsafe { std::mem::zeroed() }
         };
         if unsafe { CredWriteW(&value, 0) } == 0 {
-            return Err(io::Error::last_os_error()).context("Không ghi được Credential Manager");
+            return Err(io::Error::last_os_error()).context(crate::i18n::t("wincred.write"));
         }
         Ok(())
     }
@@ -66,7 +66,7 @@ impl Credentials for WindowsCredentials {
         if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
-                return Err(error).context("Không xoá được mục trong Credential Manager");
+                return Err(error).context(crate::i18n::t("wincred.delete"));
             }
         }
         Ok(())

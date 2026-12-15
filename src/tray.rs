@@ -116,7 +116,7 @@ pub fn build_tray_model(
         let profiles: Vec<_> = profiles.iter().filter(|p| p.provider == pid)
             .map(|p| (p.id, p.display_name().to_owned())).collect();
         let current = profiles.iter().find(|(id, _)| Some(id) == active.get(&pid));
-        let name = current.map_or("Chưa chọn", |(_, name)| name.as_str());
+        let name = current.map_or(crate::i18n::t("tray.none"), |(_, name)| name.as_str());
         tooltip.push_str(&format!("\n{}: {name}", pid.display_name()));
         let active = current.map(|(id, _)| *id);
         tools.push(Tool {
@@ -134,14 +134,14 @@ impl TrayModel {
         for tool in &self.tools {
             let pid = tool.pid;
             let name = tool.profiles.iter().find(|(id, _)| Some(*id) == tool.active)
-                .map_or("Chưa chọn", |(_, name)| name.as_str());
+                .map_or(crate::i18n::t("tray.none"), |(_, name)| name.as_str());
             let mut suffix = String::new();
-            let mut line = "Quota: chưa kiểm tra (bấm để kiểm tra)".to_owned();
+            let mut line = crate::i18n::t("tray.unchecked").to_owned();
             if let Some(entry) = &tool.quota {
                 if let Some(w) = entry.window().filter(|w| is_five_hour_label(&w.label)) {
-                    suffix = format!(" · 5h {:.0}%", w.remaining_percent);
+                    suffix = tr!("tray.percent", percent=format!("{:.0}", w.remaining_percent));
                     if stale(&entry.report, now) {
-                        suffix.push_str(" · cũ");
+                        suffix.push_str(crate::i18n::t("tray.stale"));
                     }
                 }
                 line = shorten(&entry.summary(), &format!(" · {}", age(&entry.report, now)));
@@ -152,7 +152,7 @@ impl TrayModel {
                 children.push(MenuItem::plain(&error, None));
             }
             if tool.profiles.is_empty() {
-                children.push(MenuItem::plain("(Chưa có hồ sơ)", None));
+                children.push(MenuItem::plain(crate::i18n::t("tray.empty"), None));
             }
             for &(id, ref name) in &tool.profiles {
                 let mark = if Some(id) == tool.active { "●" } else { "○" };
@@ -165,9 +165,9 @@ impl TrayModel {
             });
         }
         rows.push(MenuItem { separator: true, ..Default::default() });
-        rows.push(MenuItem::plain("Mở cửa sổ", Some(TrayAction::OpenWindow)));
-        rows.push(MenuItem::plain("Kiểm tra quota ngay", Some(TrayAction::CheckQuotaNow)));
-        rows.push(MenuItem::plain("Thoát", Some(TrayAction::Quit)));
+        rows.push(MenuItem::plain(crate::i18n::t("tray.open"), Some(TrayAction::OpenWindow)));
+        rows.push(MenuItem::plain(crate::i18n::t("tray.check"), Some(TrayAction::CheckQuotaNow)));
+        rows.push(MenuItem::plain(crate::i18n::t("tray.quit"), Some(TrayAction::Quit)));
         rows
     }
 }
@@ -292,7 +292,7 @@ fn run_tray_thread(
     unsafe {
         let hinstance = GetModuleHandleW(ptr::null());
         let class_name = wide(TRAY_WINDOW_CLASS);
-        let title = wide("AISwitching Tray");
+        let title = wide(crate::i18n::t("tray.host"));
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
@@ -530,7 +530,7 @@ unsafe fn show_tray_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, is
     let mut nid = unsafe { base_nid(hwnd) };
     nid.uFlags = NIF_INFO;
     if is_warning {
-        copy_wide_into(&mut nid.szInfoTitle, &format!("Cảnh báo: {title}"));
+        copy_wide_into(&mut nid.szInfoTitle, &tr!("tray.warning", title=title));
     } else {
         copy_wide_into(&mut nid.szInfoTitle, title);
     }
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn tray_tree_uses_cached_quota_and_plain_items() {
         let pid = ProviderId::Codex;
-        let a = make_profile(pid, &"ồ".repeat(90));
+        let a = make_profile(pid, &"\u{1f600}".repeat(90));
         let b = make_profile(pid, "second");
         let active = HashMap::from([(pid, a.id)]);
         let mut cache = QuotaCache::default();
@@ -651,7 +651,7 @@ mod tests {
                 plan: None,
                 limit_reached: false,
                 windows: vec![QuotaWindow {
-                    label: "5 giờ".into(),
+                    label: "5h".into(),
                     remaining_percent: 90.,
                     reset_at: Some(now),
                     disabled: false,
@@ -671,8 +671,8 @@ mod tests {
         assert!(rows[1].label.contains("5h 90%"));
         let sub = &rows[1].children;
         assert!(sub[0].label.contains("90%"));
-        assert!(sub[0].label.contains("đã kiểm tra"));
-        assert!(sub[0].label.contains("cũ"));
+        assert!(sub[0].label.contains("checked"));
+        assert!(sub[0].label.contains("stale"));
         assert_eq!(sub[0].action, Some(TrayAction::RefreshProviderQuota(pid)));
         assert!(sub[1].label.starts_with("● ") && sub[1].label.ends_with('…'));
         assert!(sub[2].label.starts_with("○ "));

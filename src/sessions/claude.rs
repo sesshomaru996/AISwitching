@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use super::{
     EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
     file_mtime_utc, json_str, open_shared_readonly, parse_rfc3339, read_head_and_tail,
@@ -126,7 +127,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                 let raw_text = extract_tool_result_text(&block["content"]);
                                 if !raw_text.is_empty() {
                                     let text = if is_err {
-                                        format!("[Lỗi] {raw_text}")
+                                        tr!("sessions.error", message = raw_text)
                                     } else {
                                         raw_text
                                     };
@@ -179,7 +180,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             }
                             "tool_use" => {
                                 let name =
-                                    json_str(&block["name"]).unwrap_or_else(|| "tool".into());
+                                    json_str(&block["name"]).unwrap_or_else(|| t("sessions.tool").into());
                                 let input_text = if block["input"].is_null() {
                                     String::new()
                                 } else {
@@ -209,7 +210,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                 }
             }
             "system" => {
-                let subtype = json_str(&v["subtype"]).unwrap_or_else(|| "system".into());
+                let subtype = json_str(&v["subtype"]).unwrap_or_else(|| t("sessions.system").into());
                 let content = json_str(&v["content"])
                     .or_else(|| json_str(&v["stopReason"]).map(|r| format!("{subtype}: {r}")))
                     .unwrap_or(subtype);
@@ -228,7 +229,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                     parsed.events.push(SessionEvent {
                         time: ts,
                         kind: EventKind::System,
-                        text: format!("Tóm tắt: {summary}"),
+                        text: tr!("sessions.summary", summary = summary),
                         tool_name: None,
                     });
                 }
@@ -314,7 +315,7 @@ pub fn scan_sessions(
         let title = reg
             .and_then(|r| r.name.clone())
             .or(parsed.title)
-            .unwrap_or_else(|| format!("Phiên Claude {}", truncate_text(&id, 12)));
+            .unwrap_or_else(|| tr!("sessions.fallback", tool = "Claude", id = truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
             pid: reg.map(|r| r.pid),
@@ -500,7 +501,7 @@ mod tests {
     fn parses_claude_fixture_skips_noise_and_tolerates_corrupt_lines() {
         let fixture_dir = Path::new("tests/fixtures/sessions/claude");
         let log_path = fixture_dir
-            .join("projects/D--Projects-demo-app/11111111-1111-4111-8111-111111111111.jsonl");
+            .join("projects/C--Projects-demo-app/11111111-1111-4111-8111-111111111111.jsonl");
         let mut bytes = std::fs::read(&log_path).unwrap();
         bytes.extend_from_slice(
             b"\n{broken json line\n{\"type\":\"api-request-blob\",\"payload\":\"HUGE_NOISE_SHOULD_SKIP\"}\n{\"type\":\"assistant\",",
@@ -511,7 +512,7 @@ mod tests {
             parsed.id.as_deref(),
             Some("11111111-1111-4111-8111-111111111111")
         );
-        assert_eq!(parsed.project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
+        assert_eq!(parsed.project_dir.as_deref(), Some("C:\\Projects\\demo-app"));
         assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(parsed.tokens.input_tokens, 1770);
         assert_eq!(parsed.tokens.output_tokens, 137);
@@ -537,7 +538,7 @@ mod tests {
 
         let tmp = TestDir::new();
         std::fs::create_dir_all(tmp.0.join("sessions")).unwrap();
-        std::fs::create_dir_all(tmp.0.join("projects/D--Projects-demo-app")).unwrap();
+        std::fs::create_dir_all(tmp.0.join("projects/C--Projects-demo-app")).unwrap();
         std::fs::copy(
             fixture_dir.join("sessions/12345.json"),
             tmp.0.join("sessions/12345.json"),
@@ -545,7 +546,7 @@ mod tests {
         .unwrap();
         std::fs::copy(
             &log_path,
-            tmp.0.join("projects/D--Projects-demo-app/11111111-1111-4111-8111-111111111111.jsonl"),
+            tmp.0.join("projects/C--Projects-demo-app/11111111-1111-4111-8111-111111111111.jsonl"),
         )
         .unwrap();
 
@@ -556,6 +557,6 @@ mod tests {
         let recent = file_mtime_utc(scanned[0].log_path.as_ref().unwrap()).unwrap();
         assert_eq!(scan_sessions(&tmp.0, &pid_map, true, recent)[0].status, SessionStatus::Idle);
         assert_eq!(scanned[0].title, "demo-app-inspection");
-        assert_eq!(scanned[0].project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
+        assert_eq!(scanned[0].project_dir.as_deref(), Some("C:\\Projects\\demo-app"));
     }
 }

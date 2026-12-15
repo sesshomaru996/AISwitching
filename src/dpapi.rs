@@ -39,7 +39,7 @@ fn transform(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
         }
     };
     if success == 0 {
-        return Err(anyhow!("DPAPI: {}", io::Error::last_os_error()));
+        return Err(anyhow!(tr!("dpapi.error", error = io::Error::last_os_error())));
     }
     let result = if output.cbData == 0 {
         Vec::new()

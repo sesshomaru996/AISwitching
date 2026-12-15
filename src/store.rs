@@ -45,14 +45,14 @@ pub const ALL_COLOR_TAGS: [ColorTag; 8] = [
 impl ColorTag {
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "Không nhãn",
-            Self::Blue => "Xanh dương",
-            Self::Green => "Xanh lá",
-            Self::Yellow => "Vàng",
-            Self::Orange => "Cam",
-            Self::Red => "Đỏ",
-            Self::Purple => "Tím",
-            Self::Gray => "Xám",
+            Self::None => crate::i18n::t("store.none"),
+            Self::Blue => crate::i18n::t("store.blue"),
+            Self::Green => crate::i18n::t("store.green"),
+            Self::Yellow => crate::i18n::t("store.yellow"),
+            Self::Orange => crate::i18n::t("store.orange"),
+            Self::Red => crate::i18n::t("store.red"),
+            Self::Purple => crate::i18n::t("store.purple"),
+            Self::Gray => crate::i18n::t("store.gray"),
         }
     }
 
@@ -101,7 +101,7 @@ impl Profile {
         let known = [self.info.email.as_deref(), self.label.as_deref(), Some(&self.name)]
             .into_iter().flatten().find_map(agy::email_in);
         self.info.email = agy::resolve_email(&serde_json::Value::Null, source, known);
-        self.label = Some(self.info.email.clone().unwrap_or_else(|| agy::UNKNOWN.into()));
+        self.label = Some(self.info.email.clone().unwrap_or_else(|| agy::unknown_label().into()));
     }
 }
 
@@ -131,10 +131,10 @@ impl ProfileSort {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Mặc định",
-            Self::LastUsedDesc => "Dùng gần nhất",
-            Self::QuotaRemainingDesc => "Quota còn nhiều",
-            Self::NameAsc => "Tên A–Z",
+            Self::Default => crate::i18n::t("store.default"),
+            Self::LastUsedDesc => crate::i18n::t("store.recent"),
+            Self::QuotaRemainingDesc => crate::i18n::t("store.quota"),
+            Self::NameAsc => crate::i18n::t("store.name"),
         }
     }
 }
@@ -173,7 +173,7 @@ pub struct Vault {
 impl Vault {
     pub fn load(root: PathBuf) -> Result<Self> {
         let index = fsutil::read(&root.join("profiles.json"))?
-            .map(|bytes| serde_json::from_slice(&bytes).context("profiles.json không hợp lệ"))
+            .map(|bytes| serde_json::from_slice(&bytes).context(crate::i18n::t("store.invalid")))
             .transpose()?.unwrap_or_default();
         let mut vault = Self { root, index };
         // In-memory migration; the next transaction persists it with the usual backup.
@@ -229,7 +229,7 @@ impl Vault {
     }
 
     fn profile(&self, id: Uuid) -> Result<&Profile> {
-        self.profiles().iter().find(|profile| profile.id == id).context("Không tìm thấy hồ sơ")
+        self.profiles().iter().find(|profile| profile.id == id).context(crate::i18n::t("store.missing"))
     }
 
     fn snapshot_path(&self, id: Uuid) -> PathBuf {
@@ -237,8 +237,8 @@ impl Vault {
     }
 
     pub fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
-        let sealed = fs::read(self.snapshot_path(id)).context("Không đọc được snapshot")?;
-        serde_json::from_slice(&dpapi::open(&sealed)?).context("Snapshot không hợp lệ")
+        let sealed = fs::read(self.snapshot_path(id)).context(crate::i18n::t("store.read"))?;
+        serde_json::from_slice(&dpapi::open(&sealed)?).context(crate::i18n::t("store.snapshot"))
     }
 
     pub fn duplicate(&self, provider: &dyn Provider, live: &Snapshot) -> Result<Option<Uuid>> {
@@ -274,7 +274,7 @@ impl Vault {
         let mut saved_name = name.clone();
         let id = if let Some(id) = id {
             let profile = next.profiles.iter_mut().find(|p| p.id == id && p.provider == provider.id())
-                .context("Không tìm thấy hồ sơ của công cụ này")?;
+                .context(crate::i18n::t("store.tool_missing"))?;
             profile.name = name;
             profile.updated_at = now;
             profile.label = identity.label;
@@ -309,7 +309,7 @@ impl Vault {
         let saved_identity = provider.identity(&saved);
         let live_identity = provider.identity(&live);
         if let (Some(saved), Some(live)) = (saved_identity.key, live_identity.key) {
-            ensure!(saved == live, "Tài khoản hiện tại khác hồ sơ đã chọn");
+            ensure!(saved == live, crate::i18n::t("store.account"));
         }
         let name = self.profile(id)?.name.clone();
         self.save(provider, Some(id), &name, live)?;
@@ -324,7 +324,7 @@ impl Vault {
         color_tag: ColorTag,
     ) -> Result<()> {
         let mut next = self.index.clone();
-        let profile = next.profiles.iter_mut().find(|p| p.id == id).context("Không tìm thấy hồ sơ")?;
+        let profile = next.profiles.iter_mut().find(|p| p.id == id).context(crate::i18n::t("store.missing"))?;
         profile.name = clean_name(name)?;
         profile.note = clean_note(note);
         profile.color_tag = color_tag;
@@ -359,8 +359,7 @@ impl Vault {
         for (incoming_profile, snapshot) in entries {
             ensure!(
                 snapshot_matches_provider(incoming_profile.provider, &snapshot),
-                "Snapshot không khớp công cụ của hồ sơ \"{}\"",
-                incoming_profile.name
+                tr!("store.mismatch", name = incoming_profile.name)
             );
             let name = clean_name(&incoming_profile.name)?;
             let note = clean_note(incoming_profile.note);
@@ -392,7 +391,7 @@ impl Vault {
                     .profiles
                     .iter_mut()
                     .find(|p| p.id == existing_id)
-                    .context("Hồ sơ trùng không tồn tại")?;
+                    .context(crate::i18n::t("store.duplicate"))?;
                 target.name = name;
                 target.label = identity.label;
                 target.plan = identity.plan;
@@ -457,7 +456,7 @@ impl Vault {
     }
 
     pub fn switch(&mut self, provider: &dyn Provider, id: Uuid) -> Result<()> {
-        ensure!(self.profile(id)?.provider == provider.id(), "Hồ sơ không thuộc công cụ này");
+        ensure!(self.profile(id)?.provider == provider.id(), crate::i18n::t("store.tool"));
         let mut next = self.index.clone();
         let mut tx = Transaction::default();
         let mut destination = self.snapshot(id)?;
@@ -469,7 +468,7 @@ impl Vault {
                 if identity.key.is_some() && identity.key == live_identity.key {
                     self.stage_snapshot(&mut tx, active, &live)?;
                     let current = next.profiles.iter_mut().find(|p| p.id == active)
-                        .context("Hồ sơ đang dùng không tồn tại")?;
+                        .context(crate::i18n::t("store.active"))?;
                     current.updated_at = Utc::now();
                     current.label = live_identity.label;
                     current.plan = live_identity.plan;
@@ -490,7 +489,7 @@ impl Vault {
         provider.apply(&destination, &mut tx)?;
         let now = Utc::now();
         let target_profile = next.profiles.iter_mut().find(|p| p.id == id)
-            .ok_or_else(|| anyhow!("Không tìm thấy hồ sơ đích"))?;
+            .ok_or_else(|| anyhow!(crate::i18n::t("store.target")))?;
         target_profile.last_used = Some(now);
         let target_name = target_profile.name.clone();
         next.active.insert(provider.id(), id);
@@ -541,7 +540,7 @@ pub fn write_window_size(root: &Path, size: [f32; 2]) -> Result<()> {
 
 fn clean_name(name: &str) -> Result<String> {
     let name = name.trim();
-    ensure!(!name.is_empty(), "Tên hồ sơ không được để trống");
+    ensure!(!name.is_empty(), crate::i18n::t("store.empty"));
     Ok(name.to_owned())
 }
 
@@ -743,11 +742,11 @@ mod tests {
         // Save A and B
         std::fs::write(codex_dir.0.join("auth.json"), &auth_a_v1).unwrap();
         let live_a = codex.capture().unwrap();
-        let id_a = vault.save(&codex, None, "Tài khoản A", live_a).unwrap();
+        let id_a = vault.save(&codex, None, "Account A", live_a).unwrap();
 
         std::fs::write(codex_dir.0.join("auth.json"), &auth_b).unwrap();
         let live_b = codex.capture().unwrap();
-        let id_b = vault.save(&codex, None, "Tài khoản B", live_b).unwrap();
+        let id_b = vault.save(&codex, None, "Account B", live_b).unwrap();
 
         // Duplicate detection finds B
         let dup = vault.duplicate(&codex, &codex.capture().unwrap()).unwrap();
@@ -769,7 +768,7 @@ mod tests {
         // Perform 12 renames to ensure backups are pruned to at most 10
         for i in 0..12 {
             vault
-                .update_metadata(id_b, &format!("Hồ sơ B {i}"), None, ColorTag::None)
+                .update_metadata(id_b, &format!("Profile B {i}"), None, ColorTag::None)
                 .unwrap();
         }
         let backup_entries = fs::read_dir(vault.backup_root().join("codex"))
@@ -855,7 +854,7 @@ mod tests {
             .update_metadata(
                 legacy_id,
                 "Work Primary",
-                Some("  Dùng cho dự án chính  ".into()),
+                Some("  Main project  ".into()),
                 ColorTag::Green,
             )
             .unwrap();
@@ -863,7 +862,7 @@ mod tests {
         assert_eq!(reloaded.profiles()[0].name, "Work Primary");
         assert_eq!(
             reloaded.profiles()[0].note.as_deref(),
-            Some("Dùng cho dự án chính")
+            Some("Main project")
         );
         assert_eq!(reloaded.profiles()[0].color_tag, ColorTag::Green);
         let _ = codex;
@@ -880,7 +879,7 @@ mod tests {
             label: Some("alpha@example.com".into()),
             plan: Some("plus".into()),
             info: ProfileInfo::default(),
-            note: Some("Tài khoản dự phòng".into()),
+            note: Some("Backup account".into()),
             color_tag: ColorTag::Blue,
             created_at: now,
             updated_at: now,
@@ -890,7 +889,7 @@ mod tests {
         p2.id = Uuid::new_v4();
         p2.name = "Beta".into();
         p2.label = Some("beta@example.com".into());
-        p2.note = Some("Công việc".into());
+        p2.note = Some("Work".into());
         p2.color_tag = ColorTag::Green;
         p2.last_used = Some(now - chrono::Duration::hours(1));
 
@@ -909,7 +908,7 @@ mod tests {
             QuotaReport::now(QuotaState::Ok {
                 plan: None,
                 windows: vec![QuotaWindow {
-                    label: "5 giờ".into(),
+                    label: crate::i18n::t("quota.claude.five_hours").into(),
                     remaining_percent: 85.0,
                     reset_at: None,
                     disabled: false,
@@ -922,7 +921,7 @@ mod tests {
             QuotaReport::now(QuotaState::Ok {
                 plan: None,
                 windows: vec![QuotaWindow {
-                    label: "5 giờ".into(),
+                    label: crate::i18n::t("quota.claude.five_hours").into(),
                     remaining_percent: 25.0,
                     reset_at: None,
                     disabled: false,
@@ -934,7 +933,7 @@ mod tests {
         let filtered = filter_and_sort_profiles(
             &profiles,
             &ProfileFilter {
-                query: "dự phòng".into(),
+                query: "backup".into(),
                 color_tag: Some(ColorTag::Blue),
                 sort: ProfileSort::Default,
             },
@@ -979,10 +978,10 @@ mod tests {
 
         let mut vault = Vault::load(vault_dir.0.clone()).unwrap();
         std::fs::write(codex_dir.0.join("auth.json"), &auth_a).unwrap();
-        let id_a = vault.save(&codex, None, "Tài khoản A", codex.capture().unwrap()).unwrap();
+        let id_a = vault.save(&codex, None, "Account A", codex.capture().unwrap()).unwrap();
 
         std::fs::write(codex_dir.0.join("auth.json"), &auth_b).unwrap();
-        let id_b = vault.save(&codex, None, "Tài khoản B", codex.capture().unwrap()).unwrap();
+        let id_b = vault.save(&codex, None, "Account B", codex.capture().unwrap()).unwrap();
 
         vault.switch(&codex, id_a).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1005,13 +1004,13 @@ mod tests {
                 provider: ProviderId::Codex,
                 profile_id: id_a,
                 from: t1,
-                profile_name: Some("Tài khoản A".into()),
+                profile_name: Some("Account A".into()),
             },
             SwitchHistoryEntry {
                 provider: ProviderId::Codex,
                 profile_id: id_b,
                 from: t2,
-                profile_name: Some("Tài khoản B".into()),
+                profile_name: Some("Account B".into()),
             },
         ];
 
@@ -1027,7 +1026,7 @@ mod tests {
                 reloaded.profiles(),
             )
             .as_deref(),
-            Some("Tài khoản A")
+            Some("Account A")
         );
         assert_eq!(
             resolve_account_for_time(
@@ -1037,12 +1036,12 @@ mod tests {
                 reloaded.profiles(),
             )
             .as_deref(),
-            Some("Tài khoản B")
+            Some("Account B")
         );
 
         // Renaming B reflects in resolved account; deleting A falls back to recorded profile_name
         let mut mut_vault = reloaded;
-        mut_vault.update_metadata(id_b, "B Đổi Tên", None, ColorTag::None).unwrap();
+        mut_vault.update_metadata(id_b, "B Renamed", None, ColorTag::None).unwrap();
         mut_vault.delete(id_a).unwrap();
 
         assert_eq!(
@@ -1053,7 +1052,7 @@ mod tests {
                 mut_vault.profiles(),
             )
             .as_deref(),
-            Some("B Đổi Tên")
+            Some("B Renamed")
         );
         assert_eq!(
             resolve_account_for_time(
@@ -1063,7 +1062,7 @@ mod tests {
                 mut_vault.profiles(),
             )
             .as_deref(),
-            Some("Tài khoản A")
+            Some("Account A")
         );
     }
 
@@ -1076,7 +1075,7 @@ mod tests {
         vault.save(&agy, None, "dev@example.org", snap).unwrap();
         let path = root.0.join("profiles.json");
         let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        old["profiles"][0]["label"] = "Google account (chưa rõ email)".into();
+        old["profiles"][0]["label"] = crate::i18n::t("providers.agy.unknown").into();
         old["profiles"][0]["info"]["email"] = serde_json::Value::Null;
         fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
         let mut loaded = Vault::load(root.0.clone()).unwrap();
@@ -1086,7 +1085,7 @@ mod tests {
         assert_eq!(p.display_name(), "dev@example.org");
         let same = Snapshot::Agy { primary: b"{}".to_vec(), unified: None };
         let other = Snapshot::Agy { primary: br#"{"token":{"refresh_token":"other"}}"#.to_vec(), unified: None };
-        assert_eq!(loaded.agy_label(&same, Some(agy::UNKNOWN.into())).as_deref(), Some("dev@example.org"));
+        assert_eq!(loaded.agy_label(&same, Some(agy::unknown_label().into())).as_deref(), Some("dev@example.org"));
         assert_eq!(loaded.agy_label(&other, None), None);
     }
 }

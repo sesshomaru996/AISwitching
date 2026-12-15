@@ -5,7 +5,9 @@ use serde_json::Value;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime};
 use std::{path::PathBuf, io::{Read, Seek, SeekFrom}};
 
-pub const UNKNOWN: &str = "Google account (chưa rõ email)";
+pub fn unknown_label() -> &'static str {
+    crate::i18n::t("providers.agy.unknown")
+}
 
 pub fn email_in(text: &str) -> Option<&str> {
     let mut emails = text.split(|c: char| !c.is_ascii_alphanumeric() && !".+-_@%".contains(c))
@@ -80,7 +82,7 @@ impl<C: Credentials> Agy<C> {
         &'a self, tx: &mut Transaction<'a>, (target, user): (&'static str, &'static str),
         old: Option<Vec<u8>>, new: Vec<u8>,
     ) -> Result<()> {
-        ensure!(new.len() <= MAX_BLOB, "Credential agy vượt quá 2560 byte");
+        ensure!(new.len() <= MAX_BLOB, crate::i18n::t("providers.agy.size"));
         tx.original("credential", target.into(), old.clone());
         if old.as_deref() == Some(&new) {
             return Ok(());
@@ -88,7 +90,7 @@ impl<C: Credentials> Agy<C> {
         let before = old.clone();
         tx.step(
             move || {
-                ensure!(self.credentials.read(target)? == before, "Đăng nhập agy vừa thay đổi; hãy thử lại");
+                ensure!(self.credentials.read(target)? == before, crate::i18n::t("providers.agy.changed"));
                 self.credentials.write(target, user, &new)
             },
             move || match old {
@@ -115,7 +117,7 @@ impl<C: Credentials> Provider for Agy<C> {
     }
 
     fn apply<'a>(&'a self, snapshot: &Snapshot, tx: &mut Transaction<'a>) -> Result<()> {
-        let Snapshot::Agy { primary, unified } = snapshot else { bail!("Snapshot không phải của agy") };
+        let Snapshot::Agy { primary, unified } = snapshot else { bail!(crate::i18n::t("providers.agy.mismatch")) };
         let raw = payload(primary)?;
         let main = parse(&raw)?;
         validate(&main)?;
@@ -132,11 +134,11 @@ impl<C: Credentials> Provider for Agy<C> {
                 let source = source.as_ref()
                     .filter(|value| validate(value).is_ok())
                     .unwrap_or(&main);
-                let target = data["token"].as_object_mut().context("Thiếu token trong phiên unified agy")?;
+                let target = data["token"].as_object_mut().context(crate::i18n::t("providers.agy.token"))?;
                 for key in TOKEN_KEYS {
                     target.insert(key.into(), source["token"][key].clone());
                 }
-                let data = data.as_object_mut().context("Phiên unified agy không hợp lệ")?;
+                let data = data.as_object_mut().context(crate::i18n::t("providers.agy.invalid"))?;
                 if let Some(id) = source.get("id_token").filter(|value| token(value).is_some()) {
                     data.insert("id_token".into(), id.clone());
                 } else {
@@ -158,22 +160,22 @@ impl<C: Credentials> Provider for Agy<C> {
         let key = token(&claims["sub"]).or_else(|| token(&claims["email"])).map(str::to_lowercase);
         let email = resolve_email(&value, token(&value["email"]), None)
             .or_else(|| self.local_email(&value));
-        Identity { label: Some(email.unwrap_or_else(|| UNKNOWN.into())), key, plan: None }
+        Identity { label: Some(email.unwrap_or_else(|| unknown_label().into())), key, plan: None }
     }
 }
 
 fn payload(bytes: &[u8]) -> Result<Vec<u8>> {
     let bytes = if let Some(encoded) = bytes.strip_prefix(b"go-keyring-base64:") {
-        decode_base64(std::str::from_utf8(encoded).context("Credential agy không phải UTF-8")?, false)?
+        decode_base64(std::str::from_utf8(encoded).context(crate::i18n::t("providers.agy.encoding"))?, false)?
     } else {
         bytes.to_vec()
     };
-    ensure!(parse(&bytes)?.is_object(), "Credential agy phải là JSON object");
+    ensure!(parse(&bytes)?.is_object(), crate::i18n::t("providers.agy.object"));
     Ok(bytes)
 }
 
 fn validate(value: &Value) -> Result<()> {
-    ensure!(TOKEN_KEYS.iter().all(|key| token(&value["token"][key]).is_some()), "Thiếu trường token trong credential agy");
+    ensure!(TOKEN_KEYS.iter().all(|key| token(&value["token"][key]).is_some()), crate::i18n::t("providers.agy.fields"));
     Ok(())
 }
 
@@ -223,7 +225,7 @@ mod tests {
         assert_eq!(updated["token"]["refresh_token"], "r");
 
         let id = agy.identity(&Snapshot::Agy { primary: FIXTURE.to_vec(), unified: None });
-        assert_eq!(id.label.as_deref(), Some("Google account (chưa rõ email)"));
+        assert_eq!(id.label.as_deref(), Some(crate::i18n::t("providers.agy.unknown")));
     }
 
     #[test]
@@ -241,7 +243,7 @@ mod tests {
         fs::write(&log, line).unwrap();
         fs::File::options().write(true).open(&log).unwrap()
             .set_modified((now + chrono::Duration::seconds(2)).into()).unwrap();
-        for (refresh, expected) in [("other", UNKNOWN), ("r", "dev@example.org")] {
+        for (refresh, expected) in [("other", unknown_label()), ("r", "dev@example.org")] {
             fs::write(&mirror, serde_json::json!({"token":{"refresh_token":refresh}}).to_string()).unwrap();
             fs::File::options().write(true).open(&mirror).unwrap()
                 .set_modified((now - chrono::Duration::seconds(2)).into()).unwrap();

@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use crate::providers::ProviderId;
 use std::{
     collections::HashMap,
@@ -266,13 +267,13 @@ fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
         .stderr(Stdio::null())
         .spawn()
     else {
-        anyhow::bail!("Không đọc được danh sách tiến trình");
+        anyhow::bail!(t("sessions.process_list"));
     };
 
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        anyhow::bail!("Không đọc được danh sách tiến trình");
+        anyhow::bail!(t("sessions.process_list"));
     };
 
     let reader = std::thread::spawn(move || {
@@ -290,12 +291,12 @@ fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("Không đọc được danh sách tiến trình");
+                anyhow::bail!(t("sessions.process_list"));
             }
         }
     }
 
-    let output = reader.join().map_err(|_| anyhow::anyhow!("Không đọc được lệnh"))??;
+    let output = reader.join().map_err(|_| anyhow::anyhow!(t("sessions.command")))??;
     Ok(parse_powershell_pid_cmdlines(&output))
 }
 

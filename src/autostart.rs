@@ -31,7 +31,7 @@ impl WindowsRunRegistry {
         let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut hkey) };
         if status != ERROR_SUCCESS {
             return Err(anyhow!(
-                "Không mở được Registry Run (mã lỗi Win32: {status})"
+                tr!("autostart.open", code=status)
             ));
         }
         Ok(hkey)
@@ -63,7 +63,7 @@ impl StartupRegistry for WindowsRunRegistry {
         }
         if first != ERROR_SUCCESS && first != ERROR_MORE_DATA {
             unsafe { RegCloseKey(hkey) };
-            return Err(anyhow!("Không đọc được Registry Run (mã lỗi Win32: {first})"));
+            return Err(anyhow!(tr!("autostart.read", code=first)));
         }
         if bytes_len == 0 {
             unsafe { RegCloseKey(hkey) };
@@ -82,7 +82,7 @@ impl StartupRegistry for WindowsRunRegistry {
         };
         unsafe { RegCloseKey(hkey) };
         if second != ERROR_SUCCESS {
-            return Err(anyhow!("Không đọc được giá trị Registry Run (mã lỗi Win32: {second})"));
+            return Err(anyhow!(tr!("autostart.value", code=second)));
         }
         let u16_count = (bytes_len as usize) / 2;
         let mut u16s = Vec::with_capacity(u16_count);
@@ -115,7 +115,7 @@ impl StartupRegistry for WindowsRunRegistry {
         unsafe { RegCloseKey(hkey) };
         if status != ERROR_SUCCESS {
             return Err(anyhow!(
-                "Không ghi được mục khởi động cùng Windows (mã lỗi Win32: {status})"
+                tr!("autostart.write", code=status)
             ));
         }
         Ok(())
@@ -131,7 +131,7 @@ impl StartupRegistry for WindowsRunRegistry {
         unsafe { RegCloseKey(hkey) };
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
             return Err(anyhow!(
-                "Không xoá được mục khởi động cùng Windows (mã lỗi Win32: {status})"
+                tr!("autostart.delete", code=status)
             ));
         }
         Ok(())
@@ -160,7 +160,7 @@ pub fn sync_startup_entry(
 
 pub fn apply_windows_startup(enabled: bool) -> Result<()> {
     let exe_path = std::env::current_exe()
-        .map_err(|e| anyhow!("Không xác định được đường dẫn aiswitching.exe: {e}"))?;
+        .map_err(|e| anyhow!(tr!("autostart.path", error=e)))?;
     sync_startup_entry(&WindowsRunRegistry, enabled, &exe_path)
 }
 

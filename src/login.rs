@@ -366,18 +366,18 @@ impl LoginSession {
         let env = CliSearchEnv::from_system();
         let cli_path = match provider {
             ProviderId::Codex => find_codex_cli(&env).ok_or_else(|| {
-                anyhow!("Không tìm thấy `codex` trên máy (PATH, %LOCALAPPDATA%\\OpenAI\\Codex\\bin, %APPDATA%\\npm).")
+                anyhow!(crate::i18n::t("login.codex_missing"))
             })?,
             ProviderId::Claude => find_claude_cli(&env).ok_or_else(|| {
-                anyhow!("Không tìm thấy `claude` trên máy (PATH, %USERPROFILE%\\.local\\bin, %APPDATA%\\npm).")
+                anyhow!(crate::i18n::t("login.claude_missing"))
             })?,
             ProviderId::Agy => {
-                anyhow::bail!("agy dùng đăng nhập trực tiếp trong CLI rồi bấm Lưu tài khoản hiện tại");
+                anyhow::bail!(crate::i18n::t("login.agy"));
             }
         };
 
         let temp_dir = env::temp_dir().join(format!("aiswitching-login-{}", Uuid::new_v4()));
-        fs::create_dir_all(&temp_dir).context("Không tạo được thư mục tạm đăng nhập")?;
+        fs::create_dir_all(&temp_dir).context(crate::i18n::t("login.temp"))?;
 
         let initial_spec = build_isolated_login_spec(mode, &cli_path, &temp_dir);
         for (path, bytes) in &initial_spec.pre_files {
@@ -386,16 +386,16 @@ impl LoginSession {
 
         let initial_phase = match mode {
             LoginMode::CodexBrowser => {
-                "Đang mở trình duyệt qua `codex login` (thư mục tạm)..."
+                crate::i18n::t("login.browser")
             }
             LoginMode::CodexDeviceAuth => {
-                "Đang lấy mã thiết bị qua `codex login --device-auth`..."
+                crate::i18n::t("login.device")
             }
             LoginMode::ClaudeAuthLogin => {
-                "Đang chạy `claude auth login` trong thư mục tạm..."
+                crate::i18n::t("login.claude")
             }
             LoginMode::ClaudeInteractiveFallback => {
-                "Đang chạy `claude` trong cửa sổ riêng — hãy gõ /login..."
+                crate::i18n::t("login.interactive")
             }
         }
         .to_owned();
@@ -425,7 +425,7 @@ impl LoginSession {
                     ctx,
                 );
             })
-            .context("Không thể khởi chạy luồng đăng nhập")?;
+            .context(crate::i18n::t("login.thread"))?;
 
         Ok(Self { state, cancel })
     }
@@ -457,7 +457,7 @@ fn run_login_worker(
         Ok(c) => c,
         Err(err) => {
             *state.lock().unwrap() =
-                LoginState::Failed(format!("Không chạy được CLI đăng nhập: {err:#}"));
+                LoginState::Failed(tr!("login.start", err = format!("{err:#}")));
             ctx.request_repaint();
             return;
         }
@@ -476,7 +476,7 @@ fn run_login_worker(
         if started_at.elapsed() >= LOGIN_TIMEOUT {
             kill_child_tree(&mut child);
             *state.lock().unwrap() =
-                LoginState::Failed("Hết thời gian chờ đăng nhập (10 phút).".into());
+                LoginState::Failed(crate::i18n::t("login.timeout").into());
             ctx.request_repaint();
             return;
         }
@@ -486,7 +486,7 @@ fn run_login_worker(
             Err(err) => {
                 kill_child_tree(&mut child);
                 *state.lock().unwrap() =
-                    LoginState::Failed(format!("Lỗi theo dõi tiến trình đăng nhập: {err}"));
+                    LoginState::Failed(tr!("login.monitor", err = err));
                 ctx.request_repaint();
                 return;
             }
@@ -513,9 +513,7 @@ fn run_login_worker(
             }
             Ok(None) => {}
             Err(err) if exited => {
-                *state.lock().unwrap() = LoginState::Failed(format!(
-                    "Đăng nhập xong nhưng không đọc được dữ liệu xác thực: {err:#}"
-                ));
+                *state.lock().unwrap() = LoginState::Failed(tr!("login.read", err = format!("{err:#}")));
                 ctx.request_repaint();
                 return;
             }
@@ -547,7 +545,7 @@ fn run_login_worker(
                                 ..
                             } = &mut *guard
                             {
-                                *phase = "Lệnh `claude auth login` không được hỗ trợ — đã mở cửa sổ Claude riêng trong thư mục tạm. Hãy gõ /login rồi hoàn tất đăng nhập.".into();
+                                *phase = crate::i18n::t("login.fallback").into();
                                 *interactive_fallback = true;
                             }
                         }
@@ -556,9 +554,7 @@ fn run_login_worker(
                         continue;
                     }
                     Err(err) => {
-                        *state.lock().unwrap() = LoginState::Failed(format!(
-                            "Không mở được cửa sổ `claude` dự phòng: {err:#}"
-                        ));
+                        *state.lock().unwrap() = LoginState::Failed(tr!("login.fallback_error", err = format!("{err:#}")));
                         ctx.request_repaint();
                         return;
                     }
@@ -573,11 +569,9 @@ fn run_login_worker(
                 .unwrap_or_default();
             let code_label = status
                 .code()
-                .map(|c| format!("mã {c}"))
-                .unwrap_or_else(|| "không rõ mã thoát".into());
-            *state.lock().unwrap() = LoginState::Failed(format!(
-                "Tiến trình đăng nhập kết thúc ({code_label}) nhưng chưa có thông tin đăng nhập.{detail}"
-            ));
+                .map(|c| tr!("login.code", c = c))
+                .unwrap_or_else(|| crate::i18n::t("login.unknown_code").into());
+            *state.lock().unwrap() = LoginState::Failed(tr!("login.incomplete", code_label = code_label, detail = detail));
             ctx.request_repaint();
             return;
         }
@@ -608,7 +602,7 @@ fn spawn_spec(spec: &IsolatedLoginSpec) -> Result<Child> {
     }
 
     cmd.spawn()
-        .with_context(|| format!("Không khởi chạy được {}", spec.program.display()))
+        .with_context(|| tr!("login.launch", program = spec.program.display()))
 }
 
 fn attach_pipe_readers(child: &mut Child, state: &Arc<Mutex<LoginState>>, ctx: &egui::Context) {

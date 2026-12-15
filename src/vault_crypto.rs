@@ -130,11 +130,11 @@ pub(crate) fn encrypt_bundle_with_iterations(
 ) -> Result<Vec<u8>> {
     ensure!(
         passphrase.chars().count() >= MIN_PASSPHRASE_LEN,
-        "Mật khẩu mã hoá phải có ít nhất {MIN_PASSPHRASE_LEN} ký tự"
+        tr!("vault_crypto.length", minimum = MIN_PASSPHRASE_LEN)
     );
     ensure!(
         (1_000..=2_000_000).contains(&iterations),
-        "Số vòng lặp KDF không hợp lệ"
+        crate::i18n::t("vault_crypto.iterations")
     );
 
     let mut salt = [0u8; 16];
@@ -146,7 +146,7 @@ pub(crate) fn encrypt_bundle_with_iterations(
     pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, iterations, &mut *key);
 
     let plaintext = Zeroizing::new(serde_json::to_vec(bundle)?);
-    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| anyhow!("Khởi tạo AES-GCM thất bại"))?;
+    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| anyhow!(crate::i18n::t("vault_crypto.init")))?;
     let aad = envelope_aad(iterations);
     let ciphertext = cipher
         .encrypt(
@@ -156,7 +156,7 @@ pub(crate) fn encrypt_bundle_with_iterations(
                 aad: aad.as_bytes(),
             },
         )
-        .map_err(|_| anyhow!("Mã hoá kho thất bại"))?;
+        .map_err(|_| anyhow!(crate::i18n::t("vault_crypto.encrypt")))?;
 
     let envelope = EncryptedVaultEnvelope {
         magic: EXPORT_MAGIC.to_owned(),
@@ -172,39 +172,38 @@ pub(crate) fn encrypt_bundle_with_iterations(
 }
 
 pub fn decrypt_bundle(bytes: &[u8], passphrase: &str) -> Result<VaultExportBundle> {
-    ensure!(!passphrase.is_empty(), "Vui lòng nhập mật khẩu giải mã");
+    ensure!(!passphrase.is_empty(), crate::i18n::t("vault_crypto.required"));
     let envelope: EncryptedVaultEnvelope =
-        serde_json::from_slice(bytes).context("Tệp không đúng định dạng kho AISwitching")?;
+        serde_json::from_slice(bytes).context(crate::i18n::t("vault_crypto.format"))?;
     ensure!(
         envelope.magic == EXPORT_MAGIC,
-        "Tệp không phải bản xuất kho AISwitching"
+        crate::i18n::t("vault_crypto.export")
     );
     ensure!(
         envelope.version == EXPORT_VERSION,
-        "Phiên bản tệp xuất không được hỗ trợ: {}",
-        envelope.version
+        tr!("vault_crypto.version", version = envelope.version)
     );
     ensure!(
         envelope.kdf == "pbkdf2-hmac-sha256" && envelope.cipher == "aes-256-gcm",
-        "Thuật toán mã hoá không được hỗ trợ"
+        crate::i18n::t("vault_crypto.algorithm")
     );
     ensure!(
         (1_000..=2_000_000).contains(&envelope.iterations),
-        "Số vòng lặp KDF trong tệp không hợp lệ"
+        crate::i18n::t("vault_crypto.kdf")
     );
 
-    let salt = decode_base64(&envelope.salt_b64, false).context("Salt base64 không hợp lệ")?;
+    let salt = decode_base64(&envelope.salt_b64, false).context(crate::i18n::t("vault_crypto.salt"))?;
     let nonce_bytes =
-        decode_base64(&envelope.nonce_b64, false).context("Nonce base64 không hợp lệ")?;
+        decode_base64(&envelope.nonce_b64, false).context(crate::i18n::t("vault_crypto.nonce"))?;
     let ciphertext =
-        decode_base64(&envelope.ciphertext_b64, false).context("Ciphertext base64 không hợp lệ")?;
-    ensure!(salt.len() == 16, "Độ dài salt không hợp lệ");
-    ensure!(nonce_bytes.len() == 12, "Độ dài nonce không hợp lệ");
+        decode_base64(&envelope.ciphertext_b64, false).context(crate::i18n::t("vault_crypto.ciphertext"))?;
+    ensure!(salt.len() == 16, crate::i18n::t("vault_crypto.salt_length"));
+    ensure!(nonce_bytes.len() == 12, crate::i18n::t("vault_crypto.nonce_length"));
 
     let mut key = Zeroizing::new([0u8; 32]);
     pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, envelope.iterations, &mut *key);
 
-    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| anyhow!("Khởi tạo AES-GCM thất bại"))?;
+    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| anyhow!(crate::i18n::t("vault_crypto.init")))?;
     let aad = envelope_aad(envelope.iterations);
     let plaintext = Zeroizing::new(
         cipher
@@ -215,14 +214,14 @@ pub fn decrypt_bundle(bytes: &[u8], passphrase: &str) -> Result<VaultExportBundl
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| anyhow!("Sai mật khẩu hoặc tệp đã bị hỏng/chỉnh sửa"))?,
+            .map_err(|_| anyhow!(crate::i18n::t("vault_crypto.incorrect")))?,
     );
 
     let bundle: VaultExportBundle =
-        serde_json::from_slice(&plaintext).context("Nội dung kho giải mã không hợp lệ")?;
+        serde_json::from_slice(&plaintext).context(crate::i18n::t("vault_crypto.contents"))?;
     ensure!(
         bundle.version == EXPORT_VERSION,
-        "Phiên bản dữ liệu kho không được hỗ trợ"
+        crate::i18n::t("vault_crypto.data_version")
     );
     Ok(bundle)
 }
@@ -232,7 +231,7 @@ pub fn export_vault_to_file(vault: &Vault, path: &Path, passphrase: &str) -> Res
     for profile in vault.profiles() {
         let snapshot = vault
             .snapshot(profile.id)
-            .with_context(|| format!("Không đọc được snapshot của \"{}\"", profile.name))?;
+            .with_context(|| tr!("vault_crypto.snapshot", name = profile.name))?;
         entries.push(ExportEntry {
             profile: profile.clone(),
             snapshot,
@@ -255,7 +254,7 @@ pub fn import_vault_from_file(
     passphrase: &str,
     overwrite_duplicates: bool,
 ) -> Result<ImportSummary> {
-    let bytes = fs::read(path).context("Không đọc được tệp nhập kho")?;
+    let bytes = fs::read(path).context(crate::i18n::t("vault_crypto.read"))?;
     let bundle = decrypt_bundle(&bytes, passphrase)?;
     let pairs: Vec<(Profile, Snapshot)> = bundle
         .entries
@@ -274,14 +273,18 @@ pub fn pick_import_file_path(owner_hwnd: isize) -> Option<PathBuf> {
 }
 
 fn open_file_dialog(owner_hwnd: isize, save: bool) -> Option<PathBuf> {
-    let mut filter: Vec<u16> = "AISwitching Vault (*.aiswitch)\0*.aiswitch\0Tất cả tệp (*.*)\0*.*\0\0"
+    let mut filter: Vec<u16> = format!(
+        "{} (*.aiswitch)\0*.aiswitch\0{} (*.*)\0*.*\0\0",
+        crate::i18n::t("vault_crypto.vault"),
+        crate::i18n::t("vault_crypto.all_files"),
+    )
         .encode_utf16()
         .collect();
     let mut def_ext: Vec<u16> = "aiswitch".encode_utf16().collect();
     let mut title: Vec<u16> = if save {
-        "Chọn nơi lưu kho mã hoá"
+        crate::i18n::t("vault_crypto.save")
     } else {
-        "Chọn tệp kho mã hoá để nhập"
+        crate::i18n::t("vault_crypto.open")
     }
     .encode_utf16()
     .collect();
@@ -371,7 +374,7 @@ mod tests {
             .save(&codex, None, "Alice Work", snap_a.clone())
             .unwrap();
         src_vault
-            .update_metadata(id_a, "Alice Work", Some("Ghi chú bí mật".into()), ColorTag::Purple)
+            .update_metadata(id_a, "Alice Work", Some("Private note".into()), ColorTag::Purple)
             .unwrap();
 
         // Short passphrase rejected
@@ -430,7 +433,7 @@ mod tests {
         assert_eq!(dst_vault.profiles().len(), 1);
         let imported_profile = &dst_vault.profiles()[0];
         assert_eq!(imported_profile.name, "Alice Work");
-        assert_eq!(imported_profile.note.as_deref(), Some("Ghi chú bí mật"));
+        assert_eq!(imported_profile.note.as_deref(), Some("Private note"));
         assert_eq!(imported_profile.color_tag, ColorTag::Purple);
         assert_eq!(dst_vault.snapshot(imported_profile.id).unwrap(), snap_a);
 

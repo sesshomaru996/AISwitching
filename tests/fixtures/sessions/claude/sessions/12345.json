@@ -1,7 +1,7 @@
 {
   "pid": 12345,
   "sessionId": "11111111-1111-4111-8111-111111111111",
-  "cwd": "D:\\Projects\\demo-app",
+  "cwd": "C:\\Projects\\demo-app",
   "startedAt": 1797242400000,
   "updatedAt": 1797242460000,
   "status": "idle",

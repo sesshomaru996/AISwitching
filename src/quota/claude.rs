@@ -1,4 +1,4 @@
-use super::{EXPIRED_MSG, QuotaState, QuotaWindow, http_agent};
+use super::{expired_message, QuotaState, QuotaWindow, http_agent};
 use crate::providers::{parse, token};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -6,25 +6,27 @@ use serde_json::Value;
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const BETA_HEADER: &str = "oauth-2025-04-20";
 
-const KNOWN_WINDOWS: [(&str, &str); 5] = [
-    ("five_hour", "5 giờ"),
-    ("seven_day", "7 ngày"),
-    ("seven_day_sonnet", "Sonnet 7 ngày"),
-    ("seven_day_opus", "Opus 7 ngày"),
-    ("seven_day_oauth_apps", "OAuth 7 ngày"),
-];
+fn known_windows() -> [(&'static str, &'static str); 5] {
+    [
+        ("five_hour", crate::i18n::t("quota.claude.five_hours")),
+        ("seven_day", crate::i18n::t("quota.claude.seven_days")),
+        ("seven_day_sonnet", crate::i18n::t("quota.claude.sonnet")),
+        ("seven_day_opus", crate::i18n::t("quota.claude.opus")),
+        ("seven_day_oauth_apps", crate::i18n::t("quota.claude.oauth")),
+    ]
+}
 
 pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
     let Ok(creds) = parse(credentials_bytes) else {
-        return QuotaState::Error("Dữ liệu đăng nhập Claude không hợp lệ".into());
+        return QuotaState::Error(crate::i18n::t("quota.claude.invalid").into());
     };
     let oauth = &creds["claudeAiOauth"];
     let Some(access_token) = token(&oauth["accessToken"]) else {
-        return QuotaState::Error("Thiếu access token Claude".into());
+        return QuotaState::Error(crate::i18n::t("providers.claude.access").into());
     };
 
     if is_expired(&oauth["expiresAt"], Utc::now()) {
-        return QuotaState::Message(EXPIRED_MSG.into());
+        return QuotaState::Message(expired_message().into());
     }
 
     let agent = http_agent();
@@ -36,7 +38,7 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
         .call()
     {
         Ok(r) => r,
-        Err(_) => return QuotaState::Error("Không kết nối được tới máy chủ Claude (timeout/mạng)".into()),
+        Err(_) => return QuotaState::Error(crate::i18n::t("quota.claude.connect").into()),
     };
 
     let status = resp.status().as_u16();
@@ -46,7 +48,7 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
 
     let body = match resp.body_mut().read_to_string() {
         Ok(text) => text,
-        Err(_) => return QuotaState::Error("Không đọc được phản hồi quota Claude".into()),
+        Err(_) => return QuotaState::Error(crate::i18n::t("quota.claude.response").into()),
     };
 
     parse_usage(&body)
@@ -54,12 +56,12 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
 
 pub(crate) fn classify_http_error(status: u16) -> Option<QuotaState> {
     match status {
-        401 | 403 => Some(QuotaState::Message(EXPIRED_MSG.into())),
+        401 | 403 => Some(QuotaState::Message(expired_message().into())),
         429 => Some(QuotaState::RateLimited(
-            "Máy chủ Claude giới hạn tần suất (HTTP 429) — tạm dừng tự kiểm tra 30 phút".into(),
+            crate::i18n::t("quota.claude.limited").into(),
         )),
         s if !(200..300).contains(&s) => {
-            Some(QuotaState::Error(format!("Máy chủ Claude trả về lỗi HTTP {s}")))
+            Some(QuotaState::Error(tr!("quota.claude.http", s = s)))
         }
         _ => None,
     }
@@ -86,14 +88,14 @@ pub(crate) fn is_expired(expires_at: &Value, now: DateTime<Utc>) -> bool {
 
 pub fn parse_usage(raw: &str) -> QuotaState {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return QuotaState::Error("không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.claude.read").into());
     };
     let Some(obj) = value.as_object() else {
-        return QuotaState::Error("không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.claude.read").into());
     };
 
     let mut windows = Vec::new();
-    for (key, label) in KNOWN_WINDOWS {
+    for (key, label) in known_windows() {
         if let Some(entry) = obj.get(key).and_then(Value::as_object) {
             if let Some(utilization) = entry.get("utilization").and_then(Value::as_f64) {
                 let remaining_percent = (100.0 - utilization).clamp(0.0, 100.0) as f32;
@@ -113,7 +115,7 @@ pub fn parse_usage(raw: &str) -> QuotaState {
     }
 
     if windows.is_empty() {
-        return QuotaState::Error("không đọc được quota".into());
+        return QuotaState::Error(crate::i18n::t("quota.claude.read").into());
     }
 
     let limit_reached = windows.iter().any(|w| w.remaining_percent <= 0.0);
@@ -141,12 +143,12 @@ mod tests {
             QuotaState::Ok { windows, limit_reached, .. } => {
                 assert!(!limit_reached);
                 assert_eq!(windows.len(), 3);
-                assert_eq!(windows[0].label, "5 giờ");
+                assert_eq!(windows[0].label, crate::i18n::t("quota.claude.five_hours"));
                 assert!((windows[0].remaining_percent - 82.0).abs() < 0.01);
                 assert!(windows[0].reset_at.is_some());
-                assert_eq!(windows[1].label, "7 ngày");
+                assert_eq!(windows[1].label, crate::i18n::t("quota.claude.seven_days"));
                 assert!((windows[1].remaining_percent - 47.5).abs() < 0.01);
-                assert_eq!(windows[2].label, "Sonnet 7 ngày");
+                assert_eq!(windows[2].label, crate::i18n::t("quota.claude.sonnet"));
                 assert!((windows[2].remaining_percent - 90.0).abs() < 0.01);
                 assert!(windows[2].reset_at.is_none());
             }
@@ -158,7 +160,7 @@ mod tests {
     fn unknown_shape_returns_unreadable_error() {
         assert_eq!(
             parse_usage(r#"{"unexpected": 123}"#),
-            QuotaState::Error("không đọc được quota".into())
+            QuotaState::Error(crate::i18n::t("quota.claude.read").into())
         );
     }
 

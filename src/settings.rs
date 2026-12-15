@@ -21,6 +21,7 @@ impl Default for QuotaCheckScope {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub language: crate::i18n::Language,
     pub prices: Vec<crate::stats::Rate>,
     pub switch_policy: crate::process::Policy,
     pub auto_check_quota: bool,
@@ -37,6 +38,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: Default::default(),
             switch_policy: Default::default(),
             auto_check_quota: false,
             quota_interval_minutes: 15,
@@ -67,7 +69,7 @@ pub fn settings_path(vault_root: &Path) -> PathBuf {
 
 pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
     let mut settings = fsutil::read(&settings_path(vault_root))?
-        .map(|bytes| serde_json::from_slice::<AppSettings>(&bytes).context("settings.json không hợp lệ"))
+        .map(|bytes| serde_json::from_slice::<AppSettings>(&bytes).context(crate::i18n::t("settings.invalid")))
         .transpose()?
         .unwrap_or_default();
     settings.sanitize();
@@ -105,6 +107,7 @@ mod tests {
     fn settings_roundtrip_and_sanitize() {
         let dir = TestDir::new();
         let raw = AppSettings {
+            language: crate::i18n::Language::Vi,
             switch_policy: crate::process::Policy::Close,
             auto_check_quota: true,
             quota_interval_minutes: 99,
@@ -119,6 +122,7 @@ mod tests {
         };
         save_settings(&dir.0, &raw).unwrap();
         let loaded = load_settings(&dir.0).unwrap();
+        assert_eq!(loaded.language, raw.language);
         assert_eq!(loaded.switch_policy, crate::process::Policy::Close);
         assert!(loaded.auto_check_quota);
         assert_eq!(loaded.quota_interval_minutes, 15);

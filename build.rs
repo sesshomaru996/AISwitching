@@ -61,7 +61,7 @@ fn version_info() -> Vec<u8> {
         .into_iter().flat_map(u32::to_le_bytes).collect();
     let strings = [
         ("ProductName", "AISwitching"),
-        ("FileDescription", "AISwitching — Quản lý tài khoản CLI"),
+        ("FileDescription", "AISwitching — CLI account manager"),
         ("CompanyName", "AISwitching"),
         ("LegalCopyright", "AISwitching"),
         ("FileVersion", env!("CARGO_PKG_VERSION")),

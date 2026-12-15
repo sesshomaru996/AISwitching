@@ -14,10 +14,10 @@ pub enum LogLevel {
 impl LogLevel {
     pub fn tag(self) -> &'static str {
         match self {
-            Self::Info => "INFO",
-            Self::Success => "OK",
-            Self::Warn => "WARN",
-            Self::Error => "ERR",
+            Self::Info => crate::i18n::t("log.info"),
+            Self::Success => crate::i18n::t("log.ok"),
+            Self::Warn => crate::i18n::t("log.warn"),
+            Self::Error => crate::i18n::t("log.err"),
         }
     }
 }
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn preserves_normal_messages_and_device_codes() {
-        let msg = "Đã chuyển Codex sang \"dev@example.com\". Mã thiết bị: ABCD-1234 tại https://auth.openai.com/codex/device";
+        let msg = "Switched Codex to \"dev@example.com\". Device code: ABCD-1234 at https://auth.openai.com/codex/device";
         assert_eq!(mask_secrets(msg), msg);
     }
 
@@ -421,12 +421,12 @@ mod tests {
         for i in 0..250 {
             buf.push(
                 LogLevel::Info,
-                &format!("Dòng {i} Bearer secret-token-{i}"),
+                &format!("Line {i} Bearer secret-token-{i}"),
             );
         }
         assert_eq!(buf.len(), MAX_LOG_LINES);
-        assert!(buf.entries().front().unwrap().message.contains("Dòng 50"));
-        assert!(buf.entries().back().unwrap().message.contains("Dòng 249"));
+        assert!(buf.entries().front().unwrap().message.contains("Line 50"));
+        assert!(buf.entries().back().unwrap().message.contains("Line 249"));
         let rendered = buf.format_all_local();
         assert!(!rendered.contains("secret-token"));
         assert!(rendered.contains("[MASKED]"));

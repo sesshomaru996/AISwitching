@@ -49,12 +49,12 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("Không đọc được tệp"),
+        Err(e) => Err(e).context(crate::i18n::t("fsutil.read")),
     }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("Thiếu thư mục đích")?;
+    let parent = path.parent().context(crate::i18n::t("fsutil.parent"))?;
     fs::create_dir_all(parent)?;
     let temp = parent.join(format!(".aiswitching-{}.tmp", Uuid::new_v4()));
     let result = (|| -> io::Result<()> {
@@ -72,7 +72,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result.context("Không thay được tệp")
+    result.context(crate::i18n::t("fsutil.replace"))
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -86,7 +86,7 @@ fn replace(path: &Path, value: Option<&[u8]>) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context("Không xoá được tệp"),
+        Err(e) => Err(e).context(crate::i18n::t("fsutil.delete")),
     }
 }
 
@@ -123,7 +123,7 @@ impl<'a> Transaction<'a> {
         self.step(
             move || {
                 if read(&path)? != old {
-                    return Err(anyhow!("Tệp vừa thay đổi; hãy thử lại"));
+                    return Err(anyhow!(crate::i18n::t("fsutil.changed")));
                 }
                 replace(&path, new.as_deref())
             },
@@ -155,7 +155,7 @@ impl<'a> Transaction<'a> {
                 if failures.is_empty() {
                     return Err(error);
                 }
-                return Err(anyhow!("{error:#}; không thể hoàn tác {} thay đổi, xem thư mục backup", failures.len()));
+                return Err(anyhow!(tr!("fsutil.rollback", error=format!("{error:#}"), count=failures.len())));
             }
             applied.push(rollback);
         }

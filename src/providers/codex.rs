@@ -10,27 +10,27 @@ impl Codex {
     fn config(&self) -> Result<(Option<Vec<u8>>, DocumentMut)> {
         let raw = fsutil::read(&self.0.join("config.toml"))?;
         let text = std::str::from_utf8(raw.as_deref().unwrap_or_default())
-            .context("config.toml không phải UTF-8")?;
-        let doc = text.parse().map_err(|_| anyhow::anyhow!("config.toml không hợp lệ"))?;
+            .context(crate::i18n::t("providers.codex.encoding"))?;
+        let doc = text.parse().map_err(|_| anyhow::anyhow!(crate::i18n::t("providers.codex.config")))?;
         Ok((raw, doc))
     }
 
     pub fn mode(&self) -> Result<String> {
         Ok(match self.config()?.1.get("cli_auth_credentials_store") {
             None => "file".to_owned(),
-            Some(item) => item.as_str().context("Chế độ lưu Codex không hợp lệ")?.to_owned(),
+            Some(item) => item.as_str().context(crate::i18n::t("providers.codex.mode"))?.to_owned(),
         })
     }
 
     fn require_file(&self) -> Result<()> {
-        ensure!(self.mode()? == "file", "Codex không lưu thông tin đăng nhập ở chế độ file");
+        ensure!(self.mode()? == "file", crate::i18n::t("providers.codex.file"));
         Ok(())
     }
 
     pub fn stage_file_mode(&self, tx: &mut Transaction<'_>) -> Result<()> {
         let (raw, mut doc) = self.config()?;
-        let item = doc.get_mut("cli_auth_credentials_store").context("Không tìm thấy chế độ lưu Codex")?;
-        ensure!(matches!(item.as_str(), Some("auto" | "keyring")), "Chế độ Codex vừa thay đổi");
+        let item = doc.get_mut("cli_auth_credentials_store").context(crate::i18n::t("providers.codex.missing"))?;
+        ensure!(matches!(item.as_str(), Some("auto" | "keyring")), crate::i18n::t("providers.codex.changed"));
         let decoration = item.as_value().unwrap().decor().clone();
         *item = value("file");
         *item.as_value_mut().unwrap().decor_mut() = decoration;
@@ -64,7 +64,7 @@ impl Provider for Codex {
             let auth = if token(&auth_value["OPENAI_API_KEY"]).is_some() {
                 if auth_value.get("tokens").is_some() || auth_value["auth_mode"] == "chatgpt" {
                     let mut value = auth_value.clone();
-                    let object = value.as_object_mut().context("auth.json phải là object")?;
+                    let object = value.as_object_mut().context(crate::i18n::t("providers.codex.object"))?;
                     object.shift_remove("tokens");
                     object.insert("auth_mode".into(), serde_json::json!("apikey"));
                     Some(serde_json::to_vec(&value)?)
@@ -97,21 +97,21 @@ impl Provider for Codex {
         }
         match snapshot {
             Snapshot::Endpoint { provider: ProviderId::Codex, auth, config } => {
-                let selected: DocumentMut = config.parse().context("Cấu hình endpoint Codex không hợp lệ")?;
+                let selected: DocumentMut = config.parse().context(crate::i18n::t("providers.codex.endpoint"))?;
                 for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] {
                     if let Some(item) = selected.get(key) { doc[key] = item.clone(); }
                 }
                 if let Some(id) = selected.get("model_provider").and_then(|v| v.as_str()) {
                     if let Some(item) = selected.get("model_providers").and_then(|v| v.get(id)) {
                         if doc.get("model_providers").is_none() { doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new()); }
-                        doc["model_providers"].as_table_mut().context("model_providers phải là table")?.insert(id, item.clone());
+                        doc["model_providers"].as_table_mut().context(crate::i18n::t("providers.codex.table"))?.insert(id, item.clone());
                     }
                 }
                 if let Some(bytes) = auth { parse(bytes)?; }
                 tx.file(&self.0.join("auth.json"), auth.clone())?;
             }
             Snapshot::Codex(bytes) => { validate(&parse(bytes)?)?; tx.file(&self.0.join("auth.json"), Some(bytes.clone()))?; }
-            _ => bail!("Snapshot không phải của Codex"),
+            _ => bail!(crate::i18n::t("providers.codex.mismatch")),
         }
         tx.file_from(&self.0.join("config.toml"), raw, Some(doc.to_string().into_bytes()));
         Ok(())
@@ -127,7 +127,7 @@ impl Provider for Codex {
         if let Some(key) = token(&auth["OPENAI_API_KEY"]).filter(|_| auth["auth_mode"] != "chatgpt") {
             let tail: String = key.chars().skip(key.chars().count().saturating_sub(4)).collect();
             return Identity {
-                label: Some(if key.chars().count() > 4 { format!("API key ••••{tail}") } else { "API key ••••".into() }),
+                label: Some(if key.chars().count() > 4 { tr!("providers.key", tail = tail) } else { tr!("providers.key", tail = "") }),
                 key: Some(fingerprint("api", key)), plan: None,
             };
         }
@@ -142,7 +142,7 @@ impl Provider for Codex {
             _ => token(&auth["tokens"]["refresh_token"]).map(|s| fingerprint("refresh", s)),
         };
         Identity {
-            label: Some(email.unwrap_or("ChatGPT (chưa rõ email)").to_owned()),
+            label: Some(email.unwrap_or(crate::i18n::t("providers.codex.unknown")).to_owned()),
             plan: token(&extra["chatgpt_plan_type"]).map(str::to_owned), key,
         }
     }
@@ -150,13 +150,13 @@ impl Provider for Codex {
 
 fn validate(auth: &serde_json::Value) -> Result<()> {
     match auth["auth_mode"].as_str() {
-        Some("apikey") => ensure!(token(&auth["OPENAI_API_KEY"]).is_some(), "Thiếu API key Codex"),
-        Some("chatgpt") => ensure!(token(&auth["tokens"]["access_token"]).is_some(), "Thiếu access token Codex"),
+        Some("apikey") => ensure!(token(&auth["OPENAI_API_KEY"]).is_some(), crate::i18n::t("providers.codex.key")),
+        Some("chatgpt") => ensure!(token(&auth["tokens"]["access_token"]).is_some(), crate::i18n::t("providers.codex.access")),
         None => ensure!(
             token(&auth["OPENAI_API_KEY"]).is_some() || token(&auth["tokens"]["access_token"]).is_some(),
-            "Thiếu dữ liệu đăng nhập Codex"
+            crate::i18n::t("providers.codex.data")
         ),
-        _ => bail!("Kiểu đăng nhập Codex không được hỗ trợ"),
+        _ => bail!(crate::i18n::t("providers.codex.unsupported")),
     }
     Ok(())
 }

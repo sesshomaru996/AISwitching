@@ -183,23 +183,14 @@ pub fn select_profiles_for_scheduled_check(
 }
 
 pub fn format_low_quota_alert(alert: &LowQuotaAlert) -> (String, String) {
-    let title = format!(
-        "Cảnh báo quota thấp — {}",
-        alert.provider.display_name()
-    );
+    let title = tr!("scheduler.alert", tool=alert.provider.display_name());
     let reset_part = alert
         .reset_at
         .map(|dt| {
-            format!(
-                " · đặt lại {}",
-                dt.with_timezone(&Local).format("%H:%M")
-            )
+            tr!("scheduler.reset", time=dt.with_timezone(&Local).format("%H:%M"))
         })
         .unwrap_or_default();
-    let body = format!(
-        "\"{}\": {} chỉ còn {:.0}%{}",
-        alert.profile_name, alert.window_label, alert.remaining_percent, reset_part
-    );
+    let body = tr!("scheduler.remaining", name=&alert.profile_name, window=crate::i18n::relocalize(&alert.window_label), percent=format!("{:.0}",alert.remaining_percent), reset=reset_part);
     (title, body)
 }
 
@@ -374,7 +365,7 @@ mod tests {
         let low_report = QuotaReport::now(QuotaState::Ok {
             plan: Some("plus".into()),
             windows: vec![QuotaWindow {
-                label: "5 giờ".into(),
+                label: "5h".into(),
                 remaining_percent: 12.0,
                 reset_at: Some(reset_1),
                 disabled: false,
@@ -397,7 +388,7 @@ mod tests {
         let ok_report = QuotaReport::now(QuotaState::Ok {
             plan: Some("plus".into()),
             windows: vec![QuotaWindow {
-                label: "5 giờ".into(),
+                label: "5h".into(),
                 remaining_percent: 80.0,
                 reset_at: Some(reset_1),
                 disabled: false,

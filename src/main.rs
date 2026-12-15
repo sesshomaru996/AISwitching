@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
+use i18n::{Language, t};
 mod autostart;
 mod branding;
 mod dpapi;
@@ -67,6 +70,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let paths = AppPaths::from_env();
+    let settings = settings::load_settings(&paths.vault_root);
+    if let Ok(settings) = &settings { i18n::activate(settings.language); }
     let mut initial_size = store::read_window_size(&paths.vault_root).unwrap_or(DEFAULT_WINDOW_SIZE);
     for (side, minimum) in initial_size.iter_mut().zip(MIN_WINDOW_SIZE) {
         *side = side.max(minimum);
@@ -74,7 +79,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AISwitching — Quản lý tài khoản CLI")
+            .with_title(t("main.title"))
             .with_icon(branding::window_icon())
             .with_inner_size(initial_size)
             .with_min_inner_size(MIN_WINDOW_SIZE),
@@ -84,7 +89,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AISwitching",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, paths, initial_size)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, paths, initial_size, settings)))),
     )
 }
 
@@ -258,7 +263,7 @@ struct AppCore {
 }
 
 impl AppCore {
-    fn new(paths: AppPaths) -> Self {
+    fn new(paths: AppPaths, settings: anyhow::Result<AppSettings>) -> Self {
         let codex = Codex(paths.codex_home);
         let claude = Claude {
             config: paths.claude_config,
@@ -274,24 +279,24 @@ impl AppCore {
                 vault,
                 Notice {
                     kind: NoticeKind::Info,
-                    text: "Sẵn sàng (chế độ chỉ đọc — chưa thay đổi dữ liệu đăng nhập).".into(),
+                    text: t("main.ready").into(),
                 },
             ),
             Err(err) => (
                 Vault::empty(paths.vault_root.clone()),
                 Notice {
                     kind: NoticeKind::Error,
-                    text: format!("Lỗi tải kho hồ sơ: {err:#}"),
+                    text: tr!("main.vault_error", error=format!("{err:#}")),
                 },
             ),
         };
 
-        let settings = match settings::load_settings(&paths.vault_root) {
+        let settings = match settings {
             Ok(s) => s,
             Err(err) => {
                 notice = Notice {
                     kind: NoticeKind::Warning,
-                    text: format!("Lỗi đọc settings.json, dùng mặc định: {err:#}"),
+                    text: tr!("main.settings_error", error=format!("{err:#}")),
                 };
                 AppSettings::default()
             }
@@ -309,7 +314,7 @@ impl AppCore {
         );
 
         let quotas = QuotaCache::load(&paths.vault_root).unwrap_or_else(|_| {
-            logs.push(LogLevel::Warn, "Không đọc được quota_cache.json.");
+            logs.push(LogLevel::Warn, t("main.cache_read"));
             QuotaCache::default()
         });
         let mut core = Self {
@@ -418,7 +423,7 @@ impl AppCore {
 
     fn save_quotas(&mut self) {
         if self.quotas.save(&self.vault_root).is_err() {
-            self.logs.push(LogLevel::Warn, "Không lưu được quota_cache.json.");
+            self.logs.push(LogLevel::Warn, t("main.cache_write"));
         }
     }
 
@@ -447,7 +452,7 @@ impl AppCore {
             .iter()
             .find(|p| p.id == id && p.provider == pid)
             .map(|p| p.display_name().to_owned())
-            .ok_or_else(|| anyhow::anyhow!("Không tìm thấy hồ sơ"))?;
+            .ok_or_else(|| anyhow::anyhow!(t("main.missing")))?;
 
         let result = match pid {
             ProviderId::Codex => self.vault.switch(&self.codex, id),
@@ -459,14 +464,12 @@ impl AppCore {
             Ok(()) => {
                 self.set_notice(
                     NoticeKind::Success,
-                    format!(
-                        "Đã chuyển sang \"{profile_name}\". Khởi động lại phiên Codex/Claude/agy đang chạy để dùng tài khoản mới."
-                    ),
+                    tr!("main.switched", name=&profile_name),
                 );
                 Ok(profile_name)
             }
             Err(err) => {
-                self.set_notice(NoticeKind::Error, format!("Chuyển tài khoản thất bại: {err:#}"));
+                self.set_notice(NoticeKind::Error, tr!("main.switch_error", error=format!("{err:#}")));
                 Err(err)
             }
         }
@@ -503,7 +506,7 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, initial_size: [f32; 2]) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, initial_size: [f32; 2], settings: anyhow::Result<AppSettings>) -> Self {
         configure_fonts_and_theme(&cc.egui_ctx);
 
         let scan_paths = SessionScanPaths {
@@ -513,7 +516,7 @@ impl App {
         };
 
         let stats = stats::Dashboard::new(scan_paths.clone(), paths.vault_root.clone(), cc.egui_ctx.clone());
-        let core = Arc::new(Mutex::new(AppCore::new(paths)));
+        let core = Arc::new(Mutex::new(AppCore::new(paths, settings)));
         let initial_model = core.lock().unwrap().tray_model();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<ControllerCmd>();
@@ -627,7 +630,7 @@ impl App {
                     self.core
                         .lock()
                         .unwrap()
-                        .set_notice(NoticeKind::Warning, format!("Không thể lưu: {err:#}"));
+                        .set_notice(NoticeKind::Warning, tr!("main.cannot_save", error=format!("{err:#}")));
                     return;
                 }
             };
@@ -645,7 +648,7 @@ impl App {
                     drop(core);
                     self.core.lock().unwrap().set_notice(
                         NoticeKind::Error,
-                        format!("Không thể kiểm tra hồ sơ trùng: {err:#}"),
+                        tr!("main.duplicate_error", error=format!("{err:#}")),
                     );
                     return;
                 }
@@ -674,11 +677,11 @@ impl App {
             match result {
                 Ok(_) => core.set_notice(
                     NoticeKind::Success,
-                    format!("Đã lưu hồ sơ \"{suggested_name}\"."),
+                    tr!("main.saved", name=suggested_name),
                 ),
                 Err(err) => core.set_notice(
                     NoticeKind::Error,
-                    format!("Lưu hồ sơ thất bại: {err:#}"),
+                    tr!("main.save_failed", error=format!("{err:#}")),
                 ),
             }
             let model = core.tray_model();
@@ -705,7 +708,7 @@ impl App {
                 .find(|p| p.id == id && p.provider == pid)
                 .map(|p| p.display_name().to_owned())
             else {
-                core.set_notice(NoticeKind::Error, "Không tìm thấy hồ sơ");
+                core.set_notice(NoticeKind::Error, t("main.missing"));
                 return;
             };
             name
@@ -742,7 +745,7 @@ impl App {
                 show_tray_balloon(&self.tray, &title, &body, false);
             }
             Err(err) => {
-                show_tray_balloon(&self.tray, "Chuyển tài khoản thất bại", &err, true);
+                show_tray_balloon(&self.tray, t("main.failed"), &err, true);
             }
         }
         spawn_process_check(Arc::clone(&self.core), pid, ctx.clone());
@@ -757,14 +760,14 @@ impl App {
             Ok(session) => {
                 self.core.lock().unwrap().log(
                     LogLevel::Info,
-                    &format!("Bắt đầu đăng nhập {} trong thư mục tạm.", pid.display_name()),
+                    &tr!("main.login", tool=pid.display_name()),
                 );
                 self.login_session = Some(session);
             }
             Err(err) => {
                 self.core.lock().unwrap().set_notice(
                     NoticeKind::Error,
-                    format!("Không thể bắt đầu đăng nhập: {err:#}"),
+                    tr!("main.login_start_error", error=format!("{err:#}")),
                 );
             }
         }
@@ -795,12 +798,12 @@ impl App {
                     match result {
                         Ok(()) => self.perform_switch_profile(pid, id, ctx),
                         Err(err) => self.core.lock().unwrap().set_notice(NoticeKind::Error,
-                            format!("Chưa chuyển tài khoản: {err:#}")),
+                            tr!("main.not_switched", error=format!("{err:#}"))),
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pre_switch_rx = None;
-                    self.core.lock().unwrap().set_notice(NoticeKind::Error, "Kiểm tra bị gián đoạn. Chưa chuyển tài khoản.");
+                    self.core.lock().unwrap().set_notice(NoticeKind::Error, t("main.interrupted"));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -832,7 +835,7 @@ impl App {
                             Err(err) => {
                                 core.set_notice(
                                     NoticeKind::Error,
-                                    format!("Không kiểm tra được hồ sơ trùng: {err:#}"),
+                                    tr!("main.check_error", error=format!("{err:#}")),
                                 );
                                 return;
                             }
@@ -865,13 +868,11 @@ impl App {
                             match result {
                                 Ok(_) => core.set_notice(
                                     NoticeKind::Success,
-                                    format!(
-                                        "Đã thêm tài khoản \"{suggested_name}\" (chưa kích hoạt — bấm Chuyển để sử dụng)."
-                                    ),
+                                    tr!("main.added", name=suggested_name),
                                 ),
                                 Err(err) => core.set_notice(
                                     NoticeKind::Error,
-                                    format!("Lưu tài khoản mới thất bại: {err:#}"),
+                                    tr!("main.add_error", error=format!("{err:#}")),
                                 ),
                             }
                             core.tray_model()
@@ -893,14 +894,14 @@ impl App {
                     self.core
                         .lock()
                         .unwrap()
-                        .set_notice(NoticeKind::Info, "Đã hủy đăng nhập.");
+                        .set_notice(NoticeKind::Info, t("main.cancel"));
                 }
                 LoginState::Failed(err) if !self.login_handled => {
                     self.login_handled = true;
                     self.core
                         .lock()
                         .unwrap()
-                        .set_notice(NoticeKind::Error, format!("Đăng nhập thất bại: {err}"));
+                        .set_notice(NoticeKind::Error, tr!("main.login_failed", error=err));
                 }
                 _ => {}
             }
@@ -913,7 +914,7 @@ impl App {
             let live = match core.provider(pid).capture() {
                 Ok(snap) => snap,
                 Err(err) => {
-                    core.set_notice(NoticeKind::Warning, format!("Không thể cập nhật: {err:#}"));
+                    core.set_notice(NoticeKind::Warning, tr!("main.cannot_update", error=format!("{err:#}")));
                     return;
                 }
             };
@@ -933,9 +934,9 @@ impl App {
             match result {
                 Ok(()) => core.set_notice(
                     NoticeKind::Success,
-                    format!("Đã cập nhật hồ sơ \"{profile_name}\" từ phiên đăng nhập hiện tại."),
+                    tr!("main.updated", name=profile_name),
                 ),
-                Err(err) => core.set_notice(NoticeKind::Error, format!("Cập nhật thất bại: {err:#}")),
+                Err(err) => core.set_notice(NoticeKind::Error, tr!("main.update_failed", error=format!("{err:#}"))),
             }
             core.tray_model()
         };
@@ -948,7 +949,7 @@ impl App {
         if let Err(err) = core.codex.stage_file_mode(&mut tx) {
             core.set_notice(
                 NoticeKind::Error,
-                format!("Không thể đổi chế độ Codex: {err:#}"),
+                tr!("main.mode_error", error=format!("{err:#}")),
             );
             return;
         }
@@ -957,12 +958,12 @@ impl App {
                 core.refresh_provider_status(ProviderId::Codex);
                 core.set_notice(
                     NoticeKind::Success,
-                    "Đã chuyển Codex sang lưu file (đã sao lưu config.toml). Hãy chạy `codex login` một lần rồi bấm Lưu tài khoản hiện tại.",
+                    t("main.mode"),
                 );
             }
             Err(err) => core.set_notice(
                 NoticeKind::Error,
-                format!("Lưu config.toml thất bại: {err:#}"),
+                tr!("main.config", error=format!("{err:#}")),
             ),
         }
     }
@@ -973,14 +974,14 @@ impl App {
             self.core
                 .lock()
                 .unwrap()
-                .set_notice(NoticeKind::Error, format!("Không tạo được thư mục backup: {err}"));
+                .set_notice(NoticeKind::Error, tr!("main.backup_error", error=err));
             return;
         }
         if let Err(err) = Command::new("explorer.exe").arg(&dir).spawn() {
             self.core
                 .lock()
                 .unwrap()
-                .set_notice(NoticeKind::Error, format!("Không mở được Explorer: {err}"));
+                .set_notice(NoticeKind::Error, tr!("main.explorer", error=err));
         }
     }
 }
@@ -1035,13 +1036,13 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Mở thư mục backup").clicked() {
+                    if ui.button(t("main.backup")).clicked() {
                         self.open_backup_folder();
                     }
                     let log_btn_label = if self.show_log_panel {
-                        format!("Ẩn nhật ký ({log_count})")
+                        tr!("main.hide_logs", count=log_count)
                     } else {
-                        format!("Nhật ký ({log_count})")
+                        tr!("main.logs", count=log_count)
                     };
                     if ui.button(log_btn_label).clicked() {
                         self.show_log_panel = !self.show_log_panel;
@@ -1085,7 +1086,7 @@ impl eframe::App for App {
                             ui.label(RichText::new("AISwitching").size(20.0).strong().color(Color32::WHITE));
                         });
                         ui.label(
-                            RichText::new("Quản lý & chuyển đổi tài khoản CLI")
+                            RichText::new(t("main.subtitle"))
                                 .size(12.0)
                                 .color(Color32::from_rgb(150, 158, 174)),
                         );
@@ -1099,7 +1100,7 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                         self.render_sessions_nav_button(ui);
                         ui.add_space(6.0);
-                        if ui.add_sized([ui.available_width(), 36.0], egui::Button::new("Thống kê").selected(self.page == ActivePage::Stats)).clicked() {
+                        if ui.add_sized([ui.available_width(), 36.0], egui::Button::new(t("main.stats")).selected(self.page == ActivePage::Stats)).clicked() {
                             self.page = ActivePage::Stats;
                         }
                         ui.add_space(6.0);
@@ -1107,16 +1108,16 @@ impl eframe::App for App {
 
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new("Mọi snapshot được mã hoá DPAPI (chỉ tài khoản Windows này đọc được).")
+                            RichText::new(t("main.security"))
                                 .size(11.0)
                                 .color(Color32::from_rgb(120, 128, 144)),
                         );
                         ui.add_space(6.0);
-                        if ui.button("Làm mới trạng thái").clicked() {
+                        if ui.button(t("main.refresh")).clicked() {
                             let model = {
                                 let mut core = self.core.lock().unwrap();
                                 core.refresh_all_statuses();
-                                core.set_notice(NoticeKind::Info, "Đã làm mới trạng thái 3 công cụ.");
+                                core.set_notice(NoticeKind::Info, t("main.refreshed"));
                                 core.tray_model()
                             };
                             sync_tray_model(&self.tray, model);
@@ -1190,7 +1191,7 @@ impl App {
             let status = core.statuses.get(&pid);
             let installed = status.is_some_and(|s| s.installed);
             let logged_in = status.is_some_and(|s| s.logged_in);
-            let live_label = status.and_then(|s| s.label.clone());
+            let live_label = status.and_then(|s| s.label.as_deref()).map(i18n::profile_label);
             let has_warning = status.is_some_and(|s| s.warning.is_some())
                 || (pid == ProviderId::Codex
                     && matches!(core.codex_mode.as_deref(), Some("keyring" | "auto")));
@@ -1221,22 +1222,22 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(display_name).size(15.0).strong().color(Color32::WHITE));
                     let (badge, color) = if installed {
-                        ("Đã cài", Color32::from_rgb(76, 195, 130))
+                        (t("ui.installed"), Color32::from_rgb(76, 195, 130))
                     } else {
-                        ("Chưa cài", Color32::from_rgb(135, 142, 156))
+                        (t("ui.missing"), Color32::from_rgb(135, 142, 156))
                     };
                     ui.label(RichText::new(badge).size(11.5).color(color));
                 });
 
                 ui.add_space(4.0);
                 let live_text = if logged_in {
-                    live_label.as_deref().unwrap_or("Đã đăng nhập")
+                    live_label.as_deref().unwrap_or(t("ui.signed_in"))
                 } else {
-                    "Chưa đăng nhập"
+                    t("ui.signed_out")
                 };
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("Hiện tại: {live_text}"))
+                        RichText::new(tr!("ui.current", live_text = live_text))
                             .size(12.0)
                             .color(if logged_in {
                                 Color32::from_rgb(208, 216, 230)
@@ -1247,10 +1248,10 @@ impl App {
                     .wrap(),
                 );
 
-                let active_text = active_name.as_deref().unwrap_or("Chưa lưu");
+                let active_text = active_name.as_deref().unwrap_or(t("ui.unsaved"));
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("Hồ sơ: {active_text}"))
+                        RichText::new(tr!("ui.profile", active_text = active_text))
                             .size(12.0)
                             .color(if active_name.is_some() {
                                 branding::CYAN
@@ -1271,7 +1272,7 @@ impl App {
                 if has_warning {
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("⚠ Cần kiểm tra cấu hình")
+                        RichText::new(t("ui.check_config"))
                             .size(11.5)
                             .color(Color32::from_rgb(240, 190, 75)),
                     );
@@ -1294,9 +1295,9 @@ impl App {
             .unwrap_or((0, 0));
 
         let badge_text = if running_count > 0 {
-            format!("{running_count} đang chạy")
+            tr!("ui.running", running_count = running_count)
         } else {
-            format!("{total_count} phiên")
+            tr!("ui.session_count", total_count = total_count)
         };
 
         let bg = if selected {
@@ -1318,7 +1319,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Phiên").size(14.5).strong().color(Color32::WHITE));
+                    ui.label(RichText::new(t("ui.sessions")).size(14.5).strong().color(Color32::WHITE));
                     let color = if running_count > 0 {
                         Color32::from_rgb(125, 232, 170)
                     } else {
@@ -1341,9 +1342,9 @@ impl App {
         let auto_summary = {
             let core = self.core.lock().unwrap();
             if core.settings.auto_check_quota {
-                format!("Tự kiểm tra: {} phút", core.settings.quota_interval_minutes)
+                tr!("ui.auto_interval", minutes = core.settings.quota_interval_minutes)
             } else {
-                "Tự kiểm tra: Tắt".to_owned()
+                t("ui.auto_off").to_owned()
             }
         };
 
@@ -1366,7 +1367,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Cài đặt").size(14.5).strong().color(Color32::WHITE));
+                    ui.label(RichText::new(t("ui.settings")).size(14.5).strong().color(Color32::WHITE));
                     ui.label(
                         RichText::new(auto_summary)
                             .size(11.0)
@@ -1423,12 +1424,12 @@ impl App {
 
         ui.label(RichText::new(display_name).size(22.0).strong().color(Color32::WHITE));
         ui.horizontal_wrapped(|ui| {
-            if !profiles.is_empty() && ui.button("Kiểm tra tất cả").clicked() {
+            if !profiles.is_empty() && ui.button(t("ui.check_all")).clicked() {
                 for profile in &profiles {
                     self.start_quota_check(profile, ctx);
                 }
             }
-            if pid != ProviderId::Agy && ui.button("Thêm endpoint thủ công").clicked() {
+            if pid != ProviderId::Agy && ui.button(t("ui.add_endpoint")).clicked() {
                 self.modal = Some(Modal::Endpoint {
                     provider: pid,
                     name: String::new(),
@@ -1438,7 +1439,7 @@ impl App {
                 });
             }
             let add_btn = egui::Button::new(
-                RichText::new("Thêm tài khoản").color(Color32::WHITE),
+                RichText::new(t("ui.add_account")).color(Color32::WHITE),
             )
             .fill(branding::VIOLET)
             .corner_radius(6.0);
@@ -1448,7 +1449,7 @@ impl App {
                 self.modal = Some(Modal::AddAccount { provider: pid });
             }
             let save_btn = egui::Button::new(
-                RichText::new("Lưu tài khoản hiện tại")
+                RichText::new(t("ui.save_current"))
                     .color(Color32::WHITE)
                     .strong(),
             )
@@ -1461,7 +1462,6 @@ impl App {
 
         ui.add_space(6.0);
 
-        // Help text (SPEC line 56)
         egui::Frame::NONE
             .fill(Color32::from_rgb(24, 28, 36))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
@@ -1471,7 +1471,7 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new(
-                        "Đăng xuất / đăng nhập tài khoản mới bằng lệnh `codex login`, `claude` → /login, hoặc `agy` rồi bấm Lưu tài khoản hiện tại.",
+                        t("ui.login_help"),
                     )
                     .size(12.0)
                     .color(Color32::from_rgb(172, 182, 198)),
@@ -1492,13 +1492,11 @@ impl App {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "⚠ Codex đang dùng chế độ lưu `{mode}` (v1 chỉ hỗ trợ chế độ `file`). Chuyển sang `file` sẽ sao lưu config.toml trước, sau đó chạy `codex login` một lần."
-                                ))
+                                RichText::new(tr!("ui.storage_warning", mode = mode))
                                 .color(Color32::from_rgb(252, 224, 150))
                                 .size(12.5),
                             );
-                            if ui.button("Chuyển Codex sang lưu file").clicked() {
+                            if ui.button(t("ui.use_file")).clicked() {
                                 switch_to_file = true;
                             }
                         });
@@ -1545,17 +1543,9 @@ impl App {
         if !running_procs.is_empty() || running_session_count > 0 {
             ui.add_space(8.0);
             let msg = match (running_procs.is_empty(), running_session_count) {
-                (false, 0) => format!(
-                    "⚠ Phát hiện tiến trình đang chạy ({}) — hãy khởi động lại phiên làm việc để áp dụng tài khoản mới.",
-                    running_procs.join(", ")
-                ),
-                (true, n) => format!(
-                    "⚠ Phát hiện {n} phiên đang chạy — chuyển tài khoản lúc này có thể cần khởi động lại phiên.",
-                ),
-                (false, n) => format!(
-                    "⚠ Phát hiện tiến trình ({}) và {n} phiên đang chạy — hãy khởi động lại phiên làm việc để áp dụng tài khoản mới.",
-                    running_procs.join(", ")
-                ),
+                (false, 0) => tr!("ui.procs_warning", processes = running_procs.join(", ")),
+                (true, n) => tr!("ui.sessions_warning", n = n),
+                (false, n) => tr!("ui.both_warning", processes = running_procs.join(", "), n = n),
             };
             egui::Frame::NONE
                 .fill(Color32::from_rgb(52, 42, 22))
@@ -1582,7 +1572,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter.query)
                         .desired_width(210.0)
-                        .hint_text("Tìm kiếm tên, email, ghi chú..."),
+                        .hint_text(t("ui.search_profiles")),
                 );
                 if !self.filter.query.is_empty() && ui.button("×").clicked() {
                     self.filter.query.clear();
@@ -1592,11 +1582,11 @@ impl App {
                     .filter
                     .color_tag
                     .map(|t| t.label())
-                    .unwrap_or("Tất cả nhãn");
+                    .unwrap_or(t("ui.all_tags"));
                 egui::ComboBox::from_id_salt("filter_color_tag")
                     .selected_text(tag_label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.filter.color_tag, None, "Tất cả nhãn");
+                        ui.selectable_value(&mut self.filter.color_tag, None, t("ui.all_tags"));
                         for tag in ALL_COLOR_TAGS {
                             if tag == ColorTag::None {
                                 continue;
@@ -1606,7 +1596,7 @@ impl App {
                     });
 
                 egui::ComboBox::from_id_salt("sort_profiles")
-                    .selected_text(format!("Sắp xếp: {}", self.filter.sort.label()))
+                    .selected_text(tr!("ui.sort", sort = self.filter.sort.label()))
                     .show_ui(ui, |ui| {
                         for sort in ProfileSort::ALL {
                             ui.selectable_value(&mut self.filter.sort, sort, sort.label());
@@ -1639,14 +1629,14 @@ impl App {
                     ui.set_min_width(ui.available_width());
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(format!("Chưa có hồ sơ {display_name} nào được lưu"))
+                            RichText::new(tr!("ui.no_profiles", display_name = display_name))
                                 .size(15.0)
                                 .color(Color32::from_rgb(185, 192, 206)),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Hãy bấm \"Thêm tài khoản\" hoặc đăng nhập trong terminal rồi bấm \"Lưu tài khoản hiện tại\".",
+                                t("ui.add_hint"),
                             )
                             .size(12.5)
                             .color(Color32::from_rgb(130, 138, 154)),
@@ -1666,12 +1656,12 @@ impl App {
                     ui.set_min_width(ui.available_width());
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Không tìm thấy hồ sơ nào khớp bộ lọc.")
+                            RichText::new(t("ui.no_matches"))
                                 .size(14.0)
                                 .color(Color32::from_rgb(185, 192, 206)),
                         );
                         ui.add_space(6.0);
-                        if ui.button("Xoá bộ lọc").clicked() {
+                        if ui.button(t("ui.clear_filters")).clicked() {
                             self.filter.query.clear();
                             self.filter.color_tag = None;
                         }
@@ -1719,7 +1709,7 @@ impl App {
                             );
                         }
                         if is_active {
-                            badge(ui, "Đang dùng", Color32::from_rgb(30, 74, 52), Color32::from_rgb(125, 232, 170));
+                            badge(ui, t("ui.active"), Color32::from_rgb(30, 74, 52), Color32::from_rgb(125, 232, 170));
                         }
                         if let Some(plan) = profile.plan.as_deref() {
                             badge(ui, plan, Color32::from_rgb(40, 50, 74), Color32::from_rgb(156, 195, 255));
@@ -1728,7 +1718,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let switch_btn = egui::Button::new(
-                            RichText::new("Chuyển").color(Color32::WHITE).strong(),
+                            RichText::new(t("ui.switch")).color(Color32::WHITE).strong(),
                         )
                         .fill(Color32::from_rgb(46, 118, 86))
                         .corner_radius(5.0);
@@ -1736,9 +1726,9 @@ impl App {
                             pending_switch = Some(profile.id);
                         }
                         let quota_label = if is_loading_quota {
-                            "Đang kiểm tra..."
+                            t("ui.checking")
                         } else {
-                            "Kiểm tra quota"
+                            t("ui.check_quota")
                         };
                         if ui
                             .add_enabled(!is_loading_quota, egui::Button::new(quota_label))
@@ -1746,10 +1736,10 @@ impl App {
                         {
                             pending_quota = Some(profile.clone());
                         }
-                        if ui.button("Cập nhật từ hiện tại").clicked() {
+                        if ui.button(t("ui.update_current")).clicked() {
                             pending_update = Some((profile.id, profile.name.clone()));
                         }
-                        if ui.button("Sửa").clicked() {
+                        if ui.button(t("ui.edit")).clicked() {
                             pending_edit = Some((
                                 profile.id,
                                 profile.name.clone(),
@@ -1757,7 +1747,7 @@ impl App {
                                 profile.color_tag,
                             ));
                         }
-                        if ui.button("Xoá").clicked() {
+                        if ui.button(t("ui.delete")).clicked() {
                             pending_delete = Some((profile.id, profile.name.clone()));
                         }
                     });
@@ -1766,35 +1756,31 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let label = if pid == ProviderId::Agy && profile.name != profile.display_name()
-                            && !profile.name.contains(providers::agy::UNKNOWN)
+                            && !i18n::matches("providers.agy.unknown", &profile.name)
                             && providers::agy::email_in(&profile.name).is_none() {
                             &profile.name
                         } else {
-                            profile.label.as_deref().unwrap_or("Không rõ định danh")
+                            profile.label.as_deref().unwrap_or(t("ui.unknown_identity"))
                         };
-                        ui.label(RichText::new(label).size(12.5).color(Color32::from_rgb(185, 194, 210)));
+                        ui.label(RichText::new(i18n::profile_label(label)).size(12.5).color(Color32::from_rgb(185, 194, 210)));
                         ui.label(RichText::new("·").color(Color32::from_rgb(100, 108, 122)));
                         let used_str = match profile.last_used {
-                            Some(dt) => format!("Dùng lần cuối: {}", format_local_dt(dt)),
-                            None => "Chưa chuyển lần nào".to_owned(),
+                            Some(dt) => tr!("ui.last_used", time = format_local_dt(dt)),
+                            None => t("ui.never_used").to_owned(),
                         };
                         ui.label(RichText::new(used_str).size(12.0).color(Color32::from_rgb(138, 146, 162)));
                     });
 
                     if let Some(note) = profile.note.as_deref() {
                         ui.label(
-                            RichText::new(format!("Ghi chú: {note}"))
+                            RichText::new(tr!("ui.note", note = note))
                                 .size(12.0)
                                 .color(Color32::from_rgb(170, 182, 200)),
                         );
                     }
 
                     if profile.info.auth_kind == "endpoint" {
-                        ui.label(format!(
-                            "Endpoint: {} · Model: {}",
-                            profile.info.base_url.as_deref().unwrap_or("?"),
-                            profile.info.model.as_deref().unwrap_or("?")
-                        ));
+                        ui.label(tr!("ui.endpoint_info", url = profile.info.base_url.as_deref().unwrap_or("?"), model = profile.info.model.as_deref().unwrap_or("?")));
                     }
                     // Quota section
                     if let Some(report) = quota_report {
@@ -1856,20 +1842,17 @@ impl App {
         // Header row
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Phiên làm việc")
+                RichText::new(t("ui.session_title"))
                     .size(22.0)
                     .strong()
                     .color(Color32::WHITE),
             );
-            if ui.button("Làm mới ngay").clicked() {
+            if ui.button(t("ui.refresh_now")).clicked() {
                 let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
             }
             let refresh_text = match last_refreshed {
-                Some(ts) => format!(
-                    "Tự làm mới 3s · cập nhật {}",
-                    ts.with_timezone(&Local).format("%H:%M:%S")
-                ),
-                None => "Đang quét phiên...".to_owned(),
+                Some(ts) => tr!("ui.refresh_interval", time = ts.with_timezone(&Local).format("%H:%M:%S")),
+                None => t("ui.scanning").to_owned(),
             };
             ui.label(
                 RichText::new(refresh_text)
@@ -1889,35 +1872,32 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("Tổng số phiên: {}", stats.total_sessions))
+                        RichText::new(tr!("ui.total_sessions", count = stats.total_sessions))
                             .size(13.0)
                             .strong()
                             .color(Color32::WHITE),
                     );
                     badge(
                         ui,
-                        &format!("{} đang chạy", stats.running_sessions),
+                        &tr!("ui.running_sessions", count = stats.running_sessions),
                         Color32::from_rgb(28, 68, 48),
                         Color32::from_rgb(125, 232, 170),
                     );
                     badge(
                         ui,
-                        &format!("{} tạm nghỉ", stats.idle_sessions),
+                        &tr!("ui.idle_sessions", count = stats.idle_sessions),
                         Color32::from_rgb(66, 56, 26),
                         Color32::from_rgb(245, 205, 100),
                     );
                     badge(
                         ui,
-                        &format!("{} đã kết thúc", stats.finished_sessions),
+                        &tr!("ui.finished_sessions", count = stats.finished_sessions),
                         Color32::from_rgb(38, 43, 54),
                         Color32::from_rgb(175, 184, 200),
                     );
                     if stats.total_tokens.effective_total() > 0 {
                         ui.label(
-                            RichText::new(format!(
-                                "· Tổng token: {}",
-                                sessions::format_token_count(stats.total_tokens.effective_total())
-                            ))
+                            RichText::new(tr!("ui.tokens_total", count = sessions::format_token_count(stats.total_tokens.effective_total())))
                             .size(12.5)
                             .strong()
                             .color(Color32::from_rgb(155, 200, 255)),
@@ -1928,7 +1908,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Token theo công cụ:")
+                        RichText::new(t("ui.tokens_tool"))
                             .size(11.5)
                             .color(Color32::from_rgb(150, 160, 178)),
                     );
@@ -1954,7 +1934,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("Token theo hồ sơ:")
+                            RichText::new(t("ui.tokens_profile"))
                                 .size(11.5)
                                 .color(Color32::from_rgb(150, 160, 178)),
                         );
@@ -1980,7 +1960,7 @@ impl App {
             ui.add(
                 egui::TextEdit::singleline(&mut self.session_query)
                     .desired_width(220.0)
-                    .hint_text("Tìm dự án, tiêu đề, ID, tài khoản..."),
+                    .hint_text(t("ui.search_sessions")),
             );
             if !self.session_query.is_empty() && ui.button("×").clicked() {
                 self.session_query.clear();
@@ -1989,11 +1969,11 @@ impl App {
             let tool_text = self
                 .session_tool_filter
                 .map(|t| t.display_name())
-                .unwrap_or("Tất cả công cụ");
+                .unwrap_or(t("ui.all_tools"));
             egui::ComboBox::from_id_salt("session_tool_filter")
                 .selected_text(tool_text)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.session_tool_filter, None, "Tất cả công cụ");
+                    ui.selectable_value(&mut self.session_tool_filter, None, t("ui.all_tools"));
                     for pid in ALL_PROVIDERS {
                         ui.selectable_value(
                             &mut self.session_tool_filter,
@@ -2006,14 +1986,14 @@ impl App {
             let status_text = self
                 .session_status_filter
                 .map(|s| s.label())
-                .unwrap_or("Tất cả trạng thái");
+                .unwrap_or(t("ui.all_statuses"));
             egui::ComboBox::from_id_salt("session_status_filter")
                 .selected_text(status_text)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut self.session_status_filter,
                         None,
-                        "Tất cả trạng thái",
+                        t("ui.all_statuses"),
                     );
                     for st in [
                         SessionStatus::Running,
@@ -2068,7 +2048,7 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.label(
-                                            RichText::new("Không tìm thấy phiên nào khớp bộ lọc.")
+                                            RichText::new(t("ui.no_sessions"))
                                                 .size(12.5)
                                                 .color(Color32::from_rgb(160, 168, 184)),
                                         );
@@ -2109,12 +2089,9 @@ impl App {
                                             badge(ui, s.status.label(), st_fill, st_fg);
                                             if s.tokens.effective_total() > 0 {
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "{} tok",
-                                                        sessions::format_token_count(
+                                                    RichText::new(tr!("ui.tokens_short", count = sessions::format_token_count(
                                                             s.tokens.effective_total()
-                                                        )
-                                                    ))
+                                                        )))
                                                     .size(11.0)
                                                     .color(Color32::from_rgb(145, 165, 195)),
                                                 );
@@ -2137,10 +2114,10 @@ impl App {
                                             .as_deref()
                                             .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
                                             .or(s.project_dir.as_deref())
-                                            .unwrap_or("(Chưa rõ thư mục)");
+                                            .unwrap_or(t("ui.unknown_folder"));
                                         let proj_lbl = ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!("Dự án: {proj_text}"))
+                                                RichText::new(tr!("ui.project", proj_text = proj_text))
                                                     .size(11.5)
                                                     .color(Color32::from_rgb(172, 182, 198)),
                                             )
@@ -2155,7 +2132,7 @@ impl App {
                                             .map(format_local_short)
                                             .unwrap_or_else(|| "?".to_owned());
                                         let acct_str =
-                                            s.account_label.as_deref().unwrap_or("Chưa gắn hồ sơ");
+                                            s.account_label.as_deref().unwrap_or(t("ui.unlinked"));
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(format!("{last_str} · {acct_str}"))
@@ -2168,7 +2145,7 @@ impl App {
                                         if s.partial_only {
                                             ui.add_space(2.0);
                                             ui.label(
-                                                RichText::new("agy: chỉ xem được trạng thái/nhật ký")
+                                                RichText::new(t("ui.agy_limited"))
                                                     .size(10.5)
                                                     .color(Color32::from_rgb(240, 190, 85)),
                                             );
@@ -2204,7 +2181,7 @@ impl App {
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Chọn một phiên ở danh sách bên trái để xem dòng thời gian.",
+                                            t("ui.select_session"),
                                         )
                                         .size(13.5)
                                         .color(Color32::from_rgb(162, 172, 190)),
@@ -2257,17 +2234,12 @@ impl App {
                                     .color(Color32::WHITE),
                             );
 
-                            let mut meta_parts = vec![format!("ID: {}", summary.id)];
+                            let mut meta_parts = vec![tr!("ui.id", id = summary.id)];
                             if let Some(dir) = summary.project_dir.as_deref() {
-                                meta_parts.push(format!("Dự án: {dir}"));
+                                meta_parts.push(tr!("ui.project_dir", dir = dir));
                             }
                             if summary.tokens.effective_total() > 0 {
-                                meta_parts.push(format!(
-                                    "Token: {} (vào {}, ra {})",
-                                    summary.tokens.effective_total(),
-                                    summary.tokens.input_tokens,
-                                    summary.tokens.output_tokens
-                                ));
+                                meta_parts.push(tr!("ui.token_detail", total = summary.tokens.effective_total(), input = summary.tokens.input_tokens, output = summary.tokens.output_tokens));
                             }
                             ui.label(
                                 RichText::new(meta_parts.join(" · "))
@@ -2286,7 +2258,7 @@ impl App {
                                         ui.set_min_width(ui.available_width());
                                         ui.label(
                                             RichText::new(
-                                                "agy: chỉ xem được trạng thái/nhật ký (phiên này không có transcript.jsonl văn bản thuần).",
+                                                t("ui.agy_transcript"),
                                             )
                                             .size(11.5)
                                             .color(Color32::from_rgb(248, 220, 145)),
@@ -2301,14 +2273,14 @@ impl App {
                                     .as_deref()
                                     .is_some_and(|d| Path::new(d).exists());
                                 if ui
-                                    .add_enabled(has_dir, egui::Button::new("Mở thư mục dự án"))
+                                    .add_enabled(has_dir, egui::Button::new(t("ui.open_folder")))
                                     .clicked()
                                 {
                                     if let Some(dir) = summary.project_dir.as_deref() {
                                         if let Err(err) = Command::new("explorer.exe").arg(dir).spawn() {
                                             self.core.lock().unwrap().set_notice(
                                                 NoticeKind::Error,
-                                                format!("Không mở được thư mục: {err}"),
+                                                tr!("ui.open_failed", err = err),
                                             );
                                         }
                                     }
@@ -2317,21 +2289,21 @@ impl App {
                                 let resume_cmd = sessions::resume_command(summary.tool, &summary.id);
                                 let resume_btn = ui.add_enabled(
                                     resume_cmd.is_some(),
-                                    egui::Button::new("Sao chép lệnh tiếp tục"),
+                                    egui::Button::new(t("ui.copy_resume")),
                                 );
                                 if resume_btn.clicked() {
                                     if let Some(cmd) = resume_cmd {
                                         ctx.copy_text(cmd.clone());
                                         self.core.lock().unwrap().set_notice(
                                             NoticeKind::Success,
-                                            format!("Đã sao chép lệnh: {cmd}"),
+                                            tr!("ui.copied_command", cmd = cmd),
                                         );
                                     }
                                 } else if summary.tool == ProviderId::Agy {
-                                    resume_btn.on_hover_text("agy không hỗ trợ lệnh resume qua CLI");
+                                    resume_btn.on_hover_text(t("ui.no_resume"));
                                 }
 
-                                if ui.button("Xuất Markdown").clicked() {
+                                if ui.button(t("ui.export_markdown")).clicked() {
                                     let default_name = format!(
                                         "{}-{}.md",
                                         summary.tool.slug(),
@@ -2349,23 +2321,20 @@ impl App {
                                         match fsutil::atomic_write(&path, md.as_bytes()) {
                                             Ok(()) => core.set_notice(
                                                 NoticeKind::Success,
-                                                format!(
-                                                    "Đã xuất Markdown (đã che bí mật) tới {}",
-                                                    path.display()
-                                                ),
+                                                tr!("ui.exported_markdown", path = path.display()),
                                             ),
                                             Err(err) => core.set_notice(
                                                 NoticeKind::Error,
-                                                format!("Xuất Markdown thất bại: {err:#}"),
+                                                tr!("ui.export_failed", err = format!("{err:#}")),
                                             ),
                                         }
                                     }
                                 }
 
                                 let scroll_label = if self.session_auto_scroll {
-                                    "Dừng cuộn"
+                                    t("ui.pause_scroll")
                                 } else {
-                                    "Tiếp tục cuộn"
+                                    t("ui.resume_scroll")
                                 };
                                 if ui.button(scroll_label).clicked() {
                                     self.session_auto_scroll = !self.session_auto_scroll;
@@ -2376,7 +2345,7 @@ impl App {
                     if selected_truncated {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Đang hiển thị 2 MB cuối của tệp nhật ký lớn (đã che bí mật).")
+                            RichText::new(t("ui.large_log"))
                                 .size(11.0)
                                 .color(Color32::from_rgb(150, 165, 190)),
                         );
@@ -2384,7 +2353,7 @@ impl App {
                     if let Some(err) = event_error.as_deref() {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("Lỗi đọc log: {err}"))
+                            RichText::new(tr!("ui.log_error", err = err))
                                 .size(11.5)
                                 .color(Color32::from_rgb(245, 130, 130)),
                         );
@@ -2400,7 +2369,7 @@ impl App {
                         .show(ui, |ui| {
                             if selected_events.is_empty() {
                                 ui.label(
-                                    RichText::new("(Chưa có sự kiện nào trong đoạn nhật ký này)")
+                                    RichText::new(t("ui.no_events"))
                                         .size(12.5)
                                         .color(Color32::from_rgb(135, 145, 162)),
                                 );
@@ -2420,7 +2389,37 @@ impl App {
         }
     }
 
+    fn render_language(&mut self, ui: &mut egui::Ui) {
+        let mut choice = self.core.lock().unwrap().settings.language;
+        let original = choice;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(t("app.language"));
+            ui.radio_value(&mut choice, Language::Auto, t("app.auto"));
+            ui.radio_value(&mut choice, Language::En, t("app.english"));
+            ui.radio_value(&mut choice, Language::Vi, t("app.vietnamese"));
+        });
+        if original == choice { return; }
+        let mut core = self.core.lock().unwrap();
+        let mut settings = core.settings.clone();
+        settings.language = choice;
+        if let Err(error) = settings::save_settings(&core.vault_root, &settings) {
+            core.set_notice(NoticeKind::Error, tr!("app.save_error", error=error));
+            return;
+        }
+        core.settings = settings;
+        i18n::activate(choice);
+        core.refresh_all_statuses();
+        core.set_notice(NoticeKind::Info, t("app.changed"));
+        drop(core);
+        self.sync_tray();
+        self.stats.language_changed();
+        let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(t("main.title").into()));
+        ui.ctx().request_repaint();
+    }
+
     fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
+        self.render_language(ui);
         let (mut settings, schedule_snapshot, loading_count) = {
             let core = self.core.lock().unwrap();
             (
@@ -2433,9 +2432,9 @@ impl App {
         let prev_startup = settings.launch_on_startup;
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Cài đặt").size(22.0).strong().color(Color32::WHITE));
+            ui.label(RichText::new(t("ui.settings")).size(22.0).strong().color(Color32::WHITE));
             if ui
-                .add_enabled(loading_count == 0, egui::Button::new("Kiểm tra quota ngay"))
+                .add_enabled(loading_count == 0, egui::Button::new(t("ui.check_now")))
                 .clicked()
             {
                 let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
@@ -2446,13 +2445,13 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             stats::editor(ui, &mut settings.prices);
             ui.separator();
-            ui.strong("Ghi nhớ lựa chọn");
+            ui.strong(t("ui.remember"));
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut settings.switch_policy, Policy::Ask, "Hỏi mỗi lần");
-                ui.radio_value(&mut settings.switch_policy, Policy::Close, "Luôn tắt hết");
-                ui.radio_value(&mut settings.switch_policy, Policy::Now, "Luôn chuyển luôn");
+                ui.radio_value(&mut settings.switch_policy, Policy::Ask, t("ui.ask"));
+                ui.radio_value(&mut settings.switch_policy, Policy::Close, t("ui.close_all"));
+                ui.radio_value(&mut settings.switch_policy, Policy::Now, t("ui.switch_now"));
             });
-            ui.small("Áp dụng cả ở khay. Luôn tắt hết vẫn cần xác nhận danh sách trước khi đóng.");
+            ui.small(t("ui.tray_policy"));
             ui.separator();
             // Section 1: Quota schedule & alerts (V2-3)
             egui::Frame::NONE
@@ -2463,23 +2462,23 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
-                        RichText::new("Kiểm tra quota định kỳ & Cảnh báo")
+                        RichText::new(t("ui.quota_settings"))
                             .size(15.5)
                             .strong()
                             .color(Color32::WHITE),
                     );
                     ui.add_space(8.0);
 
-                    ui.checkbox(&mut settings.auto_check_quota, "Tự kiểm tra quota");
+                    ui.checkbox(&mut settings.auto_check_quota, t("ui.auto_check"));
                     ui.add_space(6.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Chu kỳ kiểm tra:");
+                        ui.label(t("ui.interval"));
                         for mins in ALLOWED_INTERVALS {
                             if ui
                                 .selectable_label(
                                     settings.quota_interval_minutes == mins,
-                                    format!("{mins} phút"),
+                                    tr!("ui.minutes", mins = mins),
                                 )
                                 .clicked()
                             {
@@ -2490,22 +2489,22 @@ impl App {
                     ui.add_space(6.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Phạm vi:");
+                        ui.label(t("ui.scope"));
                         ui.radio_value(
                             &mut settings.quota_check_scope,
                             QuotaCheckScope::ActiveOnly,
-                            "Chỉ kiểm tra tài khoản đang dùng",
+                            t("ui.active_only"),
                         );
                         ui.radio_value(
                             &mut settings.quota_check_scope,
                             QuotaCheckScope::AllOAuth,
-                            "Tất cả hồ sơ OAuth",
+                            t("ui.all_oauth"),
                         );
                     });
                     ui.add_space(6.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut settings.low_quota_alert_enabled, "Cảnh báo khi còn dưới");
+                        ui.checkbox(&mut settings.low_quota_alert_enabled, t("ui.low_quota"));
                         let mut threshold = i32::from(settings.low_quota_threshold_percent);
                         let drag = egui::DragValue::new(&mut threshold)
                             .range(1..=95)
@@ -2518,7 +2517,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "Quy tắc an toàn: chỉ gọi đọc (không làm mới/xoay vòng token), tự bỏ qua hồ sơ hết hạn, backoff khi lỗi và tạm dừng 30 phút cho công cụ gặp HTTP 429.",
+                            t("ui.safety"),
                         )
                         .size(11.5)
                         .color(Color32::from_rgb(142, 150, 166)),
@@ -2528,7 +2527,7 @@ impl App {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Trạng thái bộ lập lịch:")
+                        RichText::new(t("ui.scheduler"))
                             .size(12.5)
                             .strong()
                             .color(Color32::from_rgb(195, 205, 220)),
@@ -2536,24 +2535,24 @@ impl App {
                     let now = Utc::now();
                     for pid in ALL_PROVIDERS {
                         let summary = match schedule_snapshot.providers.get(&pid) {
-                            None => "chưa chạy".to_owned(),
+                            None => t("ui.not_run").to_owned(),
                             Some(st) if st.rate_limited_until.is_some_and(|u| u > now) => {
                                 let until = st.rate_limited_until.unwrap();
-                                format!("tạm dừng 429 tới {}", until.with_timezone(&Local).format("%H:%M"))
+                                tr!("ui.paused", time = until.with_timezone(&Local).format("%H:%M"))
                             }
                             Some(st) if st.consecutive_errors > 0 => {
                                 let next = st
                                     .next_allowed_at
                                     .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
                                     .unwrap_or_else(|| "?".into());
-                                format!("backoff (lỗi liên tiếp: {}), thử lại lúc {}", st.consecutive_errors, next)
+                                tr!("ui.backoff", errors = st.consecutive_errors, time = next)
                             }
                             Some(st) => {
                                 let last = st
                                     .last_attempt_at
                                     .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
-                                    .unwrap_or_else(|| "chưa chạy".into());
-                                format!("kiểm tra gần nhất lúc {last}")
+                                    .unwrap_or_else(|| t("ui.not_run").into());
+                                tr!("ui.last_check", last = last)
                             }
                         };
                         ui.label(
@@ -2575,7 +2574,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
-                        RichText::new("Khay hệ thống & Khởi động")
+                        RichText::new(t("ui.tray_settings"))
                             .size(15.5)
                             .strong()
                             .color(Color32::WHITE),
@@ -2584,24 +2583,24 @@ impl App {
 
                     ui.checkbox(
                         &mut settings.minimize_to_tray_on_close,
-                        "Đóng cửa sổ = thu xuống khay",
+                        t("ui.minimize"),
                     );
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut settings.start_minimized_to_tray,
-                        "Khởi động thu nhỏ trong khay",
+                        t("ui.minimized"),
                     );
                     ui.add_space(4.0);
-                    ui.checkbox(&mut settings.launch_on_startup, "Chạy cùng Windows");
+                    ui.checkbox(&mut settings.launch_on_startup, t("ui.startup"));
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut settings.session_notifications_enabled,
-                        "Thông báo khay hệ thống khi phiên kết thúc hoặc nghi treo (>10 phút)",
+                        t("ui.notify"),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Nhấp chuột phải vào biểu tượng ở khay hệ thống để chuyển nhanh hồ sơ, xem quota 5h, hoặc thoát hoàn toàn ứng dụng.",
+                            t("ui.tray_hint"),
                         )
                         .size(11.5)
                         .color(Color32::from_rgb(142, 150, 166)),
@@ -2619,7 +2618,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
-                        RichText::new("Sao lưu & Di chuyển kho (Xuất / Nhập mã hoá)")
+                        RichText::new(t("ui.vault_title"))
                             .size(15.5)
                             .strong()
                             .color(Color32::WHITE),
@@ -2627,14 +2626,14 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Xuất toàn bộ hồ sơ thành một tệp mã hoá bằng mật khẩu (AES-256-GCM + PBKDF2-HMAC-SHA256) để chuyển sang máy khác.",
+                            t("ui.vault_hint"),
                         )
                         .size(12.0)
                         .color(Color32::from_rgb(162, 172, 188)),
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Xuất kho mã hoá...").clicked() {
+                        if ui.button(t("ui.export_action")).clicked() {
                             let default_path = vault_crypto::pick_export_file_path(
                                 self.main_hwnd.load(Ordering::SeqCst),
                             )
@@ -2648,7 +2647,7 @@ impl App {
                                 error: None,
                             });
                         }
-                        if ui.button("Nhập kho mã hoá...").clicked() {
+                        if ui.button(t("ui.import_action")).clicked() {
                             let default_path = vault_crypto::pick_import_file_path(
                                 self.main_hwnd.load(Ordering::SeqCst),
                             )
@@ -2682,14 +2681,14 @@ impl App {
                 if let Some(err) = startup_err {
                     core.set_notice(
                         NoticeKind::Error,
-                        format!("Không thể cập nhật Chạy cùng Windows: {err}"),
+                        tr!("ui.startup_error", err = err),
                     );
                 } else {
                     match settings::save_settings(&core.vault_root, &settings) {
-                        Ok(()) => core.set_notice(NoticeKind::Success, "Đã lưu cài đặt."),
+                        Ok(()) => core.set_notice(NoticeKind::Success, t("ui.saved")),
                         Err(err) => core.set_notice(
                             NoticeKind::Error,
-                            format!("Lưu settings.json thất bại: {err:#}"),
+                            tr!("ui.settings_error", err = format!("{err:#}")),
                         ),
                     }
                 }
@@ -2724,18 +2723,18 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("Nhật ký hoạt động ({}/200 dòng, đã che token)", entries.len()))
+                        RichText::new(tr!("ui.log_title", count = entries.len()))
                             .size(12.5)
                             .strong()
                             .color(Color32::from_rgb(205, 214, 228)),
                     );
-                    if ui.button("Ẩn").clicked() {
+                    if ui.button(t("ui.hide")).clicked() {
                         self.show_log_panel = false;
                     }
-                    if ui.button("Xoá").clicked() {
+                    if ui.button(t("ui.clear")).clicked() {
                         self.core.lock().unwrap().logs.clear();
                     }
-                    if ui.button("Sao chép").clicked() {
+                    if ui.button(t("ui.copy")).clicked() {
                         ctx.copy_text(formatted_all.clone());
                     }
                 });
@@ -2747,7 +2746,7 @@ impl App {
                     .show(ui, |ui| {
                         if entries.is_empty() {
                             ui.label(
-                                RichText::new("(Chưa có dòng nhật ký nào)")
+                                RichText::new(t("ui.empty_log"))
                                     .size(11.5)
                                     .color(Color32::from_rgb(125, 134, 150)),
                             );
@@ -2784,7 +2783,7 @@ impl App {
         if self.pre_switch_rx.is_some() {
             egui::Modal::new("switch_pending".into()).show(ctx, |ui| {
                 ui.spinner();
-                ui.label("Đang xử lý tiến trình trước khi chuyển…");
+                ui.label(t("ui.pending"));
             });
             return;
         }
@@ -2806,23 +2805,23 @@ impl App {
                     key,
                     model,
                 } => {
-                    egui::Window::new("Thêm endpoint thủ công")
+                    egui::Window::new(t("ui.add_endpoint"))
                         .collapsible(false)
                         .vscroll(true)
                         .max_height(ctx.screen_rect().height() - 80.0)
                         .default_width(380.0)
                         .min_width(260.0)
                         .show(ctx, |ui| {
-                            ui.label("Tên");
+                            ui.label(t("ui.name"));
                             ui.text_edit_singleline(name);
-                            ui.label("Base URL");
+                            ui.label(t("ui.base_url"));
                             ui.text_edit_singleline(base_url);
-                            ui.label("API key");
+                            ui.label(t("ui.api_key"));
                             ui.add(egui::TextEdit::singleline(key).password(true));
-                            ui.label("Model");
+                            ui.label(t("ui.model"));
                             ui.text_edit_singleline(model);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Lưu").clicked() {
+                                if ui.button(t("ui.save")).clicked() {
                                     action_endpoint = Some((
                                         *provider,
                                         name.clone(),
@@ -2831,7 +2830,7 @@ impl App {
                                         model.clone(),
                                     ));
                                 }
-                                if ui.button("Hủy").clicked() {
+                                if ui.button(t("ui.cancel")).clicked() {
                                     close_modal = true;
                                 }
                             });
@@ -2843,12 +2842,12 @@ impl App {
                     duplicate,
                     activate,
                 } => {
-                    dialog(ctx, "Lưu tài khoản hiện tại", 380.0)
+                    dialog(ctx, t("ui.save_current"), 380.0)
                         .show(ctx, |ui| {
                             if let Some((dup_id, dup_name)) = duplicate.as_ref() {
-                                ui.label(format!("Cập nhật hồ sơ có sẵn \"{dup_name}\"?"));
+                                ui.label(tr!("ui.duplicate", dup_name = dup_name));
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Cập nhật").clicked() {
+                                    if ui.button(t("ui.update")).clicked() {
                                         action_save = Some((
                                             *provider,
                                             Some(*dup_id),
@@ -2858,7 +2857,7 @@ impl App {
                                         ));
                                         close_modal = true;
                                     }
-                                    if ui.button("Hủy").clicked() {
+                                    if ui.button(t("ui.cancel")).clicked() {
                                         close_modal = true;
                                     }
                                 });
@@ -2871,12 +2870,12 @@ impl App {
                     note,
                     color_tag,
                 } => {
-                    dialog(ctx, "Chỉnh sửa hồ sơ", 380.0)
+                    dialog(ctx, t("ui.edit_profile"), 380.0)
                         .show(ctx, |ui| {
-                            ui.label("Tên hồ sơ:");
+                            ui.label(t("ui.profile_name"));
                             ui.text_edit_singleline(name);
                             ui.add_space(6.0);
-                            ui.label("Nhãn màu:");
+                            ui.label(t("ui.color_tag"));
                             egui::ComboBox::from_id_salt("edit_profile_color_tag")
                                 .selected_text(color_tag.label())
                                 .show_ui(ui, |ui| {
@@ -2885,16 +2884,16 @@ impl App {
                                     }
                                 });
                             ui.add_space(6.0);
-                            ui.label("Ghi chú:");
+                            ui.label(t("ui.notes"));
                             ui.add(
                                 egui::TextEdit::multiline(note)
                                     .desired_rows(3)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text("Ghi chú tuỳ chọn cho tài khoản này..."),
+                                    .hint_text(t("ui.notes_hint")),
                             );
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Lưu thay đổi").clicked() {
+                                if ui.button(t("ui.save_changes")).clicked() {
                                     action_edit_profile = Some((
                                         *id,
                                         name.clone(),
@@ -2903,29 +2902,27 @@ impl App {
                                     ));
                                     close_modal = true;
                                 }
-                                if ui.button("Huỷ").clicked() {
+                                if ui.button(t("ui.cancel")).clicked() {
                                     close_modal = true;
                                 }
                             });
                         });
                 }
                 Modal::ConfirmDelete { id, name } => {
-                    dialog(ctx, "Xác nhận xoá hồ sơ", 340.0)
+                    dialog(ctx, t("ui.confirm_delete"), 340.0)
                         .show(ctx, |ui| {
-                            ui.label(format!(
-                                "Bạn có chắc muốn xoá hồ sơ \"{name}\"? Thao tác này không ảnh hưởng đến phiên đang đăng nhập hiện tại."
-                            ));
+                            ui.label(tr!("ui.delete_prompt", name = name));
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
                                 let del_btn = egui::Button::new(
-                                    RichText::new("Xoá hồ sơ").color(Color32::WHITE).strong(),
+                                    RichText::new(t("ui.delete_profile")).color(Color32::WHITE).strong(),
                                 )
                                 .fill(Color32::from_rgb(185, 55, 55));
                                 if ui.add(del_btn).clicked() {
                                     action_delete = Some((*id, name.clone()));
                                     close_modal = true;
                                 }
-                                if ui.button("Huỷ").clicked() {
+                                if ui.button(t("ui.cancel")).clicked() {
                                     close_modal = true;
                                 }
                             });
@@ -2936,39 +2933,38 @@ impl App {
                     let mut choice = None;
                     let response = egui::Modal::new(egui::Id::new(("switch", confirm))).show(ctx, |ui| {
                         ui.set_width(470.0);
-                        ui.heading(if confirm { "Xác nhận tắt tiến trình" } else { "Chuyển tài khoản" });
+                        ui.heading(if confirm { t("ui.confirm_close") } else { t("ui.switch_title") });
                         ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
-                        ui.label(format!("Phiên Running: {}", request.running().count()));
+                        ui.label(tr!("ui.live_count", count = request.running().count()));
                         egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
                             for p in &request.processes {
                                 let running = request.running().any(|s| s.pid == Some(p.pid));
-                                let status = if running { "Có" } else if request.running().any(|s| s.pid.is_none()) {
-                                    "Chưa rõ PID"
-                                } else { "Không" };
-                                ui.label(format!("{} · PID {} · Running: {status}{}", p.name, p.pid,
-                                    if !p.stoppable { " · Chưa xác minh" } else { "" }));
+                                let status = if running { t("ui.yes") } else if request.running().any(|s| s.pid.is_none()) {
+                                    t("ui.unknown_pid")
+                                } else { t("ui.no") };
+                                ui.label(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" }));
                                 for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
                                     if let Some(dir) = &session.project_dir { ui.small(dir); }
                                 }
                             }
                             for s in request.running().filter(|s| s.pid.is_none()) {
-                                if let Some(dir) = &s.project_dir { ui.small(format!("Running · {dir} (không rõ PID)")); }
+                                if let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
                             }
                         });
                         ui.separator();
                         if confirm {
-                            ui.colored_label(Color32::YELLOW, "Sẽ yêu cầu đóng các PID trên. Sau 4 giây, tiến trình còn lại sẽ bị buộc dừng. Có thể mất dữ liệu chưa lưu.");
+                            ui.colored_label(Color32::YELLOW, t("ui.close_warning"));
                         } else if !request.can_close() {
-                            ui.label("Không xác minh được đầy đủ tiến trình. Hãy tự đóng phiên hoặc huỷ và thử lại.");
+                            ui.label(t("ui.verify_failed"));
                         }
-                        let cancel = ui.button("Huỷ");
+                        let cancel = ui.button(t("ui.cancel"));
                         if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
                         if cancel.clicked() { choice = Some(Choice::default()); }
-                        let close_text = if confirm { "Xác nhận tắt và chuyển" } else { "Tắt hết tiến trình liên quan rồi chuyển" };
+                        let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
                         if ui.add_enabled(request.can_close(), egui::Button::new(close_text)).clicked() {
                             choice = Some(Choice::Close);
                         }
-                        if !confirm && ui.button("Chuyển nhưng tôi tự tắt để áp dụng").clicked() {
+                        if !confirm && ui.button(t("ui.manual_switch")).clicked() {
                             choice = Some(Choice::Now);
                         }
                     });
@@ -2983,7 +2979,7 @@ impl App {
                     }
                 }
                 Modal::AddAccount { provider } => {
-                    dialog(ctx, format!("Thêm tài khoản — {}", provider.display_name()), 440.0)
+                    dialog(ctx, tr!("ui.add_provider", provider = provider.display_name()), 440.0)
                         .show(ctx, |ui| {
                             let is_running =
                                 matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
@@ -2991,14 +2987,14 @@ impl App {
                             match provider {
                                 ProviderId::Codex => {
                                     ui.label(
-                                        "Đăng nhập bằng CLI `codex` chính thức trong thư mục tạm cô lập (không chạm phiên đang dùng; tự động lưu ở chế độ `file`).",
+                                        t("ui.codex_hint"),
                                     );
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
                                         if ui
                                             .add_enabled(
                                                 !is_running,
-                                                egui::Button::new("Đăng nhập qua trình duyệt (`codex login`)"),
+                                                egui::Button::new(t("ui.browser_login")),
                                             )
                                             .clicked()
                                         {
@@ -3008,7 +3004,7 @@ impl App {
                                         if ui
                                             .add_enabled(
                                                 !is_running,
-                                                egui::Button::new("Đăng nhập bằng mã thiết bị"),
+                                                egui::Button::new(t("ui.device_login")),
                                             )
                                             .clicked()
                                         {
@@ -3019,13 +3015,13 @@ impl App {
                                 }
                                 ProviderId::Claude => {
                                     ui.label(
-                                        "Đăng nhập bằng CLI `claude` chính thức trong thư mục tạm cô lập (`CLAUDE_CONFIG_DIR`). Nếu `claude auth login` không được hỗ trợ, ứng dụng sẽ mở cửa sổ `claude` riêng để bạn gõ `/login`.",
+                                        t("ui.claude_hint"),
                                     );
                                     ui.add_space(8.0);
                                     if ui
                                         .add_enabled(
                                             !is_running,
-                                            egui::Button::new("Bắt đầu đăng nhập (`claude auth login`)"),
+                                            egui::Button::new(t("ui.claude_login")),
                                         )
                                         .clicked()
                                     {
@@ -3035,12 +3031,12 @@ impl App {
                                 }
                                 ProviderId::Agy => {
                                     ui.label(
-                                        "agy lưu token trong Windows Credential Manager dùng chung trên toàn hệ thống, nên không thể đăng nhập cô lập mà không chạm phiên đang dùng.",
+                                        t("ui.agy_hint"),
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(
-                                            "Hướng dẫn: hãy đăng xuất / đăng nhập tài khoản mới bằng lệnh `agy` trong terminal, sau đó bấm nút \"Lưu tài khoản hiện tại\".",
+                                            t("ui.agy_steps"),
                                         )
                                         .color(Color32::from_rgb(175, 200, 235)),
                                     );
@@ -3078,8 +3074,8 @@ impl App {
                                                 .show(ui, |ui| {
                                                     if let Some(url) = &device_auth.url {
                                                         ui.horizontal_wrapped(|ui| {
-                                                            ui.label(format!("URL: {url}"));
-                                                            if ui.button("Sao chép URL").clicked() {
+                                                            ui.label(tr!("ui.url", url = url));
+                                                            if ui.button(t("ui.copy_url")).clicked() {
                                                                 ctx.copy_text(url.clone());
                                                             }
                                                         });
@@ -3087,11 +3083,11 @@ impl App {
                                                     if let Some(code) = &device_auth.code {
                                                         ui.horizontal_wrapped(|ui| {
                                                             ui.label(
-                                                                RichText::new(format!("Mã thiết bị: {code}"))
+                                                                RichText::new(tr!("ui.device_code", code = code))
                                                                     .strong()
                                                                     .color(Color32::WHITE),
                                                             );
-                                                            if ui.button("Sao chép mã").clicked() {
+                                                            if ui.button(t("ui.copy_code")).clicked() {
                                                                 ctx.copy_text(code.clone());
                                                             }
                                                         });
@@ -3116,19 +3112,19 @@ impl App {
                                     }
                                     LoginState::Succeeded { .. } => {
                                         ui.label(
-                                            RichText::new("Đăng nhập thành công! Đang lưu vào kho...")
+                                            RichText::new(t("ui.sign_success"))
                                                 .color(Color32::from_rgb(125, 232, 170)),
                                         );
                                     }
                                     LoginState::Cancelled => {
                                         ui.label(
-                                            RichText::new("Đã hủy tiến trình đăng nhập.")
+                                            RichText::new(t("ui.sign_cancelled"))
                                                 .color(Color32::from_rgb(235, 195, 95)),
                                         );
                                     }
                                     LoginState::Failed(err) => {
                                         ui.label(
-                                            RichText::new(format!("Lỗi: {err}"))
+                                            RichText::new(tr!("ui.error", err = err))
                                                 .color(Color32::from_rgb(245, 130, 130)),
                                         );
                                     }
@@ -3138,10 +3134,10 @@ impl App {
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
                                 if is_running {
-                                    if ui.button("Hủy").clicked() {
+                                    if ui.button(t("ui.cancel")).clicked() {
                                         action_cancel_login = true;
                                     }
-                                } else if ui.button("Đóng").clicked() {
+                                } else if ui.button(t("ui.close")).clicked() {
                                     close_modal = true;
                                 }
                             });
@@ -3154,36 +3150,36 @@ impl App {
                     show_passphrase,
                     error,
                 } => {
-                    dialog(ctx, "Xuất kho mã hoá", 430.0)
+                    dialog(ctx, t("ui.export_title"), 430.0)
                         .show(ctx, |ui| {
-                            ui.label("Tệp đích (.aiswitch):");
+                            ui.label(t("ui.destination"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(path)
                                         .desired_width(310.0)
                                         .hint_text(r"C:\...\aiswitching-vault.aiswitch"),
                                 );
-                                if ui.button("Chọn tệp...").clicked() {
+                                if ui.button(t("ui.choose_file")).clicked() {
                                     if let Some(p) = vault_crypto::pick_export_file_path(owner_hwnd) {
                                         *path = p.to_string_lossy().into_owned();
                                     }
                                 }
                             });
                             ui.add_space(6.0);
-                            ui.label("Mật khẩu mã hoá (tối thiểu 8 ký tự):");
+                            ui.label(t("ui.encrypt_password"));
                             ui.add(
                                 egui::TextEdit::singleline(passphrase)
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(4.0);
-                            ui.label("Nhập lại mật khẩu:");
+                            ui.label(t("ui.confirm_password"));
                             ui.add(
                                 egui::TextEdit::singleline(confirm_passphrase)
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.checkbox(show_passphrase, "Hiện mật khẩu");
+                            ui.checkbox(show_passphrase, t("ui.show_password"));
                             if let Some(err) = error.as_deref() {
                                 ui.label(
                                     RichText::new(err)
@@ -3193,14 +3189,14 @@ impl App {
                             }
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Xuất kho").clicked() {
+                                if ui.button(t("ui.export_vault")).clicked() {
                                     action_export = Some((
                                         path.clone(),
                                         passphrase.clone(),
                                         confirm_passphrase.clone(),
                                     ));
                                 }
-                                if ui.button("Hủy").clicked() {
+                                if ui.button(t("ui.cancel")).clicked() {
                                     close_modal = true;
                                 }
                             });
@@ -3213,32 +3209,32 @@ impl App {
                     overwrite_duplicates,
                     error,
                 } => {
-                    dialog(ctx, "Nhập kho mã hoá", 430.0)
+                    dialog(ctx, t("ui.import_title"), 430.0)
                         .show(ctx, |ui| {
-                            ui.label("Tệp kho mã hoá (.aiswitch):");
+                            ui.label(t("ui.vault_file"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(path)
                                         .desired_width(310.0)
                                         .hint_text(r"C:\...\aiswitching-vault.aiswitch"),
                                 );
-                                if ui.button("Chọn tệp...").clicked() {
+                                if ui.button(t("ui.choose_file")).clicked() {
                                     if let Some(p) = vault_crypto::pick_import_file_path(owner_hwnd) {
                                         *path = p.to_string_lossy().into_owned();
                                     }
                                 }
                             });
                             ui.add_space(6.0);
-                            ui.label("Mật khẩu giải mã:");
+                            ui.label(t("ui.decrypt_password"));
                             ui.add(
                                 egui::TextEdit::singleline(passphrase)
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.checkbox(show_passphrase, "Hiện mật khẩu");
+                            ui.checkbox(show_passphrase, t("ui.show_password"));
                             ui.checkbox(
                                 overwrite_duplicates,
-                                "Ghi đè hồ sơ trùng định danh (mặc định bỏ qua)",
+                                t("ui.overwrite"),
                             );
                             if let Some(err) = error.as_deref() {
                                 ui.label(
@@ -3249,14 +3245,14 @@ impl App {
                             }
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Nhập kho").clicked() {
+                                if ui.button(t("ui.import_vault")).clicked() {
                                     action_import = Some((
                                         path.clone(),
                                         passphrase.clone(),
                                         *overwrite_duplicates,
                                     ));
                                 }
-                                if ui.button("Hủy").clicked() {
+                                if ui.button(t("ui.cancel")).clicked() {
                                     close_modal = true;
                                 }
                             });
@@ -3313,8 +3309,8 @@ impl App {
                 };
                 core.refresh_provider_status(pid);
                 match result {
-                    Ok(_) => core.set_notice(NoticeKind::Success, format!("Đã lưu hồ sơ \"{name}\".")),
-                    Err(err) => core.set_notice(NoticeKind::Error, format!("Lưu hồ sơ thất bại: {err:#}")),
+                    Ok(_) => core.set_notice(NoticeKind::Success, tr!("ui.profile_saved", name = name)),
+                    Err(err) => core.set_notice(NoticeKind::Error, tr!("ui.save_error", err = format!("{err:#}"))),
                 }
             }
             self.sync_tray();
@@ -3333,14 +3329,14 @@ impl App {
                     let provider: &dyn Provider = if pid == ProviderId::Codex { codex } else { claude };
                     anyhow::ensure!(
                         vault.duplicate(provider, &snapshot)?.is_none(),
-                        "Endpoint đã được lưu"
+                        "{}", t("ui.duplicate_endpoint")
                     );
                     vault.save_with_active(provider, None, &name, snapshot, false)?;
                     Ok(())
                 })();
                 match &res {
-                    Ok(()) => core.set_notice(NoticeKind::Success, "Đã lưu endpoint."),
-                    Err(e) => core.set_notice(NoticeKind::Error, format!("Không thể lưu endpoint: {e:#}")),
+                    Ok(()) => core.set_notice(NoticeKind::Success, t("ui.endpoint_saved")),
+                    Err(e) => core.set_notice(NoticeKind::Error, tr!("ui.endpoint_failed", e = format!("{e:#}"))),
                 }
                 res
             };
@@ -3356,9 +3352,9 @@ impl App {
                 match core.vault.update_metadata(id, &name, opt_note, color_tag) {
                     Ok(()) => {
                         core.refresh_provider_status(ProviderId::Agy);
-                        core.set_notice(NoticeKind::Success, format!("Đã cập nhật hồ sơ \"{name}\"."));
+                        core.set_notice(NoticeKind::Success, tr!("ui.profile_updated", name = name));
                     }
-                    Err(err) => core.set_notice(NoticeKind::Error, format!("Cập nhật hồ sơ thất bại: {err:#}")),
+                    Err(err) => core.set_notice(NoticeKind::Error, tr!("ui.update_failed", err = format!("{err:#}"))),
                 }
             }
             self.sync_tray();
@@ -3373,17 +3369,17 @@ impl App {
                             core.quotas.remove(pid, id);
                             core.save_quotas();
                         }
-                        core.set_notice(NoticeKind::Success, format!("Đã xoá hồ sơ \"{name}\"."));
+                        core.set_notice(NoticeKind::Success, tr!("ui.profile_deleted", name = name));
                     }
-                    Err(err) => core.set_notice(NoticeKind::Error, format!("Xoá hồ sơ thất bại: {err:#}")),
+                    Err(err) => core.set_notice(NoticeKind::Error, tr!("ui.delete_failed", err = format!("{err:#}"))),
                 }
             }
             self.sync_tray();
         }
         if let Some((path, pass, confirm)) = action_export {
             let outcome: anyhow::Result<usize> = (|| {
-                anyhow::ensure!(!path.trim().is_empty(), "Vui lòng chọn đường dẫn tệp đích");
-                anyhow::ensure!(pass == confirm, "Mật khẩu nhập lại không khớp");
+                anyhow::ensure!(!path.trim().is_empty(), "{}", t("ui.choose_destination"));
+                anyhow::ensure!(pass == confirm, "{}", t("ui.mismatch"));
                 let core = self.core.lock().unwrap();
                 vault_crypto::export_vault_to_file(&core.vault, Path::new(path.trim()), &pass)
             })();
@@ -3391,7 +3387,7 @@ impl App {
                 Ok(count) => {
                     self.core.lock().unwrap().set_notice(
                         NoticeKind::Success,
-                        format!("Đã xuất mã hoá {count} hồ sơ ra tệp."),
+                        tr!("ui.vault_exported", count = count),
                     );
                     self.modal = None;
                 }
@@ -3404,7 +3400,7 @@ impl App {
         }
         if let Some((path, pass, overwrite)) = action_import {
             let outcome = (|| -> anyhow::Result<store::ImportSummary> {
-                anyhow::ensure!(!path.trim().is_empty(), "Vui lòng chọn tệp kho để nhập");
+                anyhow::ensure!(!path.trim().is_empty(), "{}", t("ui.choose_import"));
                 let mut core = self.core.lock().unwrap();
                 vault_crypto::import_vault_from_file(
                     &mut core.vault,
@@ -3420,10 +3416,7 @@ impl App {
                         core.refresh_all_statuses();
                         core.set_notice(
                             NoticeKind::Success,
-                            format!(
-                                "Nhập kho hoàn tất: thêm {}, cập nhật {}, bỏ qua {}.",
-                                summary.imported, summary.updated, summary.skipped
-                            ),
+                            tr!("ui.vault_imported", added = summary.imported, updated = summary.updated, skipped = summary.skipped),
                         );
                     }
                     self.sync_tray();
@@ -3502,7 +3495,7 @@ fn run_controller(
                         show_tray_balloon(
                             &tray,
                             "AISwitching",
-                            &format!("Chưa có hồ sơ đang dùng cho {}.", pid.display_name()),
+                            &tr!("main.no_active", tool=pid.display_name()),
                             false,
                         );
                     }
@@ -3546,7 +3539,7 @@ fn trigger_all_quota_check(
         if list.is_empty() {
             guard.set_notice(
                 NoticeKind::Info,
-                "Không có hồ sơ OAuth phù hợp để kiểm tra.",
+                t("main.no_oauth"),
             );
         }
         list
@@ -3608,7 +3601,7 @@ fn run_scheduled_tick(
                 if quota::is_snapshot_token_expired(&snap, now) {
                     guard.record_quota(
                         pid, id,
-                        QuotaReport::now(QuotaState::Message(quota::EXPIRED_MSG.into())),
+                        QuotaReport::now(QuotaState::Message(quota::expired_message().into())),
                     );
                     touched_state = true;
                     continue;
@@ -3662,7 +3655,7 @@ fn spawn_quota_fetch(
             Err(_) => {
                 guard.record_quota(
                     profile.provider, profile.id,
-                    QuotaReport::now(QuotaState::Error("Không đọc được snapshot".into())),
+                    QuotaReport::now(QuotaState::Error(t("main.snapshot").into())),
                 );
                 let model = guard.tray_model();
                 drop(guard);
@@ -3702,13 +3695,13 @@ fn spawn_quota_fetch(
                 QuotaState::RateLimited(msg) => {
                     guard.log(
                         LogLevel::Warn,
-                        &format!("Quota {} ({}): {}", profile.provider.display_name(), profile.name, msg),
+                        &tr!("main.quota_log", tool=profile.provider.display_name(), name=profile.name, message=msg),
                     );
                 }
                 QuotaState::Error(err) => {
                     guard.log(
                         LogLevel::Error,
-                        &format!("Lỗi quota {} ({}): {}", profile.provider.display_name(), profile.name, err),
+                        &tr!("main.quota_error", tool=profile.provider.display_name(), name=profile.name, error=err),
                     );
                 }
                 _ => {}
@@ -3983,21 +3976,18 @@ fn suggested_profile_name(provider: &dyn Provider, snapshot: &Snapshot) -> Strin
             .unwrap_or("API");
         Some(format!(
             "{} · {host}",
-            identity.label.as_deref().unwrap_or("Endpoint")
+            identity.label.as_deref().unwrap_or(t("main.endpoint"))
         ))
     } else {
         info.email.or_else(|| identity.label.clone())
     }
-    .unwrap_or_else(|| format!("{} mới", provider.display_name()))
+    .unwrap_or_else(|| tr!("main.new", tool=provider.display_name()))
 }
 
 fn format_switch_notification(provider: ProviderId, profile_name: &str) -> (String, String) {
     (
         "AISwitching".to_owned(),
-        format!(
-            "Đã chuyển {} sang \"{profile_name}\". Hãy khởi động lại phiên đang chạy.",
-            provider.display_name()
-        ),
+        tr!("main.balloon", tool=provider.display_name(), name=profile_name),
     )
 }
 
@@ -4059,12 +4049,12 @@ fn manual_endpoint(
 ) -> anyhow::Result<Snapshot> {
     anyhow::ensure!(
         !name.trim().is_empty() && !key.is_empty() && !model.trim().is_empty(),
-        "Điền đầy đủ thông tin"
+        t("main.required")
     );
     anyhow::ensure!(
         (url.starts_with("https://") || url.starts_with("http://"))
             && !url.contains(['@', '?', '#', ' ', '\n', '\r']),
-        "Base URL không hợp lệ"
+        t("main.url")
     );
     let snapshot = if pid == ProviderId::Codex {
         let mut doc = toml_edit::DocumentMut::new();
@@ -4109,10 +4099,10 @@ fn tall_dialog_fits_minimum_viewport() {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
-            let window = dialog(ctx, "Thêm tài khoản", 440.0)
+            let window = dialog(ctx, "Add account", 440.0)
                 .show(ctx, |ui| {
                     ui.label("https://example.test/".repeat(200));
-                    let _ = ui.button("Đóng");
+                    let _ = ui.button("Close");
                 })
                 .unwrap();
             if frame == 2 {
@@ -4130,7 +4120,7 @@ fn long_session_badges_stay_inside_the_column() {
             ui.set_width(210.0);
             let right = ui.max_rect().right();
             let row = ui.horizontal_wrapped(|ui| {
-                for text in ["Claude", "Đang chạy", &"account".repeat(60)] {
+                for text in ["Claude", "Running", &"account".repeat(60)] {
                     badge(ui, text, Color32::BLACK, Color32::WHITE);
                 }
             });
@@ -4185,8 +4175,8 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                 } => {
                     ui.horizontal_wrapped(|ui| {
                         let title = match plan {
-                            Some(p) => format!("Quota ({p})"),
-                            None => "Quota".to_owned(),
+                            Some(p) => tr!("main.plan", plan=p),
+                            None => t("main.quota").to_owned(),
                         };
                         ui.label(
                             RichText::new(title)
@@ -4197,7 +4187,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                         if *limit_reached {
                             badge(
                                 ui,
-                                "Đã chạm giới hạn",
+                                t("main.limit"),
                                 Color32::from_rgb(95, 32, 32),
                                 Color32::from_rgb(255, 165, 165),
                             );
@@ -4216,7 +4206,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                 }
                 QuotaState::Message(msg) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(Color32::from_rgb(235, 195, 95)));
+                        ui.label(RichText::new(i18n::relocalize(msg)).size(12.0).color(Color32::from_rgb(235, 195, 95)));
                         ui.label(
                             RichText::new(checked)
                                 .size(11.0)
@@ -4226,7 +4216,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                 }
                 QuotaState::RateLimited(msg) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(Color32::from_rgb(245, 165, 75)));
+                        ui.label(RichText::new(i18n::relocalize(msg)).size(12.0).color(Color32::from_rgb(245, 165, 75)));
                         ui.label(
                             RichText::new(checked)
                                 .size(11.0)
@@ -4236,7 +4226,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                 }
                 QuotaState::Error(err) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(err).size(12.0).color(Color32::from_rgb(240, 125, 125)));
+                        ui.label(RichText::new(i18n::relocalize(err)).size(12.0).color(Color32::from_rgb(240, 125, 125)));
                         ui.label(
                             RichText::new(checked)
                                 .size(11.0)
@@ -4263,16 +4253,16 @@ fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
     ui.horizontal_wrapped(|ui| {
         let reset_text = window
             .reset_at
-            .map(|dt| format!(" · đặt lại {}", format_local_short(dt)))
+            .map(|dt| tr!("main.reset", time=format_local_short(dt)))
             .unwrap_or_default();
-        let disabled_tag = if window.disabled { " [tắt]" } else { "" };
+        let disabled_tag = if window.disabled { t("main.disabled") } else { "" };
         ui.label(
-            RichText::new(format!("{}{disabled_tag}", window.label))
+            RichText::new(format!("{}{disabled_tag}", i18n::relocalize(&window.label)))
                 .size(12.0)
                 .color(Color32::from_rgb(198, 206, 220)),
         );
         ui.label(
-            RichText::new(format!("còn {:.0}%{reset_text}", pct))
+            RichText::new(tr!("main.remaining", percent=format!("{pct:.0}"), reset=reset_text))
                 .size(11.5)
                 .color(Color32::from_rgb(165, 175, 192)),
         );

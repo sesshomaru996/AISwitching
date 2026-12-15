@@ -1,3 +1,4 @@
+use crate::i18n::t;
 pub mod agy;
 pub mod claude;
 pub mod codex;
@@ -52,12 +53,12 @@ pub enum EventKind {
 impl EventKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::User => "Người dùng",
-            Self::Assistant => "Trợ lý",
-            Self::Thinking => "Suy luận",
-            Self::ToolCall => "Gọi công cụ",
-            Self::ToolResult => "Kết quả công cụ",
-            Self::System => "Hệ thống",
+            Self::User => t("sessions.user"),
+            Self::Assistant => t("sessions.assistant"),
+            Self::Thinking => t("sessions.thinking"),
+            Self::ToolCall => t("sessions.call"),
+            Self::ToolResult => t("sessions.result"),
+            Self::System => t("sessions.system"),
         }
     }
 }
@@ -80,9 +81,9 @@ pub enum SessionStatus {
 impl SessionStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Running => "Đang chạy",
-            Self::Idle => "Tạm nghỉ",
-            Self::Finished => "Đã kết thúc",
+            Self::Running => t("sessions.running"),
+            Self::Idle => t("sessions.idle"),
+            Self::Finished => t("sessions.finished"),
         }
     }
 
@@ -256,8 +257,8 @@ impl SessionMonitor {
 pub fn format_session_alert(alert: &SessionAlert) -> (String, String, bool) {
     match alert {
         SessionAlert::Finished { tool, title, .. } => (
-            format!("Phiên {} đã kết thúc", tool.display_name()),
-            format!("Phiên \"{}\" đã chuyển sang trạng thái kết thúc.", truncate_text(title, 80)),
+            tr!("sessions.ended", tool = tool.display_name()),
+            tr!("sessions.ended_body", title = truncate_text(title, 80)),
             false,
         ),
         SessionAlert::Stalled {
@@ -266,12 +267,8 @@ pub fn format_session_alert(alert: &SessionAlert) -> (String, String, bool) {
             stale_minutes,
             ..
         } => (
-            format!("Cảnh báo phiên {} nghi treo", tool.display_name()),
-            format!(
-                "Phiên \"{}\" vẫn đang chạy nhưng nhật ký không đổi {} phút.",
-                truncate_text(title, 70),
-                stale_minutes
-            ),
+            tr!("sessions.stalled", tool = tool.display_name()),
+            tr!("sessions.stalled_body", title = truncate_text(title, 70), minutes = stale_minutes),
             true,
         ),
     }
@@ -420,7 +417,7 @@ pub fn compute_stats(sessions: &[SessionSummary]) -> SessionStats {
                 .account_label
                 .as_deref()
                 .filter(|v| !v.is_empty())
-                .unwrap_or("Chưa gắn hồ sơ")
+                .unwrap_or(t("sessions.unassigned"))
                 .to_owned();
             stats
                 .tokens_by_account
@@ -447,41 +444,42 @@ pub fn export_session_markdown(summary: &SessionSummary, events: &[SessionEvent]
     let mut out = String::new();
     let title = redact(&summary.title);
     out.push_str(&format!("# {title}\n\n"));
-    out.push_str(&format!("- **Công cụ:** {}\n", summary.tool.display_name()));
-    out.push_str(&format!("- **ID phiên:** `{}`\n", redact(&summary.id)));
-    out.push_str(&format!("- **Trạng thái:** {}\n", summary.status.label()));
+    out.push_str(&format!("- **{}:** {}\n", t("sessions.tool"), summary.tool.display_name()));
+    out.push_str(&format!("- **{}:** `{}`\n", t("sessions.id"), redact(&summary.id)));
+    out.push_str(&format!("- **{}:** {}\n", t("sessions.status"), summary.status.label()));
     if let Some(dir) = summary.project_dir.as_deref() {
-        out.push_str(&format!("- **Thư mục dự án:** `{}`\n", redact(dir)));
+        out.push_str(&format!("- **{}:** `{}`\n", t("sessions.project"), redact(dir)));
     }
     if let Some(account) = summary.account_label.as_deref() {
-        out.push_str(&format!("- **Hồ sơ tài khoản:** {}\n", redact(account)));
+        out.push_str(&format!("- **{}:** {}\n", t("sessions.profile"), redact(account)));
     }
     if let Some(model) = summary.model.as_deref() {
-        out.push_str(&format!("- **Mô hình:** `{}`\n", redact(model)));
+        out.push_str(&format!("- **{}:** `{}`\n", t("sessions.model"), redact(model)));
     }
     if let Some(started) = summary.started {
         out.push_str(&format!(
-            "- **Bắt đầu:** {}\n",
+            "- **{}:** {}\n", t("sessions.start"),
             started.with_timezone(&Local).format("%H:%M:%S %d/%m/%Y")
         ));
     }
     if let Some(last) = summary.last_activity {
         out.push_str(&format!(
-            "- **Hoạt động cuối:** {}\n",
+            "- **{}:** {}\n", t("sessions.last"),
             last.with_timezone(&Local).format("%H:%M:%S %d/%m/%Y")
         ));
     }
     if summary.tokens.effective_total() > 0 {
         out.push_str(&format!(
-            "- **Token đã dùng:** {} (input: {}, output: {}, cache read: {})\n",
+            "- **{}:** {} ({}: {}, {}: {}, {}: {})\n",
+            t("sessions.tokens"),
             summary.tokens.effective_total(),
-            summary.tokens.input_tokens,
-            summary.tokens.output_tokens,
-            summary.tokens.cache_read_tokens
+            t("sessions.input"), summary.tokens.input_tokens,
+            t("sessions.output"), summary.tokens.output_tokens,
+            t("sessions.cache"), summary.tokens.cache_read_tokens
         ));
     }
     if let Some(note) = summary.note.as_deref() {
-        out.push_str(&format!("- **Ghi chú:** {}\n", redact(note)));
+        out.push_str(&format!("- **{}:** {}\n", t("sessions.note"), redact(note)));
     }
 
     out.push_str("\n---\n\n");
@@ -573,13 +571,13 @@ pub fn load_session_events(summary: &SessionSummary) -> Result<(Vec<SessionEvent
             time: summary.last_activity,
             kind: EventKind::System,
             text: format!(
-                "Tiêu đề: {}\nTrạng thái: {}{}",
+                "{}: {}\n{}: {}{}", t("sessions.title"),
                 redact(&summary.title),
-                summary.status.label(),
+                t("sessions.status"), summary.status.label(),
                 summary
                     .project_dir
                     .as_deref()
-                    .map(|d| format!("\nThư mục dự án: {}", redact(d)))
+                    .map(|d| format!("\n{}: {}", t("sessions.project"), redact(d)))
                     .unwrap_or_default()
             ),
             tool_name: None,
@@ -589,7 +587,7 @@ pub fn load_session_events(summary: &SessionSummary) -> Result<(Vec<SessionEvent
 
     let (bytes, _size, truncated) =
         read_tail_bytes(path, DEFAULT_TAIL_BYTES).with_context(|| {
-            format!("Không đọc được tệp log phiên: {}", path.display())
+            tr!("sessions.read_log", path = path.display())
         })?;
 
     let mut parsed = match summary.tool {
@@ -648,12 +646,12 @@ pub fn filter_sessions<'a>(
 }
 
 pub fn pick_markdown_export_path(owner_hwnd: isize, default_filename: &str) -> Option<PathBuf> {
-    let mut filter: Vec<u16> = "Markdown (*.md)\0*.md\0Tất cả tệp (*.*)\0*.*\0\0"
+    let mut filter: Vec<u16> = format!("Markdown (*.md)\0*.md\0{} (*.*)\0*.*\0\0", t("sessions.all_files"))
         .encode_utf16()
         .collect();
     let mut def_ext: Vec<u16> = "md".encode_utf16().collect();
     def_ext.push(0);
-    let mut title: Vec<u16> = "Xuất phiên ra Markdown".encode_utf16().collect();
+    let mut title: Vec<u16> = t("sessions.save_title").encode_utf16().collect();
     title.push(0);
 
     let mut file_buf = vec![0u16; 1024];
@@ -773,7 +771,7 @@ mod tests {
         assert!(cleaned.contains("[JWT_MASKED]"), "{cleaned}");
         assert!(cleaned.contains("[MASKED]"), "{cleaned}");
 
-        let normal = "Chạy lệnh `cargo test` tại D:\\Projects\\demo-app thành công.";
+        let normal = "Successfully ran `cargo test` in C:\\Projects\\demo-app.";
         assert_eq!(redact(normal), normal);
     }
 
@@ -824,7 +822,7 @@ mod tests {
             pid: None,
             tool: ProviderId::Codex,
             id: id.into(),
-            project_dir: Some("D:\\Projects\\demo".into()),
+            project_dir: Some("C:\\Projects\\demo".into()),
             started: Some(t0 - chrono::Duration::minutes(20)),
             last_activity: Some(last),
             status,
@@ -884,11 +882,11 @@ mod tests {
             pid: None,
             tool: ProviderId::Codex,
             id: "s-1".into(),
-            project_dir: Some("D:\\Projects\\app".into()),
+            project_dir: Some("C:\\Projects\\app".into()),
             started: Some(now),
             last_activity: Some(now),
             status: SessionStatus::Running,
-            account_label: Some("work@example.com".into()),
+            account_label: Some("Demo profile".into()),
             title: "Check key sk-1234567890abcdef".into(),
             model: Some("gpt-6.2".into()),
             log_path: None,
@@ -907,7 +905,7 @@ mod tests {
             pid: None,
             tool: ProviderId::Claude,
             id: "s-2".into(),
-            project_dir: Some("D:\\Projects\\app2".into()),
+            project_dir: Some("C:\\Projects\\app2".into()),
             started: Some(now),
             last_activity: Some(now),
             status: SessionStatus::Finished,
@@ -933,8 +931,8 @@ mod tests {
         assert_eq!(stats.finished_sessions, 1);
         assert_eq!(stats.total_tokens.effective_total(), 1600);
         assert_eq!(stats.tokens_by_tool[&ProviderId::Codex].effective_total(), 1200);
-        assert_eq!(stats.tokens_by_account["work@example.com"].effective_total(), 1200);
-        assert_eq!(stats.tokens_by_account["Chưa gắn hồ sơ"].effective_total(), 400);
+        assert_eq!(stats.tokens_by_account["Demo profile"].effective_total(), 1200);
+        assert_eq!(stats.tokens_by_account[t("sessions.unassigned")].effective_total(), 400);
 
         let events = vec![
             SessionEvent {
