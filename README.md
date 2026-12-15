@@ -17,6 +17,10 @@ cargo build --release
 
 File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 
+## Icon
+
+Ảnh gốc: `assets/icon/aiswitching-master.png` (2048 × 2048). Để thay logo, cập nhật ảnh gốc, các PNG `aiswitching-{16,24,32,48,64,128,256}.png` và `aiswitching.ico` chứa đủ 7 cỡ trong cùng thư mục. Chạy lại `cargo test` và build release. Các ảnh được nhúng lúc biên dịch; không cần chép thư mục icon cạnh EXE hay cài windres.
+
 ## Cách dùng
 
 1. Mở `aiswitching.exe` (mặc định chỉ đọc trạng thái cài đặt & đăng nhập hiện tại của 3 công cụ, không sửa gì khi khởi động; đảm bảo chỉ chạy một phiên bản nhờ single-instance mutex).

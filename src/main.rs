@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod branding;
 mod dpapi;
 mod fsutil;
 mod instance;
@@ -53,6 +54,7 @@ const DEFAULT_WINDOW_SIZE: [f32; 2] = [940.0, 620.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 
 fn main() -> eframe::Result<()> {
+    branding::init_taskbar();
     let _single_instance = match instance::SingleInstance::acquire(instance::APP_MUTEX_NAME) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
@@ -71,6 +73,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AISwitching — Quản lý tài khoản CLI")
+            .with_icon(branding::window_icon())
             .with_inner_size(initial_size)
             .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
@@ -455,6 +458,7 @@ impl AppCore {
 }
 
 struct App {
+    logo: egui::TextureHandle,
     core: Arc<Mutex<AppCore>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
     cmd_tx: Sender<ControllerCmd>,
@@ -546,6 +550,7 @@ impl App {
             .ok();
 
         Self {
+            logo: branding::sidebar_logo(&cc.egui_ctx),
             core,
             tray,
             cmd_tx,
@@ -976,6 +981,7 @@ impl eframe::App for App {
         if !self.hwnd_captured {
             let hwnd = tray::find_current_thread_main_window();
             if hwnd != 0 {
+                branding::set_large_icon(hwnd);
                 self.main_hwnd.store(hwnd, Ordering::SeqCst);
                 self.hwnd_captured = true;
             }
@@ -1030,7 +1036,7 @@ impl eframe::App for App {
                         self.show_log_panel = !self.show_log_panel;
                     }
                     let (dot_color, text_color) = match notice.kind {
-                        NoticeKind::Info => (Color32::from_rgb(120, 165, 240), Color32::from_rgb(205, 212, 224)),
+                        NoticeKind::Info => (branding::CYAN, Color32::from_rgb(205, 212, 224)),
                         NoticeKind::Success => (Color32::from_rgb(76, 195, 130), Color32::from_rgb(185, 238, 205)),
                         NoticeKind::Warning => (Color32::from_rgb(235, 185, 65), Color32::from_rgb(248, 222, 150)),
                         NoticeKind::Error => (Color32::from_rgb(235, 95, 95), Color32::from_rgb(252, 180, 180)),
@@ -1063,7 +1069,10 @@ impl eframe::App for App {
                     .id_salt("sidebar")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("AISwitching").size(20.0).strong().color(Color32::WHITE));
+                        ui.horizontal(|ui| {
+                            ui.image((self.logo.id(), egui::vec2(24.0, 24.0)));
+                            ui.label(RichText::new("AISwitching").size(20.0).strong().color(Color32::WHITE));
+                        });
                         ui.label(
                             RichText::new("Quản lý & chuyển đổi tài khoản CLI")
                                 .size(12.0)
@@ -1174,12 +1183,12 @@ impl App {
         };
 
         let bg = if selected {
-            Color32::from_rgb(35, 44, 62)
+            branding::SELECTED
         } else {
             Color32::from_rgb(28, 31, 39)
         };
         let border = if selected {
-            Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+            Stroke::new(1.5_f32, branding::VIOLET)
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
         };
@@ -1228,7 +1237,7 @@ impl App {
                         RichText::new(format!("Hồ sơ: {active_text}"))
                             .size(12.0)
                             .color(if active_name.is_some() {
-                                Color32::from_rgb(130, 185, 250)
+                                branding::CYAN
                             } else {
                                 Color32::from_rgb(130, 138, 152)
                             }),
@@ -1275,12 +1284,12 @@ impl App {
         };
 
         let bg = if selected {
-            Color32::from_rgb(35, 44, 62)
+            branding::SELECTED
         } else {
             Color32::from_rgb(28, 31, 39)
         };
         let border = if selected {
-            Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+            Stroke::new(1.5_f32, branding::VIOLET)
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
         };
@@ -1323,12 +1332,12 @@ impl App {
         };
 
         let bg = if selected {
-            Color32::from_rgb(35, 44, 62)
+            branding::SELECTED
         } else {
             Color32::from_rgb(28, 31, 39)
         };
         let border = if selected {
-            Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+            Stroke::new(1.5_f32, branding::VIOLET)
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
         };
@@ -1415,7 +1424,7 @@ impl App {
             let add_btn = egui::Button::new(
                 RichText::new("Thêm tài khoản").color(Color32::WHITE),
             )
-            .fill(Color32::from_rgb(56, 86, 152))
+            .fill(branding::VIOLET)
             .corner_radius(6.0);
             if ui.add(add_btn).clicked() {
                 self.login_session = None;
@@ -1427,7 +1436,7 @@ impl App {
                     .color(Color32::WHITE)
                     .strong(),
             )
-            .fill(Color32::from_rgb(46, 108, 214))
+            .fill(branding::PRIMARY)
             .corner_radius(6.0);
             if ui.add(save_btn).clicked() {
                 self.action_begin_save_current(pid);
@@ -2049,12 +2058,12 @@ impl App {
                                     .as_ref()
                                     .is_some_and(|(t, id)| *t == s.tool && *id == s.id);
                                 let bg = if is_selected {
-                                    Color32::from_rgb(35, 44, 62)
+                                    branding::SELECTED
                                 } else {
                                     Color32::from_rgb(24, 27, 35)
                                 };
                                 let border = if is_selected {
-                                    Stroke::new(1.5_f32, Color32::from_rgb(86, 142, 240))
+                                    Stroke::new(1.5_f32, branding::VIOLET)
                                 } else {
                                     Stroke::new(1.0_f32, Color32::from_rgb(43, 48, 60))
                                 };
@@ -3009,7 +3018,7 @@ impl App {
                                             ui.add_space(6.0);
                                             egui::Frame::NONE
                                                 .fill(Color32::from_rgb(28, 36, 52))
-                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(65, 110, 185)))
+                                                .stroke(Stroke::new(1.0_f32, branding::VIOLET))
                                                 .corner_radius(6.0)
                                                 .inner_margin(egui::Margin::same(8))
                                                 .show(ui, |ui| {
@@ -4237,7 +4246,11 @@ fn format_local_short(dt: DateTime<Utc>) -> String {
 }
 
 fn configure_fonts_and_theme(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
+    let mut visuals = egui::Visuals::dark();
+    visuals.selection.bg_fill = branding::PRIMARY;
+    visuals.selection.stroke.color = Color32::WHITE;
+    visuals.hyperlink_color = branding::CYAN;
+    ctx.set_visuals(visuals);
 
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts\segoeui.ttf")) {

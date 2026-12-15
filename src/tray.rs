@@ -19,19 +19,20 @@ use windows_sys::Win32::{
         Threading::GetCurrentThreadId,
     },
     UI::{
+        HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_USER, NIM_ADD,
             NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+            AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DispatchMessageW, EnumThreadWindows, GW_OWNER, GetCursorPos,
-            GetMessageW, GetWindow, GWLP_USERDATA, HICON, HMENU, IDI_APPLICATION, IsIconic,
-            IsWindowVisible, LoadIconW, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+            GetMessageW, GetWindow, GWLP_USERDATA, HICON, HMENU, SM_CXSMICON, IsIconic,
+            IsWindowVisible, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
             MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE,
             SW_SHOW, SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
             TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE,
-            WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_USER,
+            WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_USER,
             WNDCLASSW, GetWindowLongPtrW,
         },
     },
@@ -279,7 +280,6 @@ struct TrayWindowState {
     action_tx: Sender<TrayAction>,
     queue: Arc<Mutex<VecDeque<TrayUpdate>>>,
     hicon: HICON,
-    owns_icon: bool,
     taskbar_created_msg: u32,
 }
 
@@ -321,7 +321,11 @@ fn run_tray_thread(
             return;
         }
 
-        let (hicon, owns_icon) = create_tray_icon(hinstance);
+        let hicon = create_tray_icon();
+        if hicon.is_null() {
+            let _ = ready_tx.send(None);
+            return;
+        }
         let taskbar_msg_name = wide("TaskbarCreated");
         let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
 
@@ -330,7 +334,6 @@ fn run_tray_thread(
             action_tx,
             queue,
             hicon,
-            owns_icon,
             taskbar_created_msg,
         });
         let state_ptr = Box::into_raw(state);
@@ -348,9 +351,7 @@ fn run_tray_thread(
 
         remove_tray_icon(hwnd);
         let state_box = Box::from_raw(state_ptr);
-        if state_box.owns_icon && !state_box.hicon.is_null() {
-            DestroyIcon(state_box.hicon);
-        }
+        DestroyIcon(state_box.hicon);
     }
 }
 
@@ -365,8 +366,17 @@ unsafe extern "system" fn tray_wnd_proc(
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
 
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            unsafe { add_tray_icon(hwnd, state.hicon, &state.model.tooltip) };
+        let recreated = state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg;
+        if recreated || msg == WM_DPICHANGED {
+            let icon = create_tray_icon();
+            if !icon.is_null() {
+                unsafe { DestroyIcon(std::mem::replace(&mut state.hicon, icon)) };
+            }
+            if recreated {
+                unsafe { add_tray_icon(hwnd, state.hicon, &state.model.tooltip) };
+            } else {
+                unsafe { update_tray_tooltip(hwnd, state.hicon, &state.model.tooltip) };
+            }
             return 0;
         }
 
@@ -397,7 +407,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             body,
                             is_warning,
                         } => {
-                            unsafe { show_tray_balloon(hwnd, &title, &body, is_warning) };
+                            unsafe { show_tray_balloon(hwnd, state.hicon, &title, &body, is_warning) };
                         }
                         TrayUpdate::Shutdown => {
                             unsafe {
@@ -516,12 +526,17 @@ unsafe fn update_tray_tooltip(hwnd: HWND, hicon: HICON, tooltip: &str) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
-unsafe fn show_tray_balloon(hwnd: HWND, title: &str, body: &str, is_warning: bool) {
+unsafe fn show_tray_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, is_warning: bool) {
     let mut nid = unsafe { base_nid(hwnd) };
     nid.uFlags = NIF_INFO;
-    copy_wide_into(&mut nid.szInfoTitle, title);
+    if is_warning {
+        copy_wide_into(&mut nid.szInfoTitle, &format!("Cảnh báo: {title}"));
+    } else {
+        copy_wide_into(&mut nid.szInfoTitle, title);
+    }
     copy_wide_into(&mut nid.szInfo, body);
-    nid.dwInfoFlags = if is_warning { NIIF_WARNING } else { NIIF_INFO };
+    nid.dwInfoFlags = NIIF_USER;
+    nid.hBalloonIcon = icon;
     nid.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5000 };
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
@@ -531,61 +546,13 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-unsafe fn create_tray_icon(hinstance: windows_sys::Win32::Foundation::HINSTANCE) -> (HICON, bool) {
-    // 16x16 32bpp BGRA rounded badge icon (blue accent with white "A" mark)
-    let mut xor = [0u8; 16 * 16 * 4];
-    let mut and_mask = [0u8; 16 * 2];
-
-    for y in 0..16usize {
-        for x in 0..16usize {
-            let corner = (x == 0 || x == 15) && (y == 0 || y == 15);
-            if corner {
-                let byte_idx = y * 2 + (x / 8);
-                let bit = 7 - (x % 8);
-                and_mask[byte_idx] |= 1 << bit;
-                continue;
-            }
-            let is_glyph = matches!(
-                (x, y),
-                (7..=8, 3)
-                    | (6, 4..=5)
-                    | (9, 4..=5)
-                    | (5, 6..=12)
-                    | (10, 6..=12)
-                    | (6..=9, 8)
-            );
-            let idx = (y * 16 + x) * 4;
-            if is_glyph {
-                xor[idx] = 255;
-                xor[idx + 1] = 255;
-                xor[idx + 2] = 255;
-                xor[idx + 3] = 255;
-            } else {
-                // BGRA for #2E6CD6 (46, 108, 214)
-                xor[idx] = 214;
-                xor[idx + 1] = 108;
-                xor[idx + 2] = 46;
-                xor[idx + 3] = 255;
-            }
-        }
+fn create_tray_icon() -> HICON {
+    unsafe {
+        let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        let png = crate::branding::tray_png(px);
+        // Windows accepts a PNG directly as an RT_ICON payload.
+        CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x30000, px, px, 0)
     }
-
-    let icon = unsafe {
-        CreateIcon(
-            hinstance,
-            16,
-            16,
-            1,
-            32,
-            and_mask.as_ptr(),
-            xor.as_ptr(),
-        )
-    };
-    if !icon.is_null() {
-        return (icon, true);
-    }
-    let fallback = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
-    (fallback, false)
 }
 
 pub fn find_current_thread_main_window() -> isize {
@@ -661,6 +628,13 @@ mod tests {
             updated_at: now,
             last_used: None,
         }
+    }
+
+    #[test]
+    fn windows_accepts_tray_png() {
+        let icon = create_tray_icon();
+        assert!(!icon.is_null());
+        unsafe { DestroyIcon(icon) };
     }
 
     #[test]
