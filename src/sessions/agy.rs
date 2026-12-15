@@ -132,6 +132,15 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
         let step_type = v["type"].as_str().unwrap_or("");
         let source = v["source"].as_str().unwrap_or("");
 
+        match (step_type, v["status"].as_str().unwrap_or("")) {
+            (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => parsed.turn_active = false,
+            ("PLANNER_RESPONSE", "DONE") => {
+                parsed.turn_active = v["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+            }
+            (_, "RUNNING") | ("USER_INPUT" | "GENERIC", _) => parsed.turn_active = true,
+            _ => {}
+        }
+
         match step_type {
             "USER_INPUT" => {
                 if let Some(content) = json_str(&v["content"]) {
@@ -313,7 +322,7 @@ pub fn scan_sessions(
 
                 let lock_path = root.join("presence").join(format!("{id}.lock"));
                 let has_lock = is_file_exclusively_locked(&lock_path);
-                let status = determine_status(has_lock, agy_proc_running, last_activity, now);
+                let status = determine_status(parsed.turn_active, has_lock || agy_proc_running, mtime, now);
 
                 let title = hist
                     .and_then(|h| h.display.clone())
@@ -379,7 +388,7 @@ pub fn scan_sessions(
                 .max();
             let lock_path = root.join("presence").join(format!("{id}.lock"));
             let has_lock = is_file_exclusively_locked(&lock_path);
-            let status = determine_status(has_lock, agy_proc_running, last_activity, now);
+            let status = determine_status(false, has_lock || agy_proc_running, last_activity, now);
             let title = hist
                 .and_then(|h| h.display.clone())
                 .unwrap_or_else(|| format!("Phiên agy {}", truncate_text(&id, 12)));
@@ -486,6 +495,10 @@ mod tests {
             .find(|s| s.id == "22222222-2222-4222-8222-222222222222")
             .unwrap();
         assert!(!full.partial_only);
+        let recent = file_mtime_utc(full.log_path.as_ref().unwrap()).unwrap();
+        assert!(scan_sessions(&tmp.0, true, recent)
+            .iter()
+            .all(|s| s.status != super::super::SessionStatus::Running));
         assert_eq!(full.note, None);
         assert_eq!(full.project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
 

@@ -23,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Clone, Debug)]
 pub struct RunningProcess {
     pub pid: u32,
+    session_candidate: bool,
     pub tool: ProviderId,
     pub name: String,
     pub creation_filetime: Option<u64>,
@@ -35,7 +36,7 @@ pub struct ProcessSnapshot {
 
 impl ProcessSnapshot {
     pub fn has_tool(&self, tool: ProviderId) -> bool {
-        self.processes.iter().any(|p| p.tool == tool)
+        self.processes.iter().any(|p| p.tool == tool && p.session_candidate)
     }
 
     pub fn labels_for(&self, tool: ProviderId) -> Vec<String> {
@@ -75,7 +76,9 @@ pub fn classify_process(exe_name: &str, cmdline: Option<&str>) -> Option<Provide
 
     if let Some(cmd) = cmdline {
         let lower_cmd = cmd.to_ascii_lowercase();
-        if lower_cmd.contains("--type=renderer")
+        if lower_cmd.split_ascii_whitespace().any(|arg| {
+            matches!(arg.trim_matches('"'), "app-server" | "daemon")
+        }) || lower_cmd.contains("--type=renderer")
             || lower_cmd.contains("--type=gpu-process")
             || lower_cmd.contains("--type=crashpad-handler")
             || lower_cmd.contains("--type=utility")
@@ -134,19 +137,22 @@ pub fn parse_powershell_pid_cmdlines(output: &str) -> HashMap<u32, String> {
 
 pub fn scan_processes() -> ProcessSnapshot {
     let raw = snapshot_candidate_processes();
-    let has_node = raw.iter().any(|r| r.name.eq_ignore_ascii_case("node.exe"));
-    let node_cmdlines = if has_node {
-        query_node_cmdlines_hidden()
+    let cmdlines = if !raw.is_empty() {
+        query_cmdlines_hidden()
     } else {
         HashMap::new()
     };
 
     let mut processes = Vec::new();
     for item in raw {
-        let cmdline = node_cmdlines.get(&item.pid).map(String::as_str);
-        if let Some(tool) = classify_process(&item.name, cmdline) {
+        let cmdline = cmdlines.get(&item.pid).map(String::as_str).filter(|s| !s.is_empty());
+        let candidate = cmdline.and_then(|cmd| classify_process(&item.name, Some(cmd)));
+        // Keep native processes visible to the account-switch warning even when
+        // they are background services or their command line is inaccessible.
+        if let Some(tool) = candidate.or_else(|| classify_process(&item.name, None)) {
             processes.push(RunningProcess {
                 pid: item.pid,
+                session_candidate: candidate.is_some(),
                 tool,
                 name: item.name,
                 creation_filetime: item.creation_filetime,
@@ -230,13 +236,13 @@ fn query_process_creation_time(pid: u32) -> Option<u64> {
     creation_ft
 }
 
-fn query_node_cmdlines_hidden() -> HashMap<u32, String> {
+fn query_cmdlines_hidden() -> HashMap<u32, String> {
     let Ok(mut child) = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }",
+            "Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='codex.exe' OR Name='claude.exe' OR Name='agy.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -281,6 +287,14 @@ fn query_node_cmdlines_hidden() -> HashMap<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_background_servers_for_sessions() {
+        for cmd in ["codex.exe app-server", "codex.exe app-server daemon", "codex.exe daemon"] {
+            assert_eq!(classify_process("codex.exe", Some(cmd)), None);
+        }
+        assert_eq!(classify_process("codex.exe", Some("codex.exe exec")), Some(ProviderId::Codex));
+    }
 
     #[test]
     fn classifies_tool_processes_and_filters_noise() {

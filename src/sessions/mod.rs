@@ -144,6 +144,7 @@ pub struct SessionSummary {
 
 #[derive(Clone, Debug, Default)]
 pub struct ParsedSession {
+    pub turn_active: bool,
     pub events: Vec<SessionEvent>,
     pub id: Option<String>,
     pub project_dir: Option<String>,
@@ -361,29 +362,21 @@ pub fn is_file_exclusively_locked(path: &Path) -> bool {
 }
 
 pub fn determine_status(
-    has_active_lock_or_pid: bool,
-    tool_process_running: bool,
-    last_activity: Option<DateTime<Utc>>,
+    turn_active: bool,
+    session_open: bool,
+    log_mtime: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> SessionStatus {
-    if has_active_lock_or_pid {
-        return SessionStatus::Running;
-    }
-    if !tool_process_running {
+    let Some(mtime) = log_mtime else {
         return SessionStatus::Finished;
-    }
-    match last_activity {
-        Some(ts) => {
-            let age_secs = now.signed_duration_since(ts).num_seconds().max(0);
-            if age_secs <= RUNNING_WINDOW_SECS {
-                SessionStatus::Running
-            } else if age_secs <= IDLE_WINDOW_SECS {
-                SessionStatus::Idle
-            } else {
-                SessionStatus::Finished
-            }
-        }
-        None => SessionStatus::Finished,
+    };
+    let age = now.signed_duration_since(mtime);
+    if turn_active && age <= chrono::Duration::seconds(RUNNING_WINDOW_SECS) {
+        SessionStatus::Running
+    } else if session_open && age <= chrono::Duration::seconds(IDLE_WINDOW_SECS) {
+        SessionStatus::Idle
+    } else {
+        SessionStatus::Finished
     }
 }
 
@@ -806,38 +799,20 @@ mod tests {
     }
 
     #[test]
-    fn determines_status_by_lock_process_and_mtime_windows() {
+    fn status_windows_require_recent_log_activity() {
+        use SessionStatus::*;
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-        // Active lock or PID always wins
-        assert_eq!(
-            determine_status(true, false, Some(now - chrono::Duration::hours(5)), now),
-            SessionStatus::Running
-        );
-
-        // Process running + mtime <= 2m -> Running
-        assert_eq!(
-            determine_status(false, true, Some(now - chrono::Duration::seconds(90)), now),
-            SessionStatus::Running
-        );
-
-        // Process running + mtime 2m..30m -> Idle
-        assert_eq!(
-            determine_status(false, true, Some(now - chrono::Duration::minutes(10)), now),
-            SessionStatus::Idle
-        );
-
-        // Process running + mtime > 30m -> Finished
-        assert_eq!(
-            determine_status(false, true, Some(now - chrono::Duration::minutes(35)), now),
-            SessionStatus::Finished
-        );
-
-        // Process not running + recent mtime -> Finished
-        assert_eq!(
-            determine_status(false, false, Some(now - chrono::Duration::seconds(10)), now),
-            SessionStatus::Finished
-        );
+        let status = |active, open, seconds| {
+            let mtime = now - chrono::Duration::seconds(seconds);
+            determine_status(active, open, Some(mtime), now)
+        };
+        assert_eq!(status(true, false, RUNNING_WINDOW_SECS), Running);
+        assert_eq!(status(true, true, RUNNING_WINDOW_SECS + 1), Idle);
+        assert_eq!(status(false, true, 0), Idle);
+        assert_eq!(status(false, false, 0), Finished);
+        assert_eq!(status(true, true, IDLE_WINDOW_SECS), Idle);
+        assert_eq!(status(true, true, IDLE_WINDOW_SECS + 1), Finished);
+        assert_eq!(determine_status(true, true, None, now), Finished);
     }
 
     #[test]

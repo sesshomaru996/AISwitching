@@ -90,6 +90,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         let kind = v["type"].as_str().unwrap_or("");
         match kind {
             "user" => {
+                parsed.turn_active = true;
                 let content = &v["message"]["content"];
                 if let Some(text) = content.as_str() {
                     let trimmed = text.trim();
@@ -143,6 +144,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                 }
             }
             "assistant" => {
+                parsed.turn_active = !matches!(
+                    v["message"]["stop_reason"].as_str(),
+                    Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
+                );
                 let msg = &v["message"];
                 if let Some(model) = json_str(&msg["model"]).or_else(|| json_str(&v["requestedModel"]))
                 {
@@ -295,8 +300,13 @@ pub fn scan_sessions(
             .flatten()
             .min();
 
-        let has_live_pid = reg.is_some();
-        let status = determine_status(has_live_pid, claude_proc_running, last_activity, now);
+        let idle = reg.and_then(|r| r.status.as_deref()) == Some("idle");
+        let status = determine_status(
+            parsed.turn_active && !idle,
+            reg.is_some() || claude_proc_running,
+            mtime,
+            now,
+        );
 
         let project_dir = parsed
             .project_dir
@@ -541,7 +551,9 @@ mod tests {
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
         let scanned = scan_sessions(&tmp.0, &pid_map, true, now);
         assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].status, SessionStatus::Running);
+        assert_eq!(scanned[0].status, SessionStatus::Finished);
+        let recent = file_mtime_utc(scanned[0].log_path.as_ref().unwrap()).unwrap();
+        assert_eq!(scan_sessions(&tmp.0, &pid_map, true, recent)[0].status, SessionStatus::Idle);
         assert_eq!(scanned[0].title, "demo-app-inspection");
         assert_eq!(scanned[0].project_dir.as_deref(), Some("D:\\Projects\\demo-app"));
     }

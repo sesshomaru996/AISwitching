@@ -47,6 +47,7 @@ pub fn parse_index_bytes(bytes: &[u8]) -> HashMap<String, CodexIndexEntry> {
 
 pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
     let mut parsed = ParsedSession::default();
+    let mut pending = std::collections::HashSet::new();
     let mut cumulative_tokens: Option<TokenUsage> = None;
     let mut summed_tokens = TokenUsage::default();
 
@@ -66,6 +67,36 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
             continue;
         };
         let payload = &v["payload"];
+
+        // Token accounting and other metadata must not reopen a completed turn.
+        match (kind, payload["type"].as_str().unwrap_or("")) {
+            ("event_msg", "task_complete" | "turn_aborted" | "shutdown" | "shutdown_complete") => {
+                pending.clear();
+                parsed.turn_active = false;
+            }
+            ("event_msg", "task_started" | "user_message") => {
+                pending.clear();
+                parsed.turn_active = true;
+            }
+            ("response_item", "function_call" | "custom_tool_call") => {
+                pending.insert(payload["call_id"].as_str().unwrap_or("").to_owned());
+                parsed.turn_active = true;
+            }
+            ("response_item", "function_call_output" | "custom_tool_call_output") => {
+                pending.remove(payload["call_id"].as_str().unwrap_or(""));
+                parsed.turn_active = true;
+            }
+            ("event_msg", "agent_message") | ("response_item", "message")
+                if kind == "event_msg" || payload["role"] == "assistant" =>
+            {
+                parsed.turn_active = !pending.is_empty() || payload["phase"] == "commentary";
+            }
+            ("response_item", "message") if payload["role"] == "user" => {
+                parsed.turn_active = true;
+            }
+            ("response_item", "reasoning" | "web_search_call") => parsed.turn_active = true,
+            _ => {}
+        }
 
         match kind {
             "session_meta" => {
@@ -279,7 +310,7 @@ pub fn scan_sessions(
             .join("thread-writer-locks")
             .join(format!("{id}.lock"));
         let has_lock = is_file_exclusively_locked(&lock_path);
-        let status = determine_status(has_lock, codex_proc_running, last_activity, now);
+        let status = determine_status(parsed.turn_active, has_lock || codex_proc_running, mtime, now);
 
         let title = idx_entry
             .and_then(|e| e.thread_name.clone())
@@ -458,6 +489,43 @@ fn parse_codex_usage(v: &Value) -> Option<TokenUsage> {
 mod tests {
     use super::*;
     use crate::{fsutil::TestDir, sessions::SessionStatus};
+
+    #[test]
+    fn codex_final_message_respects_pending_tools_and_abort() {
+        let mut log = String::from(r#"{"type":"event_msg","payload":{"type":"agent_message"}}"#);
+        assert!(!parse_bytes(log.as_bytes()).turn_active);
+        log.push_str(r#"
+{"type":"response_item","payload":{"type":"function_call","call_id":"b"}}
+{"type":"event_msg","payload":{"type":"agent_message"}}"#);
+        assert!(parse_bytes(log.as_bytes()).turn_active);
+        log.push_str(r#"
+{"type":"event_msg","payload":{"type":"turn_aborted"}}"#);
+        assert!(!parse_bytes(log.as_bytes()).turn_active);
+    }
+
+    #[test]
+    fn rollout_status_follows_turn_and_mtime_not_writer_lock() {
+        let tmp = TestDir::new();
+        let path = tmp.0.join("rollout-demo.jsonl");
+        let mut log = include_str!("../../tests/fixtures/sessions/codex/turn.jsonl").to_owned();
+        std::fs::write(&path, &log).unwrap();
+        let now = file_mtime_utc(&path).unwrap();
+        let status = |proc, time| scan_sessions(&tmp.0, proc, time)[0].status;
+        assert_eq!(status(false, now), SessionStatus::Running);
+
+        let locks = tmp.0.join("thread-writer-locks");
+        std::fs::create_dir(&locks).unwrap();
+        let lock = std::fs::File::create(locks.join("demo.lock")).unwrap();
+        assert!(is_file_exclusively_locked(&locks.join("demo.lock")));
+        assert_eq!(status(true, now + chrono::Duration::minutes(31)), SessionStatus::Finished);
+
+        log.push_str(include_str!("../../tests/fixtures/sessions/codex/complete.jsonl"));
+        std::fs::write(&path, log).unwrap();
+        let now = file_mtime_utc(&path).unwrap();
+        assert_eq!(status(true, now), SessionStatus::Idle);
+        drop(lock);
+        assert_eq!(status(false, now), SessionStatus::Finished);
+    }
 
     #[test]
     fn parses_codex_fixture_and_tolerates_corrupt_lines() {

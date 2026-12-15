@@ -12,7 +12,7 @@ Tài liệu kỹ thuật phục vụ xây dựng trình xem phiên (Session View
 | **File index / metadata** | `session_index.jsonl`, `state_5.sqlite` | `.claude\sessions\<pid>.json` | `conversation_summaries.db` (SQLite WAL), `history.jsonl` |
 | **Định dạng chính** | UTF-8 JSONL (`.zst` khi archive) | UTF-8 JSONL + JSON registry | JSONL (`transcript*.jsonl`) + SQLite 3 (`conversation_summaries.db`, `conversations\<uuid>.db` chứa Protobuf BLOB) |
 | **Khả năng đọc văn bản** | **Đầy đủ** trừ `reasoning.encrypted_content` (chỉ đọc được `summary_text`) | **Đầy đủ** (100% JSON văn bản thuần) | **Đầy đủ** qua `transcript.jsonl`; **một phần** nếu chỉ có `conversations\<uuid>.db` (Protobuf BLOB không kèm `.proto`) |
-| **Nhận biết phiên đang chạy** | Lock độc quyền tại `.codex\thread-writer-locks\<id>.lock` + `codex.exe` | File `.claude\sessions\<pid>.json` + kiểm tra PID sống & `procStartFt` | Lock độc quyền tại `presence\<uuid>.lock` + cột `status`/`not_fully_idle` trong `conversation_summaries.db` |
+| **Nhận biết phiên đang chạy** | Rollout mới ghi, lượt chưa kết thúc | Log mới ghi, chưa kết thúc lượt, registry không báo idle | Transcript mới ghi, bước còn hoạt động |
 | **Nguồn xác định dự án (`cwd`)** | `session_meta.payload.cwd`, `turn_context.payload.cwd`, `state_5.sqlite` | Trường `cwd` trong JSONL hoặc `sessions\<pid>.json` (không decode tên thư mục!) | `conversation_summaries.workspace_uris` (`file:///...`), `history.jsonl` (`workspace`) |
 | **Độ lớn file điển hình** | 152 KB – 19.9 MB (median ~672 KB; 1 dòng tới 1.29 MB) | 187 KB – **105.4 MB** (median ~1.98 MB; 1 dòng tới **2.41 MB**) | `transcript.jsonl`: 0.5 KB – 1.04 MB (median ~238 KB); `conversations/*.db`: tới 40.8 MB |
 | **Rủi ro chính khi parse** | Lock file không đọc được; dòng `compacted`/`world_state` lớn; archive `.zst` | File >100 MB & dòng `api-request-blob` >2 MB làm treo UI nếu đọc hết | File `.lock` cũ vẫn tồn tại; SQLite WAL cần đọc RO; ~3% phiên cũ thiếu `transcript.jsonl` |
@@ -28,7 +28,7 @@ Tài liệu kỹ thuật phục vụ xây dựng trình xem phiên (Session View
 - **SQLite bổ trợ (chế độ WAL)**:
   - `%USERPROFILE%\.codex\state_5.sqlite` (~2.4 MB): bảng `threads` (267 dòng) chứa `id`, `rollout_path`, `cwd`, `title`, `model`, `model_provider`, `tokens_used`, `created_at`, `updated_at`, `archived`, `git_branch`, `first_user_message`, `preview`, `originator`, `source`.
   - `%USERPROFILE%\.codex\thread_history_1.sqlite` (~481 MB): bảng `thread_turns` (807 dòng), `thread_items` (45,019 dòng), `thread_history_projection_state`.
-- **Lock phiên đang chạy**: `%USERPROFILE%\.codex\thread-writer-locks\<session_id>.lock` (kèm `.coordination.lock`).
+- **Lock phiên đang mở**: `%USERPROFILE%\.codex\thread-writer-locks\<session_id>.lock` (kèm `.coordination.lock`).
 
 ### 2.2. Định dạng & Sơ đồ trường
 Khảo sát 31 file `sessions\**\*.jsonl` (tổng 10,650 dòng, 0 dòng lỗi JSON).
@@ -93,7 +93,7 @@ Khảo sát 31 file `sessions\**\*.jsonl` (tổng 10,650 dòng, 0 dòng lỗi JS
 ### 2.5. Độ lớn file, rủi ro & đề xuất parse
 - **Độ lớn (31 file)**: tổng **42.29 MB**; min **152 KB**, median **672 KB**, p90 **2.37 MB**, max **19.88 MB**; dòng lớn nhất **1.29 MB**. Ngoài ra `thread_history_1.sqlite` đạt **481 MB**.
 - **Rủi ro**:
-  - `.codex\thread-writer-locks\<id>.lock` bị khóa độc quyền ở mức OS (`ERROR_SHARING_VIOLATION`) khi phiên đang chạy — chỉ dùng để kiểm tra trạng thái active, không cố đọc nội dung.
+  - `.codex\thread-writer-locks\<id>.lock` bị khóa độc quyền ở mức OS (`ERROR_SHARING_VIOLATION`) cả khi lượt đã kết thúc — chỉ dùng để nhận biết phiên còn mở, không cố đọc nội dung.
   - Một số dòng `compacted`, `world_state`, `additional_tools` rất nặng (>1 MB/dòng).
   - `reasoning.encrypted_content` không giải mã được ở client.
   - Phiên cũ lưu dưới `archived_sessions\*.jsonl.zst` cần giải nén Zstandard.
@@ -185,7 +185,7 @@ Cả CLI (`antigravity-cli`) lẫn Desktop/IDE (`antigravity`) đều dùng chun
   - `%USERPROFILE%\.gemini\antigravity-cli\conversations\<uuid>.db` (70 file, tổng 284.5 MB).
   - `%USERPROFILE%\.gemini\antigravity\conversations\<uuid>.db` (20 file).
 - **Lịch sử prompt**: `%USERPROFILE%\.gemini\antigravity-cli\history.jsonl` (~49 KB, 217 dòng).
-- **Lock phiên đang chạy**: `%USERPROFILE%\.gemini\antigravity-cli\presence\<uuid>.lock` (70 file 0-byte) và `%USERPROFILE%\.gemini\antigravity\presence\<uuid>.lock`.
+- **Lock phiên đang mở**: `%USERPROFILE%\.gemini\antigravity-cli\presence\<uuid>.lock` (70 file 0-byte) và `%USERPROFILE%\.gemini\antigravity\presence\<uuid>.lock`.
 - **Log chẩn đoán & file nhị phân khác**:
   - `cli.log` (0 B) và `log\cli-YYYYMMDD_HHMMSS.log` (~16–42 KB): log kỹ thuật định dạng `glog` (`I1214 21:58:59.768711 ...`), **không chứa nội dung hội thoại**.
   - `jetbox_summaries_proto.pb` / `agyhub_summaries_proto.pb` (Protobuf nhị phân), `jetski_state.pbtxt` / `antigravity_state.pbtxt` (Protobuf text), `annotations\*.pbtxt`.
@@ -250,23 +250,30 @@ Cả CLI (`antigravity-cli`) lẫn Desktop/IDE (`antigravity`) đều dùng chun
 | **agy** | `agy.EXE` tại `%LOCALAPPDATA%\agy\bin\agy.EXE`; IDE Antigravity qua PID trong `.gemini\antigravity\daemon\hub_<port>.json` | Cờ CLI (`-p`, `--dangerously-skip-permissions`, ...) | Các process con spawn bởi tool của agy (như `powershell.exe`, `python.exe` — lọc theo `PPID` không phải agy) |
 
 ### 5.2. Thuật toán liên hệ Tiến trình (PID) ↔ File log
+
+**Quy tắc của tab Phiên:** Chỉ báo `Running` khi mtime log trong 2 phút và lượt còn hoạt động.
+Với Codex, `task_complete`, `turn_aborted` hoặc câu trả lời cuối không còn tool chờ sẽ đóng lượt;
+`token_count` và `token_usage_record` không mở lại lượt. Lock, PID và tiến trình CLI chỉ giúp
+phân biệt `Idle` với `Finished`. Quá 30 phút không ghi log thì luôn là `Finished`.
+Không dùng thời gian cập nhật index, registry hay history để làm mới mtime log.
+
 1. **Claude Code (ưu tiên 1-1 chính xác nhất)**:
    - Đọc tất cả `.claude\sessions\*.json`.
    - Với mỗi file: kiểm tra `pid` có còn tồn tại trong snapshot tiến trình hay không và đối chiếu `GetProcessTimes` (`CreationTime` FILETIME) với `procStartFt` để loại bỏ file rác (stale).
    - Từ `sessionId` và `cwd` trong JSON → mở trực tiếp `.claude\projects\<encoded-cwd>\<sessionId>.jsonl`.
    - *Fallback*: nếu không có `sessions\<pid>.json`, lấy CWD của process `claude.exe` rồi chọn file `.jsonl` có `mtime` mới nhất trong thư mục project tương ứng.
 2. **Codex**:
-   - **Bước 1 (chính xác theo thread đang ghi)**: Quét `.codex\thread-writer-locks\*.lock` (bỏ qua `.coordination.lock`), thử mở độc quyền (`FILE_SHARE_NONE`). File nào trả về `ERROR_SHARING_VIOLATION` (32) chính là `session_id` đang active → tìm file `rollout-*-<session_id>.jsonl` hoặc tra `rollout_path` trong `state_5.sqlite`.
-   - **Bước 2 (gắn với PID)**: Đối với `codex.exe` CLI riêng lẻ, khớp CWD của tiến trình với `session_meta.payload.cwd` + `mtime` mới nhất; đối với `codex.exe app-server` dùng chung cho nhiều thread, gán trạng thái active trực tiếp cho các `session_id` đang giữ writer lock.
+   - **Bước 1 (theo thread còn mở)**: Quét `.codex\thread-writer-locks\*.lock` (bỏ qua `.coordination.lock`), thử mở độc quyền (`FILE_SHARE_NONE`). File nào trả về `ERROR_SHARING_VIOLATION` (32) cho biết `session_id` còn mở → tìm file `rollout-*-<session_id>.jsonl` hoặc tra `rollout_path` trong `state_5.sqlite`.
+   - **Bước 2 (gắn với PID)**: Đối với `codex.exe` CLI riêng lẻ, khớp CWD của tiến trình với `session_meta.payload.cwd` + `mtime` mới nhất; đối với `codex.exe app-server` dùng chung cho nhiều thread, không tính tiến trình nền là CLI của phiên.
 3. **agy**:
-   - **Bước 1 (chính xác theo lock)**: Thử mở độc quyền `presence\<uuid>.lock` (`FILE_SHARE_NONE`). File nào báo `ERROR_SHARING_VIOLATION` (32) → phiên `<uuid>` đang chạy.
+   - **Bước 1 (chính xác theo lock)**: Thử mở độc quyền `presence\<uuid>.lock` (`FILE_SHARE_NONE`). File nào báo `ERROR_SHARING_VIOLATION` (32) → phiên `<uuid>` còn mở.
    - **Bước 2 (đối chiếu DB & CWD)**: Kết hợp `conversation_summaries.db` (`status = 'CASCADE_RUN_STATUS_RUNNING'` hoặc `not_fully_idle = 1`), giải mã `workspace_uris` (`file:///d%3A/...` → `D:\...`) để khớp với CWD của tiến trình `agy.EXE`, và xác nhận bằng `mtime` mới của `brain\<uuid>\.system_generated\logs\transcript.jsonl`.
 
 ### 5.3. Ghi chú triển khai trong Rust (`windows-sys`) cho AISwitching
 Repo đã khai báo sẵn `Win32_System_Diagnostics_ToolHelp`, `Win32_System_Threading`, và `Win32_Storage_FileSystem` trong `Cargo.toml`:
 - **Quét tiến trình chi phí thấp**: Dùng `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` + `Process32FirstW`/`Process32NextW` (nhanh hơn gọi PowerShell/WMI ~100 lần). Với các PID thuộc `codex.exe`, `claude.exe`, `agy.exe`, dùng `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` + `GetProcessTimes`. Chỉ đọc CommandLine/CWD (qua `NtQueryInformationProcess` đọc PEB hoặc query WMI bất đồng bộ 1 lần) khi phát hiện **PID mới**.
 - **Đọc log an toàn khi file đang được ghi**: Dùng `OpenOptionsExt::share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)` (giá trị `0x7`) để không bao giờ chặn tiến trình AI đang append log.
-- **Kiểm tra `.lock` không phá hủy**: Mở với `GENERIC_READ` và `share_mode(0)` (`FILE_SHARE_NONE`, `OPEN_EXISTING`); nếu thất bại với `ERROR_SHARING_VIOLATION` (`32`), kết luận chắc chắn phiên đang chạy; nếu mở được thì đóng handle ngay.
+- **Kiểm tra `.lock` không phá hủy**: Mở với `GENERIC_READ` và `share_mode(0)` (`FILE_SHARE_NONE`, `OPEN_EXISTING`); nếu thất bại với `ERROR_SHARING_VIOLATION` (`32`), chỉ ghi nhận lock đang được giữ; nếu mở được thì đóng handle ngay.
 - **Mô hình dữ liệu & vòng lặp cập nhật cho UI (`eframe`)**:
   - Chuẩn hóa về `SessionSummary { provider, session_id, cwd, title, model, updated_at, is_active, log_path, file_size }` và `Vec<SessionEvent>` (`User`, `Assistant`, `Thinking`, `ToolCall`, `ToolResult`, `TokenUsage`, `System`, `Error`).
   - Dùng nền tảng **tail-read (512 KB cuối)** để mở tức thì cả file Claude 105 MB, kết hợp **incremental byte-offset reader** chạy trên worker thread mỗi 500–1000 ms (chỉ gửi delta về UI khi `file_size` hoặc `mtime` thay đổi).
