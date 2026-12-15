@@ -1,4 +1,4 @@
-use super::{expired_message, QuotaState, QuotaWindow, TIMEOUT_SECS};
+use super::{expired_message, QuotaState, QuotaWindow};
 use crate::providers::{executable, parse, token};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -20,6 +20,13 @@ pub fn fetch_live() -> QuotaState {
         .args(["usage", "--json"])
         .env("AGY_CLI_NONINTERACTIVE_HEADLESS", "1")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("AGY_ADC_AUTH")
+        .env_remove("GOOGLE_GEMINI_BASE_URL")
+        .env_remove("CLOUD_CODE_URL")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -44,7 +51,7 @@ pub fn fetch_live() -> QuotaState {
         })
     });
 
-    let deadline = Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -63,6 +70,15 @@ pub fn fetch_live() -> QuotaState {
         return QuotaState::Error(crate::i18n::t("quota.agy.timeout").into());
     };
 
+    // Descendants can keep inherited pipes open even after agy exits.
+    while stdout_handle.as_ref().is_some_and(|h| !h.is_finished())
+        || stderr_handle.as_ref().is_some_and(|h| !h.is_finished())
+    {
+        if Instant::now() >= deadline {
+            return QuotaState::Error(crate::i18n::t("quota.agy.timeout").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let stdout = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -70,8 +86,13 @@ pub fn fetch_live() -> QuotaState {
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
-    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    if !status.success() {
+    classify_output(status.success(), &stdout, &stderr)
+}
+
+fn classify_output(success: bool, stdout: &str, stderr: &str) -> QuotaState {
+    let result = parse_usage(stdout);
+    if !success || !matches!(result, QuotaState::Ok { .. }) {
+        let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
         if combined_lower.contains("429")
             || combined_lower.contains("too many requests")
             || combined_lower.contains("rate limit")
@@ -83,15 +104,28 @@ pub fn fetch_live() -> QuotaState {
         if combined_lower.contains("401")
             || combined_lower.contains("403")
             || combined_lower.contains("unauthenticated")
-            || combined_lower.contains("expired")
+            || combined_lower.contains("expired token")
+            || combined_lower.contains("token expired")
+            || combined_lower.contains("credentials expired")
+            || combined_lower.contains("login required")
+            || combined_lower.contains("not signed in")
+            || combined_lower.contains("session expired")
+            || combined_lower.contains("token_expired")
+            || combined_lower.contains("token has expired")
+            || combined_lower.contains("invalid_grant")
+            || combined_lower.contains("not authenticated")
+            || combined_lower.contains("please log in")
+            || combined_lower.contains("please sign in")
             || combined_lower.contains("not logged in")
         {
             return QuotaState::Message(expired_message().into());
         }
-        return QuotaState::Error(crate::i18n::t("quota.agy.failed").into());
+        if !success {
+            return QuotaState::Error(crate::i18n::t("quota.agy.failed").into());
+        }
     }
 
-    parse_usage(&stdout)
+    result
 }
 
 pub(crate) fn is_primary_expired(primary_bytes: &[u8], now: DateTime<Utc>) -> bool {
@@ -192,6 +226,14 @@ fn parse_reset_time(val: &Value) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_failure_kind() {
+        assert!(matches!(classify_output(false, "", "not logged in"), QuotaState::Message(_)));
+        assert!(matches!(classify_output(true, r#"{"error":"unauthenticated"}"#, ""), QuotaState::Message(_)));
+        assert!(matches!(classify_output(false, "", "429"), QuotaState::RateLimited(_)));
+        assert!(matches!(classify_output(false, "", "certificate expired"), QuotaState::Error(_)));
+    }
 
     #[test]
     fn parses_agy_usage_fixture() {

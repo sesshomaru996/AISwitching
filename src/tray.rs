@@ -1,7 +1,7 @@
 use crate::{
     instance::WM_APP_ACTIVATE,
     providers::{ALL_PROVIDERS, ProviderId},
-    quota::{cache::{Entry, QuotaCache, age, stale}, is_five_hour_label},
+    quota::{cache::{Entry, QuotaCache, stale}, is_five_hour_label},
     store::Profile,
 };
 use chrono::{DateTime, Utc};
@@ -140,15 +140,15 @@ impl TrayModel {
             if let Some(entry) = &tool.quota {
                 if let Some(w) = entry.window().filter(|w| is_five_hour_label(&w.label)) {
                     suffix = tr!("tray.percent", percent=format!("{:.0}", w.remaining_percent));
-                    if stale(&entry.report, now) {
+                    if entry.error.is_some() || stale(&entry.report, now) {
                         suffix.push_str(crate::i18n::t("tray.stale"));
                     }
                 }
-                line = shorten(&entry.summary(), &format!(" · {}", age(&entry.report, now)));
+                line = shorten(&entry.summary(pid), &format!(" · {}", entry.age(now)));
             }
             let mut children = vec![MenuItem::plain(&line,
                 tool.active.map(|_| TrayAction::RefreshProviderQuota(pid)))];
-            if let Some(error) = tool.quota.as_ref().and_then(Entry::error_label) {
+            if let Some(error) = tool.quota.as_ref().and_then(|entry| entry.error_label(pid, true)) {
                 children.push(MenuItem::plain(&error, None));
             }
             if tool.profiles.is_empty() {

@@ -29,13 +29,13 @@ use crate::{
     login::{LoginMode, LoginSession, LoginState},
     logs::{LogBuffer, LogLevel},
     providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
-    quota::{QuotaReport, QuotaState, QuotaWindow, cache::{QuotaCache, age}},
+    quota::{QuotaReport, QuotaState, QuotaWindow, cache::{QuotaCache, Severity, message, severity}},
     scheduler::SchedulerState,
     sessions::{
         EventKind, SessionEvent, SessionMonitor, SessionScanPaths, SessionStats, SessionStatus,
         SessionSummary,
     },
-    settings::{ALLOWED_INTERVALS, AppSettings, QuotaCheckScope},
+    settings::{ALLOWED_INTERVALS, AppSettings, ClaudeRefreshMode, QuotaCheckScope},
     store::{ALL_COLOR_TAGS, ColorTag, Profile, ProfileFilter, ProfileSort, Vault},
     tray::{TrayAction, TrayHandle, TrayModel},
     wincred::WindowsCredentials,
@@ -1367,11 +1367,13 @@ impl App {
                 );
 
                 if let Some(entry) = quota {
-                    ui.label(RichText::new(entry.summary()).size(12.0));
-                    ui.weak(age(&entry.report, Utc::now()));
-                    if let Some(error) = entry.error_label() {
-                        ui.colored_label(Color32::LIGHT_RED, error);
+                    let mut summary = RichText::new(entry.summary(pid)).size(12.0);
+                    if !matches!(entry.report.state, QuotaState::Ok { .. }) {
+                        summary = summary.color(quota_color(&entry.report.state, true));
                     }
+                    ui.label(summary);
+                    ui.weak(entry.age(Utc::now()));
+                    render_cached_error(ui, &entry, pid, true);
                 }
                 if has_warning && pid != ProviderId::Agy {
                     ui.add_space(2.0);
@@ -1488,7 +1490,7 @@ impl App {
     }
 
     fn render_main_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pid: ProviderId) {
-        let (display_name, profiles, active_id, codex_mode, status_warning, running_procs, quota_loading, quotas, errors) = {
+        let (display_name, profiles, active_id, codex_mode, status_warning, running_procs, quota_loading, quotas, entries) = {
             let core = self.core.lock().unwrap();
             let display_name = core.provider(pid).display_name();
             let profiles: Vec<Profile> = core
@@ -1510,13 +1512,11 @@ impl App {
             });
             let quota_loading = core.quota_loading.clone();
             let mut quotas = HashMap::new();
-            let mut errors = HashMap::new();
+            let mut entries = HashMap::new();
             for p in &profiles {
                 if let Some(entry) = core.quotas.get(pid, p.id) {
                     quotas.insert(p.id, entry.report.clone());
-                    if let Some(error) = entry.error_label() {
-                        errors.insert(p.id, error);
-                    }
+                    entries.insert(p.id, entry.clone());
                 }
             }
             (
@@ -1528,7 +1528,7 @@ impl App {
                 running_procs,
                 quota_loading,
                 quotas,
-                errors,
+                entries,
             )
         };
 
@@ -1783,7 +1783,7 @@ impl App {
         for profile in &filtered_profiles {
             let is_active = active_id == Some(profile.id);
             let is_loading_quota = quota_loading.contains(&profile.id);
-            let quota_report = quotas.get(&profile.id).cloned();
+            let quota_entry = entries.get(&profile.id);
 
             let border = if is_active {
                 Stroke::new(1.2_f32, Color32::from_rgb(76, 165, 118))
@@ -1893,13 +1893,11 @@ impl App {
                         ui.label(tr!("ui.endpoint_info", url = profile.info.base_url.as_deref().unwrap_or("?"), model = profile.info.model.as_deref().unwrap_or("?")));
                     }
                     // Quota section
-                    if let Some(report) = quota_report {
+                    if let Some(entry) = quota_entry {
                         ui.add_space(8.0);
-                        render_quota_report(ui, &report);
-                        self.stats.quota(ui, profile.id, &report);
-                        if let Some(error) = errors.get(&profile.id) {
-                            ui.colored_label(Color32::LIGHT_RED, error);
-                        }
+                        render_quota_report(ui, entry, pid, is_active);
+                        self.stats.quota(ui, profile.id, &entry.report);
+                        render_cached_error(ui, entry, pid, is_active);
                     }
                 });
             ui.add_space(8.0);
@@ -2579,6 +2577,18 @@ impl App {
                     );
                     ui.add_space(8.0);
 
+                    ui.label(t("ui.claude_refresh"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, key) in [
+                            (ClaudeRefreshMode::OfficialOnly, "ui.official_only"),
+                            (ClaudeRefreshMode::OfficialThenApp, "ui.official_then_app"),
+                            (ClaudeRefreshMode::Off, "ui.refresh_off"),
+                        ] {
+                            ui.radio_value(&mut settings.claude_refresh_mode, mode, t(key));
+                        }
+                    });
+                    ui.weak(t("ui.refresh_note"));
+                    ui.add_space(6.0);
                     ui.checkbox(&mut settings.auto_check_quota, t("ui.auto_check"));
                     ui.add_space(6.0);
 
@@ -3722,7 +3732,11 @@ fn run_scheduled_tick(
                 if !quota::is_snapshot_oauth(&snap) {
                     continue;
                 }
-                if quota::is_snapshot_token_expired(&snap, now) {
+                if quota::is_snapshot_token_expired(&snap, now)
+                    && !(pid == ProviderId::Agy && live_agy == Some(id))
+                    && !(pid == ProviderId::Claude && active.get(&pid) == Some(&id)
+                        && settings.claude_refresh_mode != ClaudeRefreshMode::Off)
+                {
                     guard.record_quota(
                         pid, id,
                         QuotaReport::now(QuotaState::Message(quota::expired_message().into())),
@@ -3774,7 +3788,7 @@ fn spawn_quota_fetch(
         if guard.quota_loading.contains(&profile.id) || !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
             return;
         }
-        let snapshot = match guard.vault.snapshot(profile.id) {
+        let mut snapshot = match guard.vault.snapshot(profile.id) {
             Ok(snap) => snap,
             Err(_) => {
                 guard.record_quota(
@@ -3790,19 +3804,40 @@ fn spawn_quota_fetch(
         };
         let is_live_agy =
             profile.provider == ProviderId::Agy && guard.is_live_agy_profile(profile.id);
+        // auth status does not promise refresh. Only consume credentials Claude itself updated.
+        if matches!(snapshot, Snapshot::Claude { .. })
+            && guard.displayed_active_id(ProviderId::Claude) == Some(profile.id)
+            && guard.settings.claude_refresh_mode != ClaudeRefreshMode::Off
+        {
+            let AppCore { vault, claude, .. } = &mut *guard;
+            match vault.sync_login(claude, profile.id, &snapshot) {
+                Ok(live) => snapshot = live,
+                Err(_) => guard.log(LogLevel::Warn, t("quota.sync_failed")),
+            }
+        }
         guard.quota_loading.insert(profile.id);
         (snapshot, is_live_agy)
     };
     ctx.request_repaint();
 
     std::thread::spawn(move || {
-        let report = quota::fetch_for_snapshot(&snapshot, is_live_agy);
+        let report = quota::fetch_for_snapshot(&snapshot, is_live_agy, quota::agy::fetch_live);
         let (alerts, model) = {
             let mut guard = core.lock().unwrap();
             guard.quota_loading.remove(&profile.id);
             // Deletion can race a background check. Do not resurrect its cache.
             if !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
                 return;
+            }
+            if is_live_agy {
+                if !guard.is_live_agy_profile(profile.id) {
+                    ctx.request_repaint();
+                    return;
+                }
+                let AppCore { vault, agy, .. } = &mut *guard;
+                if vault.sync_login(agy, profile.id, &snapshot).is_err() {
+                    guard.log(LogLevel::Warn, t("quota.sync_failed"));
+                }
             }
             guard.record_quota(profile.provider, profile.id, report.clone());
             if is_scheduled || matches!(report.state, QuotaState::RateLimited(_)) {
@@ -4282,8 +4317,23 @@ mod endpoint_form_tests {
     }
 }
 
-fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
-    let checked = age(report, Utc::now());
+fn quota_color(state: &QuotaState, active: bool) -> Color32 {
+    match severity(state, active) {
+        Severity::Reminder => Color32::from_rgb(165, 175, 190),
+        Severity::Warning => Color32::from_rgb(235, 195, 95),
+        Severity::Error => Color32::LIGHT_RED,
+    }
+}
+
+fn render_cached_error(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: ProviderId, active: bool) {
+    if let (Some(error), Some(label)) = (&entry.error, entry.error_label(pid, active)) {
+        ui.colored_label(quota_color(&error.state, active), label);
+    }
+}
+
+fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: ProviderId, active: bool) {
+    let checked = entry.age(Utc::now());
+    let report = &entry.report;
     egui::Frame::NONE
         .fill(Color32::from_rgb(19, 22, 29))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 43, 54)))
@@ -4328,34 +4378,10 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                         ui.add_space(3.0);
                     }
                 }
-                QuotaState::Message(msg) => {
+                state => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(i18n::relocalize(msg)).size(12.0).color(Color32::from_rgb(235, 195, 95)));
-                        ui.label(
-                            RichText::new(checked)
-                                .size(11.0)
-                                .color(Color32::from_rgb(125, 134, 150)),
-                        );
-                    });
-                }
-                QuotaState::RateLimited(msg) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(i18n::relocalize(msg)).size(12.0).color(Color32::from_rgb(245, 165, 75)));
-                        ui.label(
-                            RichText::new(checked)
-                                .size(11.0)
-                                .color(Color32::from_rgb(125, 134, 150)),
-                        );
-                    });
-                }
-                QuotaState::Error(err) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(i18n::relocalize(err)).size(12.0).color(Color32::from_rgb(240, 125, 125)));
-                        ui.label(
-                            RichText::new(checked)
-                                .size(11.0)
-                                .color(Color32::from_rgb(125, 134, 150)),
-                        );
+                        ui.colored_label(quota_color(state, active), message(state, pid, active));
+                        ui.weak(checked);
                     });
                 }
             }

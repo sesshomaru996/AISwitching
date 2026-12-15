@@ -60,14 +60,14 @@ pub(crate) fn http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool) -> QuotaReport {
+pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool, usage: impl FnOnce() -> QuotaState) -> QuotaReport {
     let state = match snapshot {
         Snapshot::Endpoint { .. } => QuotaState::Message(crate::i18n::t("quota.mod.na").into()),
         Snapshot::Codex(bytes) => codex::fetch(bytes),
         Snapshot::Claude { credentials, .. } => claude::fetch(credentials),
         Snapshot::Agy { .. } => {
             if is_live_agy {
-                agy::fetch_live()
+                usage()
             } else {
                 QuotaState::Message(crate::i18n::t("quota.mod.inactive").into())
             }
@@ -129,7 +129,7 @@ mod endpoint_tests {
     #[test]
     fn endpoint_quota_never_uses_network() {
         let snapshot = Snapshot::Endpoint { provider: crate::providers::ProviderId::Claude, auth: None, config: "{}".into() };
-        assert!(matches!(fetch_for_snapshot(&snapshot, false).state, QuotaState::Message(s) if s == crate::i18n::t("quota.mod.na")));
+        assert!(matches!(fetch_for_snapshot(&snapshot, false, || unreachable!()).state, QuotaState::Message(s) if s == crate::i18n::t("quota.mod.na")));
     }
 }
 

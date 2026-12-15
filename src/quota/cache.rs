@@ -27,6 +27,30 @@ fn failed(state: &QuotaState) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Severity { Reminder, Warning, Error }
+
+pub fn severity(state: &QuotaState, active: bool) -> Severity {
+    match state {
+        QuotaState::Error(_) | QuotaState::RateLimited(_) => Severity::Error,
+        QuotaState::Message(_) if active && failed(state) => Severity::Warning,
+        _ => Severity::Reminder,
+    }
+}
+
+pub fn message(state: &QuotaState, pid: ProviderId, active: bool) -> String {
+    match state {
+        QuotaState::Message(_) if failed(state) => crate::i18n::t(match (active, pid) {
+            (false, _) => "quota.switch",
+            (true, ProviderId::Claude) => "quota.open_claude",
+            (true, ProviderId::Agy) => "quota.open_agy",
+            _ => "quota.mod.expired",
+        }).into(),
+        QuotaState::Message(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => crate::i18n::relocalize(s),
+        QuotaState::Ok { .. } => crate::i18n::t("quota.cache.empty").into(),
+    }
+}
+
 impl QuotaCache {
     pub fn load(root: &Path) -> anyhow::Result<Self> {
         match fsutil::read(&root.join(FILE))? {
@@ -81,7 +105,7 @@ pub fn stale(report: &QuotaReport, now: DateTime<Utc>) -> bool {
             if windows.iter().any(|w| w.reset_at.is_some_and(|reset| reset <= now)))
 }
 
-pub fn age(report: &QuotaReport, now: DateTime<Utc>) -> String {
+fn age(report: &QuotaReport, now: DateTime<Utc>) -> String {
     let checked = report.fetched_at.with_timezone(&Local);
     let today = now.with_timezone(&Local).date_naive();
     let when = if checked.date_naive() == today {
@@ -103,7 +127,15 @@ impl Entry {
         }
     }
 
-    pub fn summary(&self) -> String {
+    pub fn age(&self, now: DateTime<Utc>) -> String {
+        let mut text = age(&self.report, now);
+        if self.error.is_some() && !stale(&self.report, now) {
+            text.push_str(crate::i18n::t("quota.cache.stale"));
+        }
+        text
+    }
+
+    pub fn summary(&self, pid: ProviderId) -> String {
         if let Some(w) = self.window() {
             let label = if is_five_hour_label(&w.label) { crate::i18n::t("quota.cache.short").to_owned() } else { crate::i18n::relocalize(&w.label) };
             let mut text = format!("{}: {:.0}%", label, w.remaining_percent);
@@ -112,20 +144,17 @@ impl Entry {
             }
             return text;
         }
-        match &self.report.state {
-            QuotaState::Ok { .. } => crate::i18n::t("quota.cache.empty").into(),
-            QuotaState::Message(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => crate::i18n::relocalize(s),
-        }
+        message(&self.report.state, pid, true)
     }
 
-    pub fn error_label(&self) -> Option<String> {
+    pub fn error_label(&self, pid: ProviderId, active: bool) -> Option<String> {
         let error = self.error.as_ref()?;
-        let msg = match &error.state {
-            QuotaState::Error(s) | QuotaState::RateLimited(s) | QuotaState::Message(s) => s,
-            _ => return None,
-        };
+        let msg = message(&error.state, pid, active);
+        if severity(&error.state, active) != Severity::Error {
+            return Some(msg);
+        }
         let time = error.fetched_at.with_timezone(&Local).format("%d/%m %H:%M");
-        Some(tr!("quota.cache.error", time = time, msg = crate::i18n::relocalize(msg)))
+        Some(tr!("quota.cache.error", time = time, msg = msg))
     }
 }
 
@@ -162,7 +191,24 @@ mod tests {
         loaded.remove(Codex, id);
         assert!(loaded.get(Codex, id).is_none());
         assert!(loaded.get(Claude, id).is_some());
-        assert_eq!(loaded.get(Codex, other).unwrap().summary(), expired_message());
+        assert_eq!(loaded.get(Codex, other).unwrap().summary(Codex), expired_message());
+    }
+
+    #[test]
+    fn quota_severity() {
+        let expired = QuotaState::Message(expired_message().into());
+        assert_eq!(severity(&expired, false), Severity::Reminder);
+        assert_eq!(severity(&expired, true), Severity::Warning);
+        assert_eq!(severity(&QuotaState::RateLimited("429".into()), true), Severity::Error);
+        assert_eq!(severity(&QuotaState::Error("network".into()), false), Severity::Error);
+        let mut cache = QuotaCache::default();
+        let id = Uuid::new_v4();
+        cache.record(Claude, id, sample());
+        cache.record(Claude, id, QuotaReport::now(expired));
+        let entry = cache.get(Claude, id).unwrap();
+        assert!(entry.age(Utc::now()).contains(crate::i18n::t("quota.cache.stale")));
+        assert_eq!(entry.error_label(Claude, false).unwrap(), crate::i18n::t("quota.switch"));
+        assert_eq!(entry.error_label(Claude, true).unwrap(), crate::i18n::t("quota.open_claude"));
     }
 
     #[test]

@@ -379,6 +379,58 @@ impl Vault {
         Ok(())
     }
 
+    // Never authorize automatic writes using a display label or the active UUID alone.
+    pub fn sync_login(&mut self, provider: &dyn Provider, id: Uuid, saved: &Snapshot) -> Result<Snapshot> {
+        let live = provider.capture()?;
+        ensure!(self.snapshot(id)? == *saved, crate::i18n::t("fsutil.changed"));
+        if live == *saved {
+            return Ok(live);
+        }
+        let tokens = |s: &Snapshot| -> Result<serde_json::Value> {
+            match s {
+                Snapshot::Agy { primary, possibly_stale: false, .. } =>
+                    Ok(crate::providers::parse(primary)?["token"].clone()),
+                Snapshot::Claude { credentials, .. } =>
+                    Ok(crate::providers::parse(credentials)?["claudeAiOauth"].clone()),
+                _ => anyhow::bail!(crate::i18n::t("store.account")),
+            }
+        };
+        let old = tokens(saved)?;
+        let new = tokens(&live)?;
+        let field = if provider.id() == ProviderId::Agy { "refresh_token" } else { "refreshToken" };
+        let same = match (provider.identity(saved).key, provider.identity(&live).key) {
+            (Some(a), Some(b)) => a == b,
+            _ => crate::providers::token(&old[field]).is_some() && old[field] == new[field],
+        };
+        ensure!(same, crate::i18n::t("store.account"));
+        if old != new {
+            let name = self.profile(id)?.name.clone();
+            self.save_with_active(provider, Some(id), &name, live.clone(), false)?;
+        }
+        Ok(live)
+    }
+
+    // Reserved for a future guarded refresh. No OAuth client or live caller.
+    #[cfg(test)]
+    fn claude_write_steps(&self, id: Uuid, path: &Path, old: &Snapshot, new: &Snapshot) -> Result<Transaction<'static>> {
+        let (Snapshot::Claude { credentials: expected, account }, Snapshot::Claude { credentials, account: next }) = (old, new)
+            else { anyhow::bail!(crate::i18n::t("store.tool")) };
+        ensure!(self.snapshot(id)? == *old, crate::i18n::t("fsutil.changed"));
+        let current = fs::read(path)?;
+        let auth = crate::providers::parse(expected)?;
+        let updated = crate::providers::parse(credentials)?;
+        // Compare the entire file, not just refreshToken, including at commit.
+        ensure!(account == next && current == *expected
+            && crate::providers::token(&auth["claudeAiOauth"]["refreshToken"]).is_some()
+            && crate::providers::token(&updated["claudeAiOauth"]["refreshToken"]).is_some()
+            && crate::providers::token(&updated["claudeAiOauth"]["accessToken"]).is_some(),
+            crate::i18n::t("fsutil.changed"));
+        let mut tx = Transaction::default();
+        self.stage_snapshot(&mut tx, id, new)?;
+        tx.file_from(path, Some(current), Some(credentials.clone()));
+        Ok(tx)
+    }
+
     pub fn update_metadata(
         &mut self,
         id: Uuid,
@@ -772,6 +824,92 @@ mod tests {
             r#"{{"auth_mode":"chatgpt","tokens":{{"id_token":"e30.{email_b64_payload}.sig","access_token":"acc","refresh_token":"{refresh}","account_id":"{account_id}"}}}}"#
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn sync_after_usage() {
+        let root = TestDir::new();
+        let agy = Agy { gemini: root.0.clone(), credentials: FakeCredentials::default() };
+        let mut vault = Vault::empty(root.0.clone());
+        let set = |access: &str, refresh: &str| {
+            let data = serde_json::json!({"token":{"access_token":access,"refresh_token":refresh,
+                "token_type":"Bearer","expiry":"2020-01-01T00:00:00Z"}});
+            agy.credentials.write(agy::PRIMARY.0, agy::PRIMARY.1, &serde_json::to_vec(&data).unwrap()).unwrap();
+        };
+        set("old", "same");
+        let saved = agy.capture().unwrap();
+        let id = vault.save(&agy, None, "test", saved.clone()).unwrap();
+        let report = crate::quota::fetch_for_snapshot(&saved, true, || {
+            set("new", "same");
+            QuotaState::Error("parse".into())
+        });
+        assert!(matches!(report.state, QuotaState::Error(_)));
+        let live = vault.sync_login(&agy, id, &saved).unwrap();
+        assert_ne!(saved, live);
+        assert_eq!(vault.snapshot(id).unwrap(), live);
+        set("other", "different");
+        assert!(vault.sync_login(&agy, id, &live).is_err());
+        assert_eq!(vault.snapshot(id).unwrap(), live);
+    }
+
+    #[test]
+    fn sync_rotated_login() {
+        let root = TestDir::new();
+        let mut vault = Vault::empty(root.0.clone());
+        let claude = crate::providers::Claude { home: root.0.clone(), config: root.0.clone() };
+        let login = |account: &str, token: &str| {
+            let auth = serde_json::json!({"claudeAiOauth":{"accessToken":token,"refreshToken":token}});
+            let global = serde_json::json!({"oauthAccount":{"accountUuid":account}});
+            fs::write(root.0.join(".credentials.json"), auth.to_string()).unwrap();
+            fs::write(root.0.join(".claude.json"), global.to_string()).unwrap();
+            claude.capture().unwrap()
+        };
+        let saved = login("a", "old");
+        let id = vault.save(&claude, None, "test", saved.clone()).unwrap();
+        let live = login("a", "new");
+        assert_eq!(vault.sync_login(&claude, id, &saved).unwrap(), live);
+        login("b", "other");
+        assert!(vault.sync_login(&claude, id, &live).is_err());
+        assert_eq!(vault.snapshot(id).unwrap(), live);
+    }
+
+    #[test]
+    fn guarded_claude_write() {
+        let root = TestDir::new();
+        let vault = Vault::empty(root.0.clone());
+        let path = root.0.join("fake.json");
+        let id = Uuid::new_v4();
+        let snap = |r: &str| Snapshot::Claude {
+            credentials: serde_json::to_vec(&serde_json::json!({"claudeAiOauth":{"refreshToken":r,"accessToken":"a"}})).unwrap(),
+            account: None,
+        };
+        let old = snap("old");
+        let new = snap("new");
+        let Snapshot::Claude { credentials, .. } = &old else { unreachable!() };
+        fs::write(&path, credentials).unwrap();
+        let mut initial = Transaction::default();
+        vault.stage_snapshot(&mut initial, id, &old).unwrap();
+        initial.commit().unwrap();
+        let tx = vault.claude_write_steps(id, &path, &old, &new).unwrap();
+        fs::write(&path, b"external").unwrap();
+        assert!(vault.commit_with_backup(ProviderId::Claude, tx).is_err());
+        assert_eq!(vault.snapshot(id).unwrap(), old);
+        let backup = fs::read_dir(vault.backup_root().join(ProviderId::Claude.slug())).unwrap()
+            .next().unwrap().unwrap().path().join("backup.dpapi");
+        let originals: serde_json::Value = serde_json::from_slice(&dpapi::open(&fs::read(backup).unwrap()).unwrap()).unwrap();
+        assert_eq!(originals[0]["location"], vault.snapshot_path(id).to_string_lossy().as_ref());
+        assert_eq!(originals[1]["bytes"], serde_json::json!(credentials));
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(vault.claude_write_steps(id, &path, &old, &new).is_err());
+        let Snapshot::Claude { credentials: changed, .. } = &new else { unreachable!() };
+        fs::write(&path, changed).unwrap();
+        assert!(vault.claude_write_steps(id, &path, &old, &new).is_err());
+        fs::write(&path, credentials).unwrap();
+        let tx = vault.claude_write_steps(id, &path, &old, &new).unwrap();
+        vault.commit_with_backup(ProviderId::Claude, tx).unwrap();
+        assert_eq!(vault.snapshot(id).unwrap(), new);
+        let Snapshot::Claude { credentials, .. } = new else { unreachable!() };
+        assert_eq!(fs::read(path).unwrap(), credentials);
     }
 
     #[test]

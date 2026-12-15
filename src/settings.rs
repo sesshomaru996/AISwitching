@@ -18,6 +18,15 @@ impl Default for QuotaCheckScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeRefreshMode {
+    #[default]
+    OfficialOnly,
+    OfficialThenApp,
+    Off,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -26,6 +35,7 @@ pub struct AppSettings {
     pub switch_policy: crate::process::Policy,
     pub auto_check_quota: bool,
     pub quota_interval_minutes: u32,
+    pub claude_refresh_mode: ClaudeRefreshMode,
     pub quota_check_scope: QuotaCheckScope,
     pub low_quota_alert_enabled: bool,
     pub low_quota_threshold_percent: u8,
@@ -42,6 +52,7 @@ impl Default for AppSettings {
             switch_policy: Default::default(),
             auto_check_quota: false,
             quota_interval_minutes: 15,
+            claude_refresh_mode: ClaudeRefreshMode::default(),
             quota_check_scope: QuotaCheckScope::ActiveOnly,
             low_quota_alert_enabled: true,
             low_quota_threshold_percent: 15,
@@ -89,6 +100,16 @@ mod tests {
     use crate::fsutil::TestDir;
 
     #[test]
+    fn claude_refresh_modes() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.claude_refresh_mode, ClaudeRefreshMode::OfficialOnly);
+        for mode in ["official_only", "official_then_app", "off"] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({"claude_refresh_mode":mode})).unwrap();
+            assert_eq!(serde_json::to_value(settings).unwrap()["claude_refresh_mode"], mode);
+        }
+    }
+
+    #[test]
     fn settings_defaults_match_spec() {
         let s = AppSettings::default();
         assert_eq!(s.switch_policy, crate::process::Policy::Ask);
@@ -111,6 +132,7 @@ mod tests {
             switch_policy: crate::process::Policy::Close,
             auto_check_quota: true,
             quota_interval_minutes: 99,
+            claude_refresh_mode: ClaudeRefreshMode::OfficialThenApp,
             quota_check_scope: QuotaCheckScope::AllOAuth,
             low_quota_alert_enabled: false,
             low_quota_threshold_percent: 120,
@@ -122,6 +144,7 @@ mod tests {
         };
         save_settings(&dir.0, &raw).unwrap();
         let loaded = load_settings(&dir.0).unwrap();
+        assert_eq!(loaded.claude_refresh_mode, raw.claude_refresh_mode);
         assert_eq!(loaded.language, raw.language);
         assert_eq!(loaded.switch_policy, crate::process::Policy::Close);
         assert!(loaded.auto_check_quota);
