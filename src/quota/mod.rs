@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod agy;
 pub mod claude;
+pub mod claude_refresh;
 pub mod codex;
 
 use crate::providers::{Snapshot, parse, token};
@@ -29,6 +30,7 @@ pub enum QuotaState {
         limit_reached: bool,
     },
     Message(String),
+    Warning(String),
     RateLimited(String),
     Error(String),
 }
@@ -48,16 +50,18 @@ impl QuotaReport {
     }
 }
 
-pub(crate) fn http_agent() -> ureq::Agent {
+fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
     });
-    let config = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(TIMEOUT_SECS)))
         .http_status_as_error(false)
-        .build();
-    ureq::Agent::new_with_config(config)
+}
+
+pub(crate) fn http_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(http_config().build())
 }
 
 pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool, usage: impl FnOnce() -> QuotaState) -> QuotaReport {

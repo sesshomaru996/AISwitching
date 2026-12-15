@@ -20,7 +20,7 @@ pub struct Entry {
 // An inactive agy profile also cannot be refreshed until it is selected.
 fn failed(state: &QuotaState) -> bool {
     match state {
-        QuotaState::Error(_) | QuotaState::RateLimited(_) => true,
+        QuotaState::Error(_) | QuotaState::RateLimited(_) | QuotaState::Warning(_) => true,
         QuotaState::Message(s) => crate::i18n::matches("quota.mod.expired", s)
             || crate::i18n::matches("quota.mod.inactive", s),
         QuotaState::Ok { .. } => false,
@@ -33,6 +33,7 @@ pub enum Severity { Reminder, Warning, Error }
 pub fn severity(state: &QuotaState, active: bool) -> Severity {
     match state {
         QuotaState::Error(_) | QuotaState::RateLimited(_) => Severity::Error,
+        QuotaState::Warning(_) => Severity::Warning,
         QuotaState::Message(_) if active && failed(state) => Severity::Warning,
         _ => Severity::Reminder,
     }
@@ -46,7 +47,7 @@ pub fn message(state: &QuotaState, pid: ProviderId, active: bool) -> String {
             (true, ProviderId::Agy) => "quota.open_agy",
             _ => "quota.mod.expired",
         }).into(),
-        QuotaState::Message(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => crate::i18n::relocalize(s),
+        QuotaState::Message(s) | QuotaState::Warning(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => crate::i18n::relocalize(s),
         QuotaState::Ok { .. } => crate::i18n::t("quota.cache.empty").into(),
     }
 }
@@ -84,7 +85,7 @@ impl QuotaCache {
                     w.label = mask_secrets(&w.label);
                 }
             }
-            QuotaState::Message(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => {
+            QuotaState::Message(s) | QuotaState::Warning(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => {
                 *s = mask_secrets(s);
             }
         }

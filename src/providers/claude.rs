@@ -10,7 +10,7 @@ pub struct Claude {
 }
 
 impl Claude {
-    fn global(&self) -> Result<PathBuf> {
+    pub(crate) fn global(&self) -> Result<PathBuf> {
         let local = self.config.join(".config.json");
         if local.try_exists()? {
             Ok(local)
@@ -19,6 +19,13 @@ impl Claude {
         } else {
             Ok(self.home.join(".claude.json"))
         }
+    }
+
+    pub(crate) fn oauth_account_key(account: Option<&Value>) -> Option<String> {
+        let account = account?;
+        let key = token(&account["accountUuid"]).or_else(|| token(&account["emailAddress"]))?;
+        let org = token(&account["organizationUuid"]).or_else(|| token(&account["organizationName"])).unwrap_or_default();
+        Some(format!("{}:{}", key.to_lowercase(), org.to_lowercase()))
     }
 }
 
@@ -93,9 +100,7 @@ impl Provider for Claude {
         };
         let credentials = parse(credentials).unwrap_or_default();
         let plan = token(&credentials["claudeAiOauth"]["subscriptionType"]).map(str::to_owned);
-        let key = token(&account["accountUuid"]).or(email).map(str::to_lowercase);
-        let org = token(&account["organizationUuid"]).or(organization).unwrap_or_default();
-        Identity { label: Some(label), plan, key: key.map(|key| format!("{key}:{}", org.to_lowercase())) }
+        Identity { label: Some(label), plan, key: Self::oauth_account_key(Some(account)) }
     }
 }
 

@@ -84,7 +84,7 @@ impl SchedulerState {
         let interval = Duration::minutes(i64::from(settings.quota_interval_minutes));
 
         match state {
-            QuotaState::Ok { .. } | QuotaState::Message(_) => {
+            QuotaState::Ok { .. } | QuotaState::Message(_) | QuotaState::Warning(_) => {
                 entry.consecutive_errors = 0;
                 if entry.rate_limited_until.is_some_and(|until| until <= now) {
                     entry.rate_limited_until = None;

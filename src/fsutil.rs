@@ -54,22 +54,35 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_if_unchanged(path, None, bytes).map(|_| ())
+}
+
+pub fn compare_write(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
+    write_if_unchanged(path, Some(expected), bytes)
+}
+
+fn write_if_unchanged(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
     let parent = path.parent().context(crate::i18n::t("fsutil.parent"))?;
     fs::create_dir_all(parent)?;
     let temp = parent.join(format!(".aiswitching-{}.tmp", Uuid::new_v4()));
-    let result = (|| -> io::Result<()> {
+    let result = (|| -> Result<bool> {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         let from = wide(&temp);
         let to = wide(path);
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(expected) = expected
+            && read(path)?.as_deref() != Some(expected)
+        {
+            return Ok(false);
         }
-        Ok(())
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(&temp);
     }
     result.context(crate::i18n::t("fsutil.replace"))

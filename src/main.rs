@@ -29,7 +29,7 @@ use crate::{
     login::{LoginMode, LoginSession, LoginState},
     logs::{LogBuffer, LogLevel},
     providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
-    quota::{QuotaReport, QuotaState, QuotaWindow, cache::{QuotaCache, Severity, message, severity}},
+    quota::{QuotaReport, QuotaState, QuotaWindow, claude_refresh, cache::{QuotaCache, Severity, message, severity}},
     scheduler::SchedulerState,
     sessions::{
         EventKind, SessionEvent, SessionMonitor, SessionScanPaths, SessionStats, SessionStatus,
@@ -289,6 +289,7 @@ struct AppCore {
     running_procs: HashMap<ProviderId, Vec<String>>,
     quotas: QuotaCache,
     quota_loading: HashSet<Uuid>,
+    claude_refresh_attempt: Option<Instant>,
     settings: AppSettings,
     scheduler: SchedulerState,
     logs: LogBuffer,
@@ -363,6 +364,7 @@ impl AppCore {
             running_procs: HashMap::new(),
             quotas,
             quota_loading: HashSet::new(),
+            claude_refresh_attempt: None,
             settings,
             scheduler: SchedulerState::default(),
             logs,
@@ -2588,6 +2590,9 @@ impl App {
                         }
                     });
                     ui.weak(t("ui.refresh_note"));
+                    if ui.button(t("main.backup")).clicked() {
+                        self.open_backup_folder();
+                    }
                     ui.add_space(6.0);
                     ui.checkbox(&mut settings.auto_check_quota, t("ui.auto_check"));
                     ui.add_space(6.0);
@@ -3788,7 +3793,7 @@ fn spawn_quota_fetch(
         if guard.quota_loading.contains(&profile.id) || !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
             return;
         }
-        let mut snapshot = match guard.vault.snapshot(profile.id) {
+        let snapshot = match guard.vault.snapshot(profile.id) {
             Ok(snap) => snap,
             Err(_) => {
                 guard.record_quota(
@@ -3804,24 +3809,20 @@ fn spawn_quota_fetch(
         };
         let is_live_agy =
             profile.provider == ProviderId::Agy && guard.is_live_agy_profile(profile.id);
-        // auth status does not promise refresh. Only consume credentials Claude itself updated.
-        if matches!(snapshot, Snapshot::Claude { .. })
-            && guard.displayed_active_id(ProviderId::Claude) == Some(profile.id)
-            && guard.settings.claude_refresh_mode != ClaudeRefreshMode::Off
-        {
-            let AppCore { vault, claude, .. } = &mut *guard;
-            match vault.sync_login(claude, profile.id, &snapshot) {
-                Ok(live) => snapshot = live,
-                Err(_) => guard.log(LogLevel::Warn, t("quota.sync_failed")),
-            }
-        }
         guard.quota_loading.insert(profile.id);
         (snapshot, is_live_agy)
     };
     ctx.request_repaint();
 
     std::thread::spawn(move || {
-        let report = quota::fetch_for_snapshot(&snapshot, is_live_agy, quota::agy::fetch_live);
+        let report = if matches!(snapshot, Snapshot::Claude { .. }) {
+            match claude_for_quota(&core, profile.id, snapshot.clone()) {
+                Ok(snapshot) => quota::fetch_for_snapshot(&snapshot, false, quota::agy::fetch_live),
+                Err(reason) => QuotaReport::now(QuotaState::Warning(t(reason.key()).into())),
+            }
+        } else {
+            quota::fetch_for_snapshot(&snapshot, is_live_agy, quota::agy::fetch_live)
+        };
         let (alerts, model) = {
             let mut guard = core.lock().unwrap();
             guard.quota_loading.remove(&profile.id);
@@ -3851,7 +3852,7 @@ fn spawn_quota_fetch(
                 .scheduler
                 .evaluate_low_quota_alerts(&profile, &report, &settings);
             match &report.state {
-                QuotaState::RateLimited(msg) => {
+                QuotaState::Warning(msg) | QuotaState::RateLimited(msg) => {
                     guard.log(
                         LogLevel::Warn,
                         &tr!("main.quota_log", tool=profile.provider.display_name(), name=profile.name, message=msg),
@@ -3880,6 +3881,52 @@ fn spawn_quota_fetch(
         }
         ctx.request_repaint();
     });
+}
+
+fn claude_for_quota(
+    core: &Mutex<AppCore>,
+    id: Uuid,
+    snapshot: Snapshot,
+) -> Result<Snapshot, claude_refresh::Failure> {
+    use claude_refresh::{Failure, LiveStore};
+
+    let (_refresh_lock, pending) = {
+        let mut guard = core.lock().unwrap();
+        let mode = guard.settings.claude_refresh_mode;
+        if guard.vault.active(ProviderId::Claude) != Some(id) || mode == ClaudeRefreshMode::Off {
+            return Ok(snapshot);
+        }
+        let AppCore { vault, claude, logs, claude_refresh_attempt, .. } = &mut *guard;
+        // Claude documents auth status as a query, not a refresh command.
+        // Prefer a Claude-renewed login, without writing the vault before an app exchange.
+        let snapshot = vault.snapshot(id).map_err(|_| Failure::Local)?;
+        let now = Utc::now();
+        let live = if mode == ClaudeRefreshMode::OfficialThenApp {
+            claude.capture_optional().map_err(|_| Failure::Local)?
+        } else {
+            None
+        };
+        if !live.as_ref().is_some_and(|live| claude_refresh::needs_refresh(live, now)) {
+            return match vault.sync_login(claude, id, &snapshot) {
+                Ok(live) => Ok(live),
+                Err(_) => {
+                    logs.push(LogLevel::Warn, t("quota.sync_failed"));
+                    Ok(snapshot)
+                }
+            };
+        }
+        let refresh_lock = instance::SingleInstance::acquire(claude_refresh::MUTEX_NAME)
+            .map_err(|_| Failure::Local)?.ok_or(Failure::Busy)?;
+        let mut store = LiveStore { vault, claude, logs, id };
+        let Some(pending) = claude_refresh::begin(&mut store, snapshot.clone(), now, Instant::now(), claude_refresh_attempt)?
+            else { return Ok(snapshot) };
+        store.logs.push(LogLevel::Info, t("quota.claude_refresh.sending"));
+        (refresh_lock, pending)
+    };
+    let response = claude_refresh::send(&claude_refresh::Http, &pending)?;
+    let mut guard = core.lock().unwrap();
+    let AppCore { vault, claude, logs, .. } = &mut *guard;
+    claude_refresh::finish(&mut LiveStore { vault, claude, logs, id }, pending, response)
 }
 
 fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egui::Context) {

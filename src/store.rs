@@ -410,25 +410,19 @@ impl Vault {
         Ok(live)
     }
 
-    // Reserved for a future guarded refresh. No OAuth client or live caller.
-    #[cfg(test)]
-    fn claude_write_steps(&self, id: Uuid, path: &Path, old: &Snapshot, new: &Snapshot) -> Result<Transaction<'static>> {
-        let (Snapshot::Claude { credentials: expected, account }, Snapshot::Claude { credentials, account: next }) = (old, new)
-            else { anyhow::bail!(crate::i18n::t("store.tool")) };
-        ensure!(self.snapshot(id)? == *old, crate::i18n::t("fsutil.changed"));
-        let current = fs::read(path)?;
-        let auth = crate::providers::parse(expected)?;
-        let updated = crate::providers::parse(credentials)?;
-        // Compare the entire file, not just refreshToken, including at commit.
-        ensure!(account == next && current == *expected
-            && crate::providers::token(&auth["claudeAiOauth"]["refreshToken"]).is_some()
-            && crate::providers::token(&updated["claudeAiOauth"]["refreshToken"]).is_some()
-            && crate::providers::token(&updated["claudeAiOauth"]["accessToken"]).is_some(),
-            crate::i18n::t("fsutil.changed"));
-        let mut tx = Transaction::default();
-        self.stage_snapshot(&mut tx, id, new)?;
-        tx.file_from(path, Some(current), Some(credentials.clone()));
-        Ok(tx)
+    pub(crate) fn replace_claude_snapshot(&self, id: Uuid, expected: &Snapshot, next: &Snapshot) -> Result<()> {
+        ensure!(self.profile(id)?.provider == ProviderId::Claude
+            && matches!((expected, next), (Snapshot::Claude { .. }, Snapshot::Claude { .. })),
+            crate::i18n::t("store.tool"));
+        let path = self.snapshot_path(id);
+        let before = fs::read(&path)?;
+        let saved: Snapshot = serde_json::from_slice(&dpapi::open(&before)?)?;
+        ensure!(saved == *expected, crate::i18n::t("fsutil.changed"));
+        if saved != *next {
+            let after = dpapi::seal(&serde_json::to_vec(next)?)?;
+            ensure!(fsutil::compare_write(&path, &before, &after)?, crate::i18n::t("fsutil.changed"));
+        }
+        Ok(())
     }
 
     pub fn update_metadata(
@@ -621,12 +615,22 @@ impl Vault {
     }
 
     pub fn commit_named_backup(&self, folder: &str, tx: Transaction<'_>) -> Result<()> {
+        self.write_backup(folder, &tx)?;
+        let result = tx.commit();
+        prune(&self.backup_root().join(folder))?;
+        result
+    }
+
+    pub(crate) fn backup_transaction(&self, folder: &str, tx: &Transaction<'_>) -> Result<()> {
+        self.write_backup(folder, tx)?;
+        prune(&self.backup_root().join(folder))?;
+        Ok(())
+    }
+
+    fn write_backup(&self, folder: &str, tx: &Transaction<'_>) -> Result<()> {
         let root = self.backup_root().join(folder);
         let timestamp = format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%S%.9fZ"), Uuid::new_v4());
-        fsutil::atomic_write(&root.join(timestamp).join("backup.dpapi"), &dpapi::seal(&tx.backup_bytes()?)?)?;
-        let result = tx.commit();
-        prune(&root)?;
-        result
+        fsutil::atomic_write(&root.join(timestamp).join("backup.dpapi"), &dpapi::seal(&tx.backup_bytes()?)?)
     }
 
     fn finish(&mut self, provider: ProviderId, mut next: Index, mut tx: Transaction<'_>) -> Result<()> {
@@ -727,7 +731,7 @@ pub fn quota_remaining_score(report: Option<&QuotaReport>) -> Option<f32> {
                 select_five_hour_window(windows).map(|w| w.remaining_percent.clamp(0.0, 100.0))
             }
         }
-        QuotaState::Message(_) | QuotaState::RateLimited(_) | QuotaState::Error(_) => None,
+        QuotaState::Message(_) | QuotaState::Warning(_) | QuotaState::RateLimited(_) | QuotaState::Error(_) => None,
     }
 }
 
@@ -874,42 +878,20 @@ mod tests {
     }
 
     #[test]
-    fn guarded_claude_write() {
+    fn guarded_claude_snapshot_replace() {
         let root = TestDir::new();
-        let vault = Vault::empty(root.0.clone());
-        let path = root.0.join("fake.json");
-        let id = Uuid::new_v4();
+        let mut vault = Vault::empty(root.0.clone());
+        let claude = crate::providers::Claude { home: root.0.clone(), config: root.0.clone() };
         let snap = |r: &str| Snapshot::Claude {
             credentials: serde_json::to_vec(&serde_json::json!({"claudeAiOauth":{"refreshToken":r,"accessToken":"a"}})).unwrap(),
             account: None,
         };
         let old = snap("old");
         let new = snap("new");
-        let Snapshot::Claude { credentials, .. } = &old else { unreachable!() };
-        fs::write(&path, credentials).unwrap();
-        let mut initial = Transaction::default();
-        vault.stage_snapshot(&mut initial, id, &old).unwrap();
-        initial.commit().unwrap();
-        let tx = vault.claude_write_steps(id, &path, &old, &new).unwrap();
-        fs::write(&path, b"external").unwrap();
-        assert!(vault.commit_with_backup(ProviderId::Claude, tx).is_err());
-        assert_eq!(vault.snapshot(id).unwrap(), old);
-        let backup = fs::read_dir(vault.backup_root().join(ProviderId::Claude.slug())).unwrap()
-            .next().unwrap().unwrap().path().join("backup.dpapi");
-        let originals: serde_json::Value = serde_json::from_slice(&dpapi::open(&fs::read(backup).unwrap()).unwrap()).unwrap();
-        assert_eq!(originals[0]["location"], vault.snapshot_path(id).to_string_lossy().as_ref());
-        assert_eq!(originals[1]["bytes"], serde_json::json!(credentials));
-        assert_eq!(fs::read(&path).unwrap(), b"external");
-        assert!(vault.claude_write_steps(id, &path, &old, &new).is_err());
-        let Snapshot::Claude { credentials: changed, .. } = &new else { unreachable!() };
-        fs::write(&path, changed).unwrap();
-        assert!(vault.claude_write_steps(id, &path, &old, &new).is_err());
-        fs::write(&path, credentials).unwrap();
-        let tx = vault.claude_write_steps(id, &path, &old, &new).unwrap();
-        vault.commit_with_backup(ProviderId::Claude, tx).unwrap();
+        let id = vault.save(&claude, None, "fixture", old.clone()).unwrap();
+        vault.replace_claude_snapshot(id, &old, &new).unwrap();
+        assert!(vault.replace_claude_snapshot(id, &old, &snap("stale")).is_err());
         assert_eq!(vault.snapshot(id).unwrap(), new);
-        let Snapshot::Claude { credentials, .. } = new else { unreachable!() };
-        assert_eq!(fs::read(path).unwrap(), credentials);
     }
 
     #[test]

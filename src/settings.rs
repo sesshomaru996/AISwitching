@@ -21,8 +21,8 @@ impl Default for QuotaCheckScope {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeRefreshMode {
-    #[default]
     OfficialOnly,
+    #[default]
     OfficialThenApp,
     Off,
 }
@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn claude_refresh_modes() {
         let old: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.claude_refresh_mode, ClaudeRefreshMode::OfficialOnly);
+        assert_eq!(old.claude_refresh_mode, ClaudeRefreshMode::OfficialThenApp);
         for mode in ["official_only", "official_then_app", "off"] {
             let settings: AppSettings = serde_json::from_value(serde_json::json!({"claude_refresh_mode":mode})).unwrap();
             assert_eq!(serde_json::to_value(settings).unwrap()["claude_refresh_mode"], mode);
