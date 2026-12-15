@@ -4,6 +4,8 @@ AISwitching is a per-user Windows application, not an authentication proxy. The 
 
 ## Components and data flow
 
+`--diagnose` exits before branding, single-instance handling, settings, vault and workers. It uses environment-derived roots and file metadata only. It never calls provider capture, Credential Manager or quota APIs. The unified marker is not evidence of a verified identity.
+
 - `main.rs` hosts the Rust eframe/egui UI. `instance.rs` handles single-instance activation; `tray.rs` routes Win32 menu actions to the application. `autostart.rs` manages a per-user Run entry. Settings and translatable UI text are separate from persisted profile identities.
 - `login.rs` launches official Codex or Claude login commands with temporary configuration roots. It captures the result as a profile rather than replacing the live login. agy uses manual `agy login`. The Windows provider distinguishes a missing primary entry from an unreadable one; neither establishes the CLI's actual sign-in state. The UI reports the read result separately from vault lookup and save failures. Running-process hints do not establish which account an open session uses.
 - `providers/` defines provider IDs, typed snapshots, capture, identity and staged application. `store.rs` coordinates profiles, active IDs and switch history. `fsutil.rs` implements reversible operations and file replacement.

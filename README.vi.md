@@ -67,6 +67,12 @@ Windows DPAPI bảo vệ bản chụp hồ sơ và bản sao lưu giao dịch tr
 
 Chỉ hỗ trợ Windows và các định dạng lưu trữ CLI được mô tả trong tài liệu. Phiên bản CLI mới có thể thay đổi định dạng đăng nhập hoặc nhật ký. Việc chuyển tài khoản không di chuyển phiên đang chạy. Quota và thống kê lấy từ các nguồn khác nhau nên có thể không khớp.
 
+## Chẩn đoán chỉ đọc
+
+Trong PowerShell, chạy `.\aiswitching.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và agy hoặc lý do không lấy được thông tin. Chế độ này không đọc nội dung tệp hay Credential Manager, không xác định tài khoản, không gọi mạng và không thay đổi đăng nhập.
+
+Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác nhận tài khoản đang dùng. Nếu agy chỉ có đăng nhập unified, thao tác lưu vẫn có thể thất bại vì ứng dụng yêu cầu đăng nhập kiểu cũ. Tệp dự phòng có thể thuộc tài khoản trước.
+
 ## Câu hỏi thường gặp và xử lý lỗi
 
 **Vì sao vẫn là tài khoản cũ?** Khởi động lại CLI, kiểm tra thư mục cấu hình, biến môi trường và chế độ lưu tệp của Codex. Nếu không tìm thấy CLI, kiểm tra `PATH`, thoát hẳn AISwitching từ khay rồi mở lại.

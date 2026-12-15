@@ -67,6 +67,12 @@ To move profiles, use encrypted vault export/import in Settings (`.aiswitch`, AE
 
 Windows only. Only the supported CLI storage formats are managed. Updates to a CLI can change its login or log formats. A switch affects future reads of the live configuration; it cannot migrate a running session. Quota and statistics are estimates from different sources and may disagree.
 
+## Read-only diagnostics
+
+In PowerShell, run `.\aiswitching.exe --diagnose | Out-Host` to wait for the report from the GUI executable. It exits with code 0 without opening the app. The report lists file names, sizes and UTC modification times for Codex, Claude and agy, or a reason metadata is unavailable. It does not read file contents or Credential Manager, identify accounts, contact services or change sign-ins.
+
+An empty `antigravity-unified-session` file is a marker, not proof of an active account. A unified-only agy sign-in can still fail to save because capture requires the legacy credential. Backup files can belong to a previous account.
+
 ## FAQ and troubleshooting
 
 **Why is the old account still active?** Restart the CLI, check its configuration directory and environment overrides, and verify Codex uses file storage. If the app cannot find a CLI, check `PATH` and restart AISwitching from the tray.

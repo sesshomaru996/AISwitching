@@ -5,6 +5,7 @@ mod i18n;
 use i18n::{Language, t};
 mod autostart;
 mod branding;
+mod diagnose;
 mod dpapi;
 mod fsutil;
 mod instance;
@@ -59,6 +60,11 @@ const DEFAULT_WINDOW_SIZE: [f32; 2] = [940.0, 620.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 
 fn main() -> eframe::Result<()> {
+    if env::args_os().skip(1).any(|arg| arg == "--diagnose") {
+        i18n::activate(Language::Auto);
+        diagnose::run(&AppPaths::from_env());
+        return Ok(());
+    }
     branding::init_taskbar();
     let _single_instance = match instance::SingleInstance::acquire(instance::APP_MUTEX_NAME) {
         Ok(Some(guard)) => Some(guard),
