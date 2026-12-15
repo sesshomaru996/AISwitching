@@ -42,7 +42,7 @@ If already signed in, select the tool and save the current account. Check the su
 | Claude Code | Add an account via `claude auth login`. If unavailable, follow the prompt to enter `/login` in the separate Claude console. |
 | agy | Save the previous account **before** signing in again. Run `agy login` in a terminal, complete browser sign-in, then click **Save current account**. This changes the CLI's current account. |
 
-**If agy cannot be saved:** The card distinguishes a missing Windows Credential Manager entry from a read error. Neither proves that the CLI is signed out. Check the full message in the save dialog. If an open session still shows the previous account, save your work and restart that session. A missing email alone does not indicate a failed sign-in.
+**If agy cannot be saved:** The card checks the unified Windows Credential Manager store (when `antigravity-unified-session` exists), then the legacy Credential Manager entry, and finally local fallback token files. If an entry exists but cannot be parsed, it reports a read error rather than falling back to older local files. Check the full message in the save dialog. If an open session still shows the previous account, save your work and restart that session. A missing email alone does not indicate a failed sign-in.
 
 The built-in Codex and Claude login flows use temporary configuration directories. Saving a new isolated login does not activate it. Use notes and color tags to distinguish profiles, then search, filter or sort by name, last use or remaining quota.
 
@@ -69,9 +69,9 @@ Windows only. Only the supported CLI storage formats are managed. Updates to a C
 
 ## Read-only diagnostics
 
-In PowerShell, run `.\aiswitching.exe --diagnose | Out-Host` to wait for the report from the GUI executable. It exits with code 0 without opening the app. The report lists file names, sizes and UTC modification times for Codex, Claude and agy, or a reason metadata is unavailable. It does not read file contents or Credential Manager, identify accounts, contact services or change sign-ins.
+In PowerShell, run `.\aiswitching.exe --diagnose | Out-Host` to wait for the report from the GUI executable. It exits with code 0 without opening the app. The report lists file names, sizes and UTC modification times for Codex, Claude and agy, agy Credential Manager entry presence/sizes, the selected source store, parse status, and redacted emails (`a***@domain.com`). It never prints tokens, contacts remote services, or modifies sign-ins.
 
-An empty `antigravity-unified-session` file is a marker, not proof of an active account. A unified-only agy sign-in can still fail to save because capture requires the legacy credential. Backup files can belong to a previous account.
+An empty `antigravity-unified-session` file is a marker, not proof of an active account. Local fallback token files are only used when neither Credential Manager entry is present and may belong to a previous account.
 
 ## FAQ and troubleshooting
 

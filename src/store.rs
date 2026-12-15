@@ -2,7 +2,7 @@ use crate::{
     dpapi,
     fsutil::{self, Transaction},
     providers::{
-        agy, ProfileInfo, Provider, ProviderId, Snapshot, profile_info, snapshot_identity,
+        ProfileInfo, Provider, ProviderId, Snapshot, agy, profile_info, snapshot_identity,
         snapshot_matches_provider,
     },
     quota::{QuotaReport, QuotaState, select_five_hour_window},
@@ -189,6 +189,69 @@ impl Vault {
 
     pub fn empty(root: PathBuf) -> Self {
         Self { root, index: Index::default() }
+    }
+
+    pub fn match_live_agy(&self, provider: &dyn Provider, live: &Snapshot) -> Option<Uuid> {
+        let Snapshot::Agy { primary, .. } = live else { return None };
+        let live_id = provider.identity(live);
+        let live_email = live_id.label.as_deref().and_then(agy::email_in);
+        let live_auth = serde_json::from_slice::<serde_json::Value>(primary).ok();
+        let live_refresh = live_auth
+            .as_ref()
+            .and_then(|v| v["token"]["refresh_token"].as_str())
+            .filter(|s| !s.is_empty());
+        let active_id = self.active(ProviderId::Agy);
+        let mut best: Option<(u8, bool, Uuid)> = None;
+
+        for p in self.profiles().iter().filter(|p| p.provider == ProviderId::Agy) {
+            let Ok(saved) = self.snapshot(p.id) else { continue };
+            let Snapshot::Agy { primary: saved_primary, .. } = &saved else { continue };
+            let saved_id = provider.identity(&saved);
+            if live_id.key.is_some() && saved_id.key.is_some() && live_id.key != saved_id.key {
+                continue;
+            }
+            let saved_auth = serde_json::from_slice::<serde_json::Value>(saved_primary).ok();
+            let saved_refresh = saved_auth
+                .as_ref()
+                .and_then(|v| v["token"]["refresh_token"].as_str())
+                .filter(|s| !s.is_empty());
+
+            let score = if live_id.key.is_some() && saved_id.key == live_id.key {
+                3
+            } else if let Some(live_em) = live_email {
+                let matches_email = [
+                    p.info.email.as_deref().and_then(agy::email_in),
+                    saved_id.label.as_deref().and_then(agy::email_in),
+                    agy::email_in(&p.name),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|e| e.eq_ignore_ascii_case(live_em));
+                if matches_email { 2 } else { 0 }
+            } else if saved_primary == primary
+                || (live_refresh.is_some() && saved_refresh == live_refresh)
+            {
+                1
+            } else {
+                0
+            };
+
+            if score == 0 {
+                continue;
+            }
+            let is_active = active_id == Some(p.id);
+            let replace = match best {
+                None => true,
+                Some((best_score, best_active, _)) => {
+                    score > best_score || (score == best_score && is_active && !best_active)
+                }
+            };
+            if replace {
+                best = Some((score, is_active, p.id));
+            }
+        }
+
+        best.map(|(_, _, id)| id)
     }
 
     pub fn agy_label(&mut self, live: &Snapshot, label: Option<String>) -> Option<String> {
@@ -700,8 +763,8 @@ mod tests {
     use super::*;
     use crate::{
         fsutil::TestDir,
-        providers::{Agy, Codex},
-        wincred::FakeCredentials,
+        providers::{Agy, AgySource, Codex},
+        wincred::{Credentials, FakeCredentials},
     };
 
     fn codex_chatgpt_json(email_b64_payload: &str, refresh: &str, account_id: &str) -> Vec<u8> {
@@ -800,10 +863,30 @@ mod tests {
         let cred_b = br#"{"token":{"access_token":"a2","refresh_token":"r2","token_type":"Bearer","expiry":"2027-01-01T00:00:00Z"},"auth_method":"consumer"}"#;
 
         let id_a = vault
-            .save(&agy, None, "Agy A", Snapshot::Agy { primary: cred_a.to_vec(), unified: None })
+            .save(
+                &agy,
+                None,
+                "Agy A",
+                Snapshot::Agy {
+                    primary: cred_a.to_vec(),
+                    unified: None,
+                    source: AgySource::Legacy,
+                    possibly_stale: false,
+                },
+            )
             .unwrap();
         let id_b = vault
-            .save(&agy, None, "Agy B", Snapshot::Agy { primary: cred_b.to_vec(), unified: None })
+            .save(
+                &agy,
+                None,
+                "Agy B",
+                Snapshot::Agy {
+                    primary: cred_b.to_vec(),
+                    unified: None,
+                    source: AgySource::Legacy,
+                    possibly_stale: false,
+                },
+            )
             .unwrap();
 
         vault.switch(&agy, id_a).unwrap();
@@ -1071,7 +1154,7 @@ mod tests {
         let root = TestDir::new();
         let mut vault = Vault::empty(root.0.clone());
         let agy = Agy { gemini: root.0.clone(), credentials: FakeCredentials::default() };
-        let snap = Snapshot::Agy { primary: b"{}".to_vec(), unified: None };
+        let snap = Snapshot::Agy { primary: b"{}".to_vec(), unified: None, source: AgySource::Legacy, possibly_stale: false };
         vault.save(&agy, None, "dev@example.org", snap).unwrap();
         let path = root.0.join("profiles.json");
         let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1083,9 +1166,60 @@ mod tests {
         assert_eq!(p.label.as_deref(), Some("dev@example.org"));
         assert_eq!(p.info.email, p.label);
         assert_eq!(p.display_name(), "dev@example.org");
-        let same = Snapshot::Agy { primary: b"{}".to_vec(), unified: None };
-        let other = Snapshot::Agy { primary: br#"{"token":{"refresh_token":"other"}}"#.to_vec(), unified: None };
+        let same = Snapshot::Agy { primary: b"{}".to_vec(), unified: None, source: AgySource::Legacy, possibly_stale: false };
+        let other = Snapshot::Agy { primary: br#"{"token":{"refresh_token":"other"}}"#.to_vec(), unified: None, source: AgySource::Legacy, possibly_stale: false };
         assert_eq!(loaded.agy_label(&same, Some(agy::unknown_label().into())).as_deref(), Some("dev@example.org"));
         assert_eq!(loaded.agy_label(&other, None), None);
+    }
+
+    #[test]
+    fn matches_live_unified_agy_profile_by_email_and_switches_preserving_extra_fields() {
+        let vault_dir = TestDir::new();
+        let gemini_dir = TestDir::new();
+        std::fs::write(gemini_dir.0.join("antigravity-unified-session"), []).unwrap();
+        let backup = gemini_dir.0.join("jetski-standalone-oauth-token");
+        std::fs::write(&backup, b"initial-backup").unwrap();
+
+        let agy = Agy {
+            gemini: gemini_dir.0.clone(),
+            credentials: FakeCredentials::default(),
+        };
+        let mut vault = Vault::load(vault_dir.0.clone()).unwrap();
+
+        let payload_a = br#"{"token":{"access_token":"aa","refresh_token":"ra","token_type":"Bearer","expiry":"2027-01-01T00:00:00Z"},"id_token_email":"alice@gmail.com","keep_field":"v1"}"#;
+        agy.credentials.write("gemini:antigravity-unified", "antigravity-unified", payload_a).unwrap();
+        let snap_a = agy.capture().unwrap();
+        let id_a = vault.save(&agy, None, "Alice", snap_a).unwrap();
+
+        let payload_b = br#"{"token":{"access_token":"ab","refresh_token":"rb","token_type":"Bearer","expiry":"2028-01-01T00:00:00Z"},"id_token_email":"bob@gmail.com","keep_field":"v2"}"#;
+        agy.credentials.write("gemini:antigravity-unified", "antigravity-unified", payload_b).unwrap();
+        let snap_b = agy.capture().unwrap();
+        let id_b = vault.save(&agy, None, "Bob", snap_b).unwrap();
+
+        // Simulate external login back to Alice with rotated access token and no id_token
+        let payload_a_rotated = br#"{"token":{"access_token":"aa_new","refresh_token":"ra_new","token_type":"Bearer","expiry":"2029-01-01T00:00:00Z"},"id_token_email":"alice@gmail.com","extra_live":"preserved"}"#;
+        agy.credentials.write("gemini:antigravity-unified", "antigravity-unified", payload_a_rotated).unwrap();
+        let live = agy.capture().unwrap();
+        assert_eq!(vault.match_live_agy(&agy, &live), Some(id_a));
+
+        // Switch from Bob (active) to Alice -> preserves live extra fields
+        vault.switch(&agy, id_a).unwrap();
+        assert_eq!(vault.active(ProviderId::Agy), Some(id_a));
+        let updated: serde_json::Value = serde_json::from_slice(
+            &agy.credentials.read("gemini:antigravity-unified").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated["extra_live"], "preserved");
+        assert_eq!(updated["token"]["access_token"], "aa");
+        assert_eq!(updated["id_token_email"], "alice@gmail.com");
+        assert_eq!(std::fs::read(&backup).unwrap(), agy.credentials.read("gemini:antigravity-unified").unwrap().unwrap());
+
+        // Write failure during switch to Bob rolls back active profile and credential/backup
+        let before_cred = agy.credentials.read("gemini:antigravity-unified").unwrap().unwrap();
+        agy.credentials.fail_write.set(true);
+        assert!(vault.switch(&agy, id_b).is_err());
+        assert_eq!(vault.active(ProviderId::Agy), Some(id_a));
+        assert_eq!(agy.credentials.read("gemini:antigravity-unified").unwrap().as_deref(), Some(before_cred.as_slice()));
+        assert_eq!(std::fs::read(&backup).unwrap(), before_cred);
     }
 }

@@ -14,6 +14,12 @@ pub trait Credentials {
     fn delete(&self, target: &str) -> Result<()>;
 }
 
+impl<C: Credentials + ?Sized> Credentials for &C {
+    fn read(&self, target: &str) -> Result<Option<Vec<u8>>> { (**self).read(target) }
+    fn write(&self, target: &str, user: &str, bytes: &[u8]) -> Result<()> { (**self).write(target, user, bytes) }
+    fn delete(&self, target: &str) -> Result<()> { (**self).delete(target) }
+}
+
 pub const MAX_BLOB: usize = 2560;
 
 pub struct WindowsCredentials;
@@ -82,6 +88,7 @@ fn wide(text: &str) -> Vec<u16> {
 pub struct FakeCredentials {
     pub values: std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>,
     pub fail_write: std::cell::Cell<bool>,
+    pub corrupt_verify_once: std::cell::Cell<bool>,
 }
 
 #[cfg(test)]
@@ -91,8 +98,14 @@ impl Credentials for FakeCredentials {
     }
 
     fn write(&self, target: &str, _: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(bytes.len() <= MAX_BLOB, crate::i18n::t("wincred.size"));
         ensure!(!self.fail_write.get(), "injected write failure");
-        self.values.borrow_mut().insert(target.to_owned(), bytes.to_vec());
+        let stored = if self.corrupt_verify_once.replace(false) {
+            b"corrupted-readback".to_vec()
+        } else {
+            bytes.to_vec()
+        };
+        self.values.borrow_mut().insert(target.to_owned(), stored);
         Ok(())
     }
 

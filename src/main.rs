@@ -283,6 +283,7 @@ struct AppCore {
     codex: Codex,
     claude: Claude,
     agy: Agy<WindowsCredentials>,
+    live_agy_id: Option<Uuid>,
     statuses: HashMap<ProviderId, Status>,
     codex_mode: Option<String>,
     running_procs: HashMap<ProviderId, Vec<String>>,
@@ -356,6 +357,7 @@ impl AppCore {
             codex,
             claude,
             agy,
+            live_agy_id: None,
             statuses: HashMap::new(),
             codex_mode: None,
             running_procs: HashMap::new(),
@@ -386,8 +388,24 @@ impl AppCore {
 
     fn refresh_provider_status(&mut self, pid: ProviderId) {
         let (mut status, snapshot) = self.provider(pid).detect();
-        if let Some(live @ Snapshot::Agy { .. }) = snapshot {
+        if let Some(live @ Snapshot::Agy { source, possibly_stale, .. }) = snapshot {
             status.label = self.vault.agy_label(&live, status.label);
+            if possibly_stale && status.warning.is_none() {
+                status.warning = Some(t("providers.agy.stale").into());
+            }
+            self.live_agy_id = self.vault.match_live_agy(&self.agy, &live);
+            let redacted = status
+                .label
+                .as_deref()
+                .and_then(providers::agy::email_in)
+                .map(diagnose::redact_email)
+                .unwrap_or_else(|| t("diagnose.none").into());
+            self.log(
+                LogLevel::Info,
+                &tr!("providers.agy.source_log", source = source.as_str(), email = redacted),
+            );
+        } else if pid == ProviderId::Agy {
+            self.live_agy_id = None;
         }
         self.statuses.insert(pid, status);
         if pid == ProviderId::Codex {
@@ -418,35 +436,70 @@ impl AppCore {
         if !status.logged_in {
             return false;
         }
-        if self.vault.active(ProviderId::Agy) == Some(id) {
-            return true;
-        }
-        if let (Ok(Some(live)), Ok(saved)) = (self.agy.capture_optional(), self.vault.snapshot(id)) {
+        if let Ok(Some(live)) = self.agy.capture_optional() {
+            if let Some(matched) = self.vault.match_live_agy(&self.agy, &live) {
+                return matched == id;
+            }
             let live_id = self.agy.identity(&live);
-            let saved_id = self.agy.identity(&saved);
-            if live_id.key.is_some() && live_id.key == saved_id.key {
-                return true;
+            if live_id.key.is_some()
+                || live_id.label.as_deref().and_then(providers::agy::email_in).is_some()
+            {
+                return false;
             }
         }
-        false
+        self.vault.active(ProviderId::Agy) == Some(id)
     }
 
     fn live_agy_profile_id(&self) -> Option<Uuid> {
-        let active = self.vault.active(ProviderId::Agy);
-        if let Some(id) = active.filter(|id| self.is_live_agy_profile(*id)) {
-            return Some(id);
+        if !self.statuses.get(&ProviderId::Agy).is_some_and(|s| s.logged_in) {
+            return None;
         }
-        self.vault
-            .profiles()
-            .iter()
-            .find(|p| p.provider == ProviderId::Agy && self.is_live_agy_profile(p.id))
-            .map(|p| p.id)
+        if let Ok(Some(live)) = self.agy.capture_optional() {
+            if let Some(matched) = self.vault.match_live_agy(&self.agy, &live) {
+                return Some(matched);
+            }
+            let live_id = self.agy.identity(&live);
+            if live_id.key.is_some()
+                || live_id.label.as_deref().and_then(providers::agy::email_in).is_some()
+            {
+                return None;
+            }
+        }
+        let active = self.vault.active(ProviderId::Agy);
+        active.filter(|id| self.is_live_agy_profile(*id))
+    }
+
+    fn displayed_active_id(&self, pid: ProviderId) -> Option<Uuid> {
+        if pid == ProviderId::Agy {
+            if let Some(status) = self.statuses.get(&ProviderId::Agy) {
+                if !status.logged_in {
+                    return None;
+                }
+                if self.live_agy_id.is_some() {
+                    return self.live_agy_id;
+                }
+                if let Some(live_email) = status.label.as_deref().and_then(providers::agy::email_in) {
+                    let active_matches = self.vault.active(ProviderId::Agy).is_some_and(|id| {
+                        self.vault
+                            .profiles()
+                            .iter()
+                            .find(|p| p.id == id && p.provider == ProviderId::Agy)
+                            .and_then(|p| p.info.email.as_deref().and_then(providers::agy::email_in))
+                            .is_some_and(|e| e.eq_ignore_ascii_case(live_email))
+                    });
+                    if !active_matches {
+                        return None;
+                    }
+                }
+            }
+        }
+        self.vault.active(pid)
     }
 
     fn active_map(&self) -> HashMap<ProviderId, Uuid> {
         let mut map = HashMap::new();
         for pid in ALL_PROVIDERS {
-            if let Some(id) = self.vault.active(pid) {
+            if let Some(id) = self.displayed_active_id(pid) {
                 map.insert(pid, id);
             }
         }
@@ -469,7 +522,7 @@ impl AppCore {
     }
 
     fn active_profile_name(&self, pid: ProviderId) -> Option<String> {
-        let active_id = self.vault.active(pid)?;
+        let active_id = self.displayed_active_id(pid)?;
         self.vault
             .profiles()
             .iter()
@@ -1244,7 +1297,7 @@ impl App {
             let has_warning = status.is_some_and(|s| s.warning.is_some())
                 || (pid == ProviderId::Codex
                     && matches!(core.codex_mode.as_deref(), Some("keyring" | "auto")));
-            let quota = core.vault.active(pid).and_then(|id| core.quotas.get(pid, id)).cloned();
+            let quota = core.displayed_active_id(pid).and_then(|id| core.quotas.get(pid, id)).cloned();
             (display_name, active_name, installed, logged_in, live_label, has_warning, quota)
         };
 
@@ -1445,7 +1498,7 @@ impl App {
                 .filter(|p| p.provider == pid)
                 .cloned()
                 .collect();
-            let active_id = core.vault.active(pid);
+            let active_id = core.displayed_active_id(pid);
             let codex_mode = core.codex_mode.clone();
             let running_procs = core.running_procs.get(&pid).cloned().unwrap_or_default();
             let status_warning = core.statuses.get(&pid).and_then(|s| {

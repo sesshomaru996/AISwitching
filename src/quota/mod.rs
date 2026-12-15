@@ -199,6 +199,8 @@ mod tests {
         let agy_expired = Snapshot::Agy {
             primary: br#"{"token":{"access_token":"a","refresh_token":"r","token_type":"Bearer","expiry":"2020-01-01T00:00:00Z"}}"#.to_vec(),
             unified: None,
+            source: crate::providers::AgySource::Legacy,
+            possibly_stale: false,
         };
         assert!(is_snapshot_oauth(&agy_expired));
         assert!(is_snapshot_token_expired(&agy_expired, now));
@@ -206,6 +208,8 @@ mod tests {
         let agy_valid = Snapshot::Agy {
             primary: br#"{"token":{"access_token":"a","refresh_token":"r","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}}"#.to_vec(),
             unified: None,
+            source: crate::providers::AgySource::Legacy,
+            possibly_stale: false,
         };
         assert!(!is_snapshot_token_expired(&agy_valid, now));
     }

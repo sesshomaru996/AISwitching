@@ -2,7 +2,7 @@ pub(crate) mod agy;
 mod claude;
 mod codex;
 
-pub use agy::Agy;
+pub use agy::{Agy, AgySource};
 pub use claude::Claude;
 pub use codex::Codex;
 
@@ -34,7 +34,14 @@ pub enum Snapshot {
     Codex(Vec<u8>),
     Endpoint { provider: ProviderId, auth: Option<Vec<u8>>, config: String },
     Claude { credentials: Vec<u8>, account: Option<Value> },
-    Agy { primary: Vec<u8>, unified: Option<Vec<u8>> },
+    Agy {
+        primary: Vec<u8>,
+        unified: Option<Vec<u8>>,
+        #[serde(default)]
+        source: AgySource,
+        #[serde(default)]
+        possibly_stale: bool,
+    },
 }
 
 #[derive(Default)]

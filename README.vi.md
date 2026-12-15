@@ -42,7 +42,7 @@ Nếu đã đăng nhập, chọn công cụ, bấm **Lưu tài khoản hiện t�
 | Claude Code | Thêm tài khoản qua `claude auth login`. Nếu CLI không hỗ trợ lệnh này, nhập `/login` trong cửa sổ Claude riêng theo hướng dẫn. |
 | agy | Lưu tài khoản cũ **trước khi** đăng nhập lại. Chạy `agy login` trong terminal, hoàn tất đăng nhập trên trình duyệt rồi bấm **Lưu tài khoản hiện tại**. Thao tác đăng nhập sẽ đổi tài khoản đang dùng trong CLI. |
 
-**Nếu không lưu được agy:** Thẻ phân biệt trường hợp không tìm thấy mục đăng nhập trong Windows Credential Manager với lỗi đọc dữ liệu. Cả hai đều không đủ để kết luận CLI đã đăng xuất. Xem chi tiết trong hộp thoại báo lỗi khi lưu. Nếu phiên đang mở vẫn hiện tài khoản cũ, hãy lưu công việc rồi khởi động lại phiên đó. Thiếu email không đồng nghĩa với lỗi đăng nhập.
+**Nếu không lưu được agy:** Ứng dụng kiểm tra theo thứ tự: kho Windows Credential Manager `unified` (khi có tệp đánh dấu `antigravity-unified-session`), rồi đến mục Credential Manager kiểu cũ, và cuối cùng mới tới tệp token dự phòng cục bộ. Nếu mục trong Credential Manager bị lỗi đọc/giải mã, ứng dụng báo lỗi thay vì tự lùi về tệp cũ. Xem chi tiết trong hộp thoại báo lỗi khi lưu. Nếu phiên đang mở vẫn hiện tài khoản cũ, hãy lưu công việc rồi khởi động lại phiên đó. Thiếu email không đồng nghĩa với lỗi đăng nhập.
 
 Luồng thêm tài khoản tích hợp của Codex và Claude dùng thư mục cấu hình tạm. Hồ sơ mới tạo theo cách này chưa được kích hoạt. Dùng ghi chú, nhãn màu, tìm kiếm hoặc lọc để phân biệt hồ sơ; sắp xếp theo tên, lần dùng gần nhất hoặc quota còn lại.
 
@@ -69,9 +69,9 @@ Chỉ hỗ trợ Windows và các định dạng lưu trữ CLI được mô t�
 
 ## Chẩn đoán chỉ đọc
 
-Trong PowerShell, chạy `.\aiswitching.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và agy hoặc lý do không lấy được thông tin. Chế độ này không đọc nội dung tệp hay Credential Manager, không xác định tài khoản, không gọi mạng và không thay đổi đăng nhập.
+Trong PowerShell, chạy `.\aiswitching.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và agy, trạng thái/kích thước mục Credential Manager của agy, kho nguồn được chọn, trạng thái phân tích và email đã che (`a***@domain.com`). Chế độ này tuyệt đối không in token, không gọi mạng và không thay đổi đăng nhập.
 
-Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác nhận tài khoản đang dùng. Nếu agy chỉ có đăng nhập unified, thao tác lưu vẫn có thể thất bại vì ứng dụng yêu cầu đăng nhập kiểu cũ. Tệp dự phòng có thể thuộc tài khoản trước.
+Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác nhận tài khoản đang dùng. Tệp token cục bộ chỉ được dùng dự phòng khi cả hai kho Credential Manager đều không có và có thể thuộc tài khoản trước.
 
 ## Câu hỏi thường gặp và xử lý lỗi
 
