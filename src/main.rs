@@ -200,7 +200,33 @@ struct SessionWorkerState {
     event_error: Option<String>,
 }
 
+fn agy_read_message(reason: Option<&str>, running: bool) -> String {
+    let reason = match reason {
+        Some(s) if !i18n::matches("providers.mod.missing", s) => s,
+        _ => t("ui.agy_missing"),
+    };
+    let mut message = tr!("ui.agy_read", reason = reason);
+    if running {
+        message.push('\n');
+        message.push_str(t("ui.agy_running"));
+    }
+    message
+}
+
+#[test]
+fn agy_missing_and_read_error_are_distinct() {
+    let missing = agy_read_message(None, false);
+    assert_eq!(missing, agy_read_message(Some(t("providers.mod.missing")), false));
+    assert!(missing.contains(t("ui.agy_missing")));
+    assert!(!missing.contains(t("ui.agy_running")));
+    let failed = agy_read_message(Some(t("providers.mod.json")), true);
+    assert!(failed.contains(t("providers.mod.json")));
+    assert!(failed.contains(t("ui.agy_running")));
+    assert!(!failed.contains(t("ui.agy_missing")));
+}
+
 enum Modal {
+    AgySaveError(String),
     SaveCurrent {
         provider: ProviderId,
         snapshot: Snapshot,
@@ -625,6 +651,18 @@ impl App {
             let provider = core.provider(pid);
             let live = match provider.capture() {
                 Ok(snap) => snap,
+                Err(err) if pid == ProviderId::Agy => {
+                    let reason = format!("{err:#}");
+                    let running = core.running_procs.get(&pid).is_some_and(|p| !p.is_empty());
+                    let message = agy_read_message(Some(&reason), running);
+                    core.statuses.insert(pid, Status {
+                        installed: providers::executable(pid.slug()).is_some(),
+                        logged_in: false, label: None, warning: (!i18n::matches("providers.mod.missing", &reason)).then_some(reason),
+                    });
+                    core.set_notice(NoticeKind::Error, tr!("main.cannot_save", error = message));
+                    self.modal = Some(Modal::AgySaveError(message));
+                    return;
+                }
                 Err(err) => {
                     drop(core);
                     self.core
@@ -645,6 +683,9 @@ impl App {
                     .map(|p| (dup_id, p.name.clone())),
                 Ok(None) => None,
                 Err(err) => {
+                    if pid == ProviderId::Agy {
+                        self.modal = Some(Modal::AgySaveError(tr!("ui.agy_vault_check", error = err)));
+                    }
                     drop(core);
                     self.core.lock().unwrap().set_notice(
                         NoticeKind::Error,
@@ -679,10 +720,12 @@ impl App {
                     NoticeKind::Success,
                     tr!("main.saved", name=suggested_name),
                 ),
-                Err(err) => core.set_notice(
-                    NoticeKind::Error,
-                    tr!("main.save_failed", error=format!("{err:#}")),
-                ),
+                Err(err) => {
+                    if pid == ProviderId::Agy {
+                        self.modal = Some(Modal::AgySaveError(tr!("ui.agy_vault_save", error = err)));
+                    }
+                    core.set_notice(NoticeKind::Error, tr!("main.save_failed", error=format!("{err:#}")));
+                }
             }
             let model = core.tray_model();
             drop(core);
@@ -1232,6 +1275,8 @@ impl App {
                 ui.add_space(4.0);
                 let live_text = if logged_in {
                     live_label.as_deref().unwrap_or(t("ui.signed_in"))
+                } else if pid == ProviderId::Agy {
+                    if has_warning { t("ui.agy_unreadable") } else { t("ui.agy_not_found") }
                 } else {
                     t("ui.signed_out")
                 };
@@ -1269,7 +1314,7 @@ impl App {
                         ui.colored_label(Color32::LIGHT_RED, error);
                     }
                 }
-                if has_warning {
+                if has_warning && pid != ProviderId::Agy {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(t("ui.check_config"))
@@ -1396,8 +1441,14 @@ impl App {
                 .collect();
             let active_id = core.vault.active(pid);
             let codex_mode = core.codex_mode.clone();
-            let status_warning = core.statuses.get(&pid).and_then(|s| s.warning.clone());
             let running_procs = core.running_procs.get(&pid).cloned().unwrap_or_default();
+            let status_warning = core.statuses.get(&pid).and_then(|s| {
+                if pid == ProviderId::Agy && !s.logged_in {
+                    Some(agy_read_message(s.warning.as_deref(), !running_procs.is_empty()))
+                } else {
+                    s.warning.clone()
+                }
+            });
             let quota_loading = core.quota_loading.clone();
             let mut quotas = HashMap::new();
             let mut errors = HashMap::new();
@@ -2798,6 +2849,15 @@ impl App {
 
         if let Some(modal) = &mut self.modal {
             match modal {
+                Modal::AgySaveError(message) => {
+                    let response = egui::Modal::new("agy_save_error".into()).show(ctx, |ui| {
+                        ui.set_width(400.0);
+                        ui.heading(t("ui.agy_save_failed"));
+                        ui.label(message.as_str());
+                        close_modal = ui.button(t("ui.close")).clicked();
+                    });
+                    close_modal |= response.should_close();
+                }
                 Modal::Endpoint {
                     provider,
                     name,
@@ -3310,7 +3370,12 @@ impl App {
                 core.refresh_provider_status(pid);
                 match result {
                     Ok(_) => core.set_notice(NoticeKind::Success, tr!("ui.profile_saved", name = name)),
-                    Err(err) => core.set_notice(NoticeKind::Error, tr!("ui.save_error", err = format!("{err:#}"))),
+                    Err(err) => {
+                        if pid == ProviderId::Agy {
+                            self.modal = Some(Modal::AgySaveError(tr!("ui.agy_vault_save", error = err)));
+                        }
+                        core.set_notice(NoticeKind::Error, tr!("ui.save_error", err = format!("{err:#}")));
+                    }
                 }
             }
             self.sync_tray();

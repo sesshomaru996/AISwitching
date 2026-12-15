@@ -40,7 +40,9 @@ If already signed in, select the tool and save the current account. Check the su
 | --- | --- |
 | Codex | Add an account using browser or device login, or run `codex login` and save the current account. File-based auth is required. If offered, use the backed-up conversion from `keyring`/`auto` to `file`, then sign in again if needed. |
 | Claude Code | Add an account via `claude auth login`. If unavailable, follow the prompt to enter `/login` in the separate Claude console. |
-| agy | Run `agy` in a terminal, sign in, then save the current account. Windows Credential Manager is shared, so save the previous login **before** signing in again. A missing email does not mean the login failed. |
+| agy | Save the previous account **before** signing in again. Run `agy login` in a terminal, complete browser sign-in, then click **Save current account**. This changes the CLI's current account. |
+
+**If agy cannot be saved:** The card distinguishes a missing Windows Credential Manager entry from a read error. Neither proves that the CLI is signed out. Check the full message in the save dialog. If an open session still shows the previous account, save your work and restart that session. A missing email alone does not indicate a failed sign-in.
 
 The built-in Codex and Claude login flows use temporary configuration directories. Saving a new isolated login does not activate it. Use notes and color tags to distinguish profiles, then search, filter or sort by name, last use or remaining quota.
 

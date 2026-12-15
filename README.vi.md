@@ -40,7 +40,9 @@ Nếu đã đăng nhập, chọn công cụ, bấm **Lưu tài khoản hiện t�
 | --- | --- |
 | Codex | Thêm tài khoản qua trình duyệt hoặc mã thiết bị, hoặc chạy `codex login` rồi lưu tài khoản hiện tại. Codex cần lưu thông tin đăng nhập dạng tệp. Nếu có tùy chọn chuyển từ `keyring`/`auto` sang `file`, ứng dụng sẽ sao lưu cấu hình trước khi đổi. Đăng nhập lại nếu cần. |
 | Claude Code | Thêm tài khoản qua `claude auth login`. Nếu CLI không hỗ trợ lệnh này, nhập `/login` trong cửa sổ Claude riêng theo hướng dẫn. |
-| agy | Chạy `agy` trong terminal, đăng nhập rồi lưu tài khoản hiện tại. Do dùng chung Windows Credential Manager, hãy lưu tài khoản cũ **trước khi** đăng nhập tài khoản khác. Thiếu email không đồng nghĩa với lỗi đăng nhập. |
+| agy | Lưu tài khoản cũ **trước khi** đăng nhập lại. Chạy `agy login` trong terminal, hoàn tất đăng nhập trên trình duyệt rồi bấm **Lưu tài khoản hiện tại**. Thao tác đăng nhập sẽ đổi tài khoản đang dùng trong CLI. |
+
+**Nếu không lưu được agy:** Thẻ phân biệt trường hợp không tìm thấy mục đăng nhập trong Windows Credential Manager với lỗi đọc dữ liệu. Cả hai đều không đủ để kết luận CLI đã đăng xuất. Xem chi tiết trong hộp thoại báo lỗi khi lưu. Nếu phiên đang mở vẫn hiện tài khoản cũ, hãy lưu công việc rồi khởi động lại phiên đó. Thiếu email không đồng nghĩa với lỗi đăng nhập.
 
 Luồng thêm tài khoản tích hợp của Codex và Claude dùng thư mục cấu hình tạm. Hồ sơ mới tạo theo cách này chưa được kích hoạt. Dùng ghi chú, nhãn màu, tìm kiếm hoặc lọc để phân biệt hồ sơ; sắp xếp theo tên, lần dùng gần nhất hoặc quota còn lại.
 

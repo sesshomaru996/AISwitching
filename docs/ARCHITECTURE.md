@@ -5,7 +5,7 @@ AISwitching is a per-user Windows application, not an authentication proxy. The 
 ## Components and data flow
 
 - `main.rs` hosts the Rust eframe/egui UI. `instance.rs` handles single-instance activation; `tray.rs` routes Win32 menu actions to the application. `autostart.rs` manages a per-user Run entry. Settings and translatable UI text are separate from persisted profile identities.
-- `login.rs` launches official Codex or Claude login commands with temporary configuration roots. It captures the result as a profile rather than replacing the live login. agy uses shared Windows credentials and requires manual login.
+- `login.rs` launches official Codex or Claude login commands with temporary configuration roots. It captures the result as a profile rather than replacing the live login. agy uses manual `agy login`. The Windows provider distinguishes a missing primary entry from an unreadable one; neither establishes the CLI's actual sign-in state. The UI reports the read result separately from vault lookup and save failures. Running-process hints do not establish which account an open session uses.
 - `providers/` defines provider IDs, typed snapshots, capture, identity and staged application. `store.rs` coordinates profiles, active IDs and switch history. `fsutil.rs` implements reversible operations and file replacement.
 - `quota/` and `scheduler.rs` handle on-demand and optional scheduled usage checks. Codex and Claude use provider HTTPS requests, not custom endpoint balances. agy runs `agy usage --json` for the current login. Checks do not attempt OAuth refresh. Backoff limits retries; a failed check retains the previous successful result.
 - `sessions/` reads local logs and process evidence on a worker. `stats/` separately indexes log records, not the visible timeline. See [session formats](SESSION_FORMATS.md).
@@ -18,7 +18,7 @@ AISwitching is a per-user Windows application, not an authentication proxy. The 
 | Claude Code | Resolve `CLAUDE_CONFIG_DIR` or `%USERPROFILE%\.claude`. OAuth pairs `.credentials.json` with `oauthAccount` from the applicable account configuration (normally `%USERPROFILE%\.claude.json`). Merge account and onboarding fields rather than replacing unrelated preferences. Endpoint mode merges managed environment keys into `settings.json` and removes OAuth credentials and account metadata. OAuth restores credentials and clears managed endpoint keys. |
 | agy | Read the primary Windows Credential Manager entry and, when enabled, the unified entry. Apply the validated primary payload to applicable mirrors under `%USERPROFILE%\.gemini` (`jetski-standalone-oauth-token` and `antigravity-cli\antigravity-oauth-token`). With the unified marker and an existing unified credential, merge token fields and update or remove the ID token while preserving unrelated fields. Stage the primary credential last among provider changes. |
 
-agy can use claims, a matching local mirror, recent successful OAuth log evidence or saved labels to display an email. Display hints are not proof of identity. Do not use a friendly name to decide whether to write back credentials.
+agy can use claims, the display-only `id_token_email` hint, a matching local mirror, recent successful OAuth log evidence or saved labels to display an email. Display hints are not proof of identity. Do not use a friendly name to decide whether to write back credentials.
 
 ## Language selection
 

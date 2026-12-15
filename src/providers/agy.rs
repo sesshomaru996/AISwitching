@@ -26,7 +26,7 @@ pub fn claims(value: &Value) -> Value {
 }
 
 pub fn resolve_email(value: &Value, local: Option<&str>, known: Option<&str>) -> Option<String> {
-    [token(&claims(value)["email"]), local, known].into_iter().flatten()
+    [token(&claims(value)["email"]), token(&value["id_token_email"]), local, known].into_iter().flatten()
         .find_map(email_in).map(str::to_owned)
 }
 
@@ -251,6 +251,21 @@ mod tests {
             assert_eq!(identity.label.as_deref(), Some(expected));
             assert!(identity.key.is_none());
         }
+    }
+
+    #[test]
+    fn id_token_email_is_display_only() {
+        let dir = TestDir::new();
+        let agy = Agy { gemini: dir.0.clone(), credentials: FakeCredentials::default() };
+        let snapshot = Snapshot::Agy {
+            primary: br#"{"id_token_email":"hint@example.org","email":"old@example.org"}"#.to_vec(),
+            unified: None,
+        };
+        let identity = agy.identity(&snapshot);
+        assert_eq!(identity.label.as_deref(), Some("hint@example.org"));
+        assert!(identity.key.is_none());
+        let bad = serde_json::json!({"id_token_email":"a@example.org b@example.org"});
+        assert_eq!(resolve_email(&bad, None, None), None);
     }
 
     #[test]
