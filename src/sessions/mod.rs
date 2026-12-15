@@ -126,6 +126,8 @@ impl TokenUsage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default)]
+    pub pid: Option<u32>,
     pub tool: ProviderId,
     pub id: String,
     pub project_dir: Option<String>,
@@ -819,6 +821,7 @@ mod tests {
     fn monitors_session_finished_and_stalled_alerts() {
         let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let make_summary = |id: &str, status: SessionStatus, last: DateTime<Utc>| SessionSummary {
+            pid: None,
             tool: ProviderId::Codex,
             id: id.into(),
             project_dir: Some("D:\\Projects\\demo".into()),
@@ -878,6 +881,7 @@ mod tests {
 
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let s1 = SessionSummary {
+            pid: None,
             tool: ProviderId::Codex,
             id: "s-1".into(),
             project_dir: Some("D:\\Projects\\app".into()),
@@ -900,6 +904,7 @@ mod tests {
             note: None,
         };
         let s2 = SessionSummary {
+            pid: None,
             tool: ProviderId::Claude,
             id: "s-2".into(),
             project_dir: Some("D:\\Projects\\app2".into()),

@@ -318,6 +318,7 @@ pub fn scan_sessions(
             .unwrap_or_else(|| format!("Phiên Codex {}", truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
+            pid: None,
             tool: ProviderId::Codex,
             id,
             project_dir: parsed.project_dir,

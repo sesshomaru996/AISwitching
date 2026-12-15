@@ -23,7 +23,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Clone, Debug)]
 pub struct RunningProcess {
     pub pid: u32,
-    session_candidate: bool,
+    pub(crate) session_candidate: bool,
+    pub stoppable: bool,
     pub tool: ProviderId,
     pub name: String,
     pub creation_filetime: Option<u64>,
@@ -77,7 +78,7 @@ pub fn classify_process(exe_name: &str, cmdline: Option<&str>) -> Option<Provide
     if let Some(cmd) = cmdline {
         let lower_cmd = cmd.to_ascii_lowercase();
         if lower_cmd.split_ascii_whitespace().any(|arg| {
-            matches!(arg.trim_matches('"'), "app-server" | "daemon")
+            matches!(arg.trim_matches('"'), "app-server" | "daemon" | "mcp-server" | "--app-server")
         }) || lower_cmd.contains("--type=renderer")
             || lower_cmd.contains("--type=gpu-process")
             || lower_cmd.contains("--type=crashpad-handler")
@@ -136,9 +137,17 @@ pub fn parse_powershell_pid_cmdlines(output: &str) -> HashMap<u32, String> {
 }
 
 pub fn scan_processes() -> ProcessSnapshot {
-    let raw = snapshot_candidate_processes();
+    scan(false).unwrap_or_default()
+}
+
+pub fn scan(strict: bool) -> anyhow::Result<ProcessSnapshot> {
+    let raw = snapshot_candidate_processes()?;
     let cmdlines = if !raw.is_empty() {
-        query_cmdlines_hidden()
+        match query_cmdlines_hidden() {
+            Ok(lines) => lines,
+            Err(e) if strict => return Err(e),
+            Err(_) => HashMap::new(),
+        }
     } else {
         HashMap::new()
     };
@@ -147,10 +156,12 @@ pub fn scan_processes() -> ProcessSnapshot {
     for item in raw {
         let cmdline = cmdlines.get(&item.pid).map(String::as_str).filter(|s| !s.is_empty());
         let candidate = cmdline.and_then(|cmd| classify_process(&item.name, Some(cmd)));
-        // Keep native processes visible to the account-switch warning even when
-        // they are background services or their command line is inaccessible.
+        // Background helpers are not interactive switch targets.
+        if cmdline.is_some() && candidate.is_none() { continue; }
         if let Some(tool) = candidate.or_else(|| classify_process(&item.name, None)) {
+            let verified = cmdline.is_some_and(|cmd| crate::process::eligible(tool, item.pid, std::process::id(), &item.name, cmd));
             processes.push(RunningProcess {
+                stoppable: verified && item.creation_filetime.is_some(),
                 pid: item.pid,
                 session_candidate: candidate.is_some(),
                 tool,
@@ -160,7 +171,7 @@ pub fn scan_processes() -> ProcessSnapshot {
         }
     }
 
-    ProcessSnapshot { processes }
+    Ok(ProcessSnapshot { processes })
 }
 
 struct RawCandidate {
@@ -176,10 +187,10 @@ fn is_candidate_exe(name: &str) -> bool {
         || name.eq_ignore_ascii_case("node.exe")
 }
 
-fn snapshot_candidate_processes() -> Vec<RawCandidate> {
+fn snapshot_candidate_processes() -> anyhow::Result<Vec<RawCandidate>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return Err(std::io::Error::last_os_error().into());
     }
 
     let mut list = Vec::new();
@@ -209,8 +220,10 @@ fn snapshot_candidate_processes() -> Vec<RawCandidate> {
             }
         }
     }
+    let error = std::io::Error::last_os_error();
     unsafe { CloseHandle(snapshot) };
-    list
+    if error.raw_os_error() != Some(18) { return Err(error.into()); }
+    Ok(list)
 }
 
 fn query_process_creation_time(pid: u32) -> Option<u64> {
@@ -219,30 +232,33 @@ fn query_process_creation_time(pid: u32) -> Option<u64> {
         return None;
     }
 
+    let time = creation_time(handle);
+    unsafe { CloseHandle(handle) };
+    time
+}
+
+pub(crate) fn creation_time(handle: HANDLE) -> Option<u64> {
     let mut creation: FILETIME = unsafe { std::mem::zeroed() };
     let mut exit: FILETIME = unsafe { std::mem::zeroed() };
     let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
     let mut user: FILETIME = unsafe { std::mem::zeroed() };
-    let creation_ft = if unsafe {
+    if unsafe {
         GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
     } != 0
     {
         Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
     } else {
         None
-    };
-
-    unsafe { CloseHandle(handle) };
-    creation_ft
+    }
 }
 
-fn query_cmdlines_hidden() -> HashMap<u32, String> {
+fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
     let Ok(mut child) = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='codex.exe' OR Name='claude.exe' OR Name='agy.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }",
+            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='codex.exe' OR Name='claude.exe' OR Name='agy.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine -replace '[\\r\\n]', ' ')\" }",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -250,38 +266,37 @@ fn query_cmdlines_hidden() -> HashMap<u32, String> {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return HashMap::new();
+        anyhow::bail!("Không đọc được danh sách tiến trình");
     };
 
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return HashMap::new();
+        anyhow::bail!("Không đọc được danh sách tiến trình");
     };
 
     let reader = std::thread::spawn(move || {
         let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf);
-        buf
+        stdout.read_to_string(&mut buf).map(|_| buf)
     });
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) if status.success() => break,
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return HashMap::new();
+                anyhow::bail!("Không đọc được danh sách tiến trình");
             }
         }
     }
 
-    let output = reader.join().unwrap_or_default();
-    parse_powershell_pid_cmdlines(&output)
+    let output = reader.join().map_err(|_| anyhow::anyhow!("Không đọc được lệnh"))??;
+    Ok(parse_powershell_pid_cmdlines(&output))
 }
 
 #[cfg(test)]

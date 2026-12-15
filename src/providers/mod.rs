@@ -1,4 +1,4 @@
-mod agy;
+pub(crate) mod agy;
 mod claude;
 mod codex;
 
@@ -63,17 +63,17 @@ pub trait Provider {
         self.capture_optional()?.context("Chưa có dữ liệu đăng nhập")
     }
 
-    fn detect(&self) -> Status {
+    fn detect(&self) -> (Status, Option<Snapshot>) {
         let installed = executable(self.id().slug()).is_some();
         match self.capture_optional() {
-            Ok(snapshot) => Status {
+            Ok(snapshot) => (Status {
                 installed, logged_in: snapshot.is_some(),
                 label: snapshot.as_ref().and_then(|value| self.identity(value).label),
                 warning: None,
-            },
-            Err(error) => Status {
+            }, snapshot),
+            Err(error) => (Status {
                 installed, logged_in: false, label: None, warning: Some(format!("{error:#}")),
-            },
+            }, None),
         }
     }
 }
@@ -183,9 +183,9 @@ pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
         }
         Snapshot::Agy { primary, .. } => {
             let auth = parse(primary).unwrap_or_default();
-            let claims = token(&auth["id_token"]).and_then(jwt).unwrap_or_default();
+            let claims = agy::claims(&auth);
             ProfileInfo {
-                email: string(&claims["email"]), display_name: string(&claims["name"]),
+                email: agy::resolve_email(&auth, token(&auth["email"]), None), display_name: string(&claims["name"]),
                 account_id: string(&claims["sub"]), auth_kind: "oauth".into(),
                 expires_at: string(&auth["token"]["expiry"]), ..Default::default()
             }

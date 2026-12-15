@@ -2,7 +2,7 @@ use crate::{
     dpapi,
     fsutil::{self, Transaction},
     providers::{
-        ProfileInfo, Provider, ProviderId, Snapshot, profile_info, snapshot_identity,
+        agy, ProfileInfo, Provider, ProviderId, Snapshot, profile_info, snapshot_identity,
         snapshot_matches_provider,
     },
     quota::{QuotaReport, QuotaState, select_five_hour_window},
@@ -88,6 +88,23 @@ pub struct Profile {
     pub last_used: Option<DateTime<Utc>>,
 }
 
+impl Profile {
+    pub fn display_name(&self) -> &str {
+        if self.provider == ProviderId::Agy {
+            return self.info.email.as_deref().unwrap_or(&self.name);
+        }
+        &self.name
+    }
+
+    fn normalize_agy(&mut self, source: Option<&str>) {
+        if self.provider != ProviderId::Agy { return; }
+        let known = [self.info.email.as_deref(), self.label.as_deref(), Some(&self.name)]
+            .into_iter().flatten().find_map(agy::email_in);
+        self.info.email = agy::resolve_email(&serde_json::Value::Null, source, known);
+        self.label = Some(self.info.email.clone().unwrap_or_else(|| agy::UNKNOWN.into()));
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportSummary {
     pub imported: usize,
@@ -158,11 +175,41 @@ impl Vault {
         let index = fsutil::read(&root.join("profiles.json"))?
             .map(|bytes| serde_json::from_slice(&bytes).context("profiles.json không hợp lệ"))
             .transpose()?.unwrap_or_default();
-        Ok(Self { root, index })
+        let mut vault = Self { root, index };
+        // In-memory migration; the next transaction persists it with the usual backup.
+        for i in 0..vault.index.profiles.len() {
+            let p = &vault.index.profiles[i];
+            if p.provider == ProviderId::Agy {
+                let email = vault.snapshot(p.id).ok().and_then(|s| profile_info(&s).email);
+                vault.index.profiles[i].normalize_agy(email.as_deref());
+            }
+        }
+        Ok(vault)
     }
 
     pub fn empty(root: PathBuf) -> Self {
         Self { root, index: Index::default() }
+    }
+
+    pub fn agy_label(&mut self, live: &Snapshot, label: Option<String>) -> Option<String> {
+        let Snapshot::Agy { primary, .. } = live else { return label };
+        let auth = serde_json::from_slice::<serde_json::Value>(primary).ok()?;
+        let refresh = auth["token"]["refresh_token"].as_str().filter(|s| !s.is_empty());
+        let mut matched = None;
+        for p in &self.index.profiles {
+            if p.provider != ProviderId::Agy { continue; }
+            let Ok(Snapshot::Agy { primary: saved, .. }) = self.snapshot(p.id) else { continue };
+            let data = serde_json::from_slice::<serde_json::Value>(&saved).unwrap_or_default();
+            if saved == *primary || (refresh.is_some() && refresh == data["token"]["refresh_token"].as_str()) {
+                matched = Some(p.id);
+                if self.active(ProviderId::Agy) == matched { break; }
+            }
+        }
+        if let Some(p) = self.index.profiles.iter_mut().find(|p| Some(p.id) == matched) {
+            p.normalize_agy(label.as_deref());
+            return p.label.clone();
+        }
+        label
     }
 
     pub fn profiles(&self) -> &[Profile] {
@@ -213,7 +260,11 @@ impl Vault {
     pub fn save_with_active(&mut self, provider: &dyn Provider, id: Option<Uuid>, name: &str, live: Snapshot, id_was_live: bool) -> Result<Uuid> {
         let name = clean_name(name)?;
         let identity = provider.identity(&live);
-        let info = profile_info(&live);
+        let mut info = profile_info(&live);
+        if provider.id() == ProviderId::Agy {
+            info.email = identity.label.as_deref().and_then(agy::email_in).map(str::to_owned)
+                .or_else(|| id.and_then(|id| self.profile(id).ok()?.info.email.clone()));
+        }
         let mut next = self.index.clone();
         let now = Utc::now();
         let (existing_note, existing_tag) = id
@@ -314,7 +365,11 @@ impl Vault {
             let name = clean_name(&incoming_profile.name)?;
             let note = clean_note(incoming_profile.note);
             let identity = snapshot_identity(incoming_profile.provider, &snapshot);
-            let info = profile_info(&snapshot);
+            let mut info = profile_info(&snapshot);
+            if incoming_profile.provider == ProviderId::Agy {
+                info.email = info.email.or(incoming_profile.info.email)
+                    .or_else(|| incoming_profile.label.as_deref().and_then(agy::email_in).map(str::to_owned));
+            }
 
             let dup_id = if let Some(ref key) = identity.key {
                 known_keys
@@ -341,6 +396,9 @@ impl Vault {
                 target.name = name;
                 target.label = identity.label;
                 target.plan = identity.plan;
+                if target.provider == ProviderId::Agy && info.email.is_none() {
+                    info.email = target.info.email.clone();
+                }
                 target.info = info;
                 target.note = note;
                 target.color_tag = incoming_profile.color_tag;
@@ -376,6 +434,7 @@ impl Vault {
             return Ok(summary);
         }
 
+        for p in &mut next.profiles { p.normalize_agy(None); }
         tx.file(
             &self.root.join("profiles.json"),
             Some(serde_json::to_vec_pretty(&next)?),
@@ -414,7 +473,11 @@ impl Vault {
                     current.updated_at = Utc::now();
                     current.label = live_identity.label;
                     current.plan = live_identity.plan;
+                    let old_email = current.info.email.take();
                     current.info = profile_info(&live);
+                    if provider.id() == ProviderId::Agy && current.info.email.is_none() {
+                        current.info.email = current.label.as_deref().and_then(agy::email_in).map(str::to_owned).or(old_email);
+                    }
                     if active == id {
                         destination = live;
                     }
@@ -452,7 +515,8 @@ impl Vault {
         result
     }
 
-    fn finish(&mut self, provider: ProviderId, next: Index, mut tx: Transaction<'_>) -> Result<()> {
+    fn finish(&mut self, provider: ProviderId, mut next: Index, mut tx: Transaction<'_>) -> Result<()> {
+        for p in &mut next.profiles { p.normalize_agy(None); }
         tx.file(&self.root.join("profiles.json"), Some(serde_json::to_vec_pretty(&next)?))?;
         let result = self.commit_with_backup(provider, tx);
         if result.is_ok() {
@@ -1002,5 +1066,27 @@ mod tests {
             Some("Tài khoản A")
         );
     }
-}
 
+    #[test]
+    fn migrates_agy_profile_email() {
+        let root = TestDir::new();
+        let mut vault = Vault::empty(root.0.clone());
+        let agy = Agy { gemini: root.0.clone(), credentials: FakeCredentials::default() };
+        let snap = Snapshot::Agy { primary: b"{}".to_vec(), unified: None };
+        vault.save(&agy, None, "dev@example.org", snap).unwrap();
+        let path = root.0.join("profiles.json");
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        old["profiles"][0]["label"] = "Google account (chưa rõ email)".into();
+        old["profiles"][0]["info"]["email"] = serde_json::Value::Null;
+        fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut loaded = Vault::load(root.0.clone()).unwrap();
+        let p = &loaded.profiles()[0];
+        assert_eq!(p.label.as_deref(), Some("dev@example.org"));
+        assert_eq!(p.info.email, p.label);
+        assert_eq!(p.display_name(), "dev@example.org");
+        let same = Snapshot::Agy { primary: b"{}".to_vec(), unified: None };
+        let other = Snapshot::Agy { primary: br#"{"token":{"refresh_token":"other"}}"#.to_vec(), unified: None };
+        assert_eq!(loaded.agy_label(&same, Some(agy::UNKNOWN.into())).as_deref(), Some("dev@example.org"));
+        assert_eq!(loaded.agy_label(&other, None), None);
+    }
+}

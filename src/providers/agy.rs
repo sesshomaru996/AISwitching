@@ -2,7 +2,47 @@ use super::{Identity, Provider, ProviderId, Snapshot, decode_base64, jwt, parse,
 use crate::{fsutil::Transaction, wincred::{Credentials, MAX_BLOB}};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::path::PathBuf;
+use chrono::{DateTime, Datelike, Local, NaiveDateTime};
+use std::{path::PathBuf, io::{Read, Seek, SeekFrom}};
+
+pub const UNKNOWN: &str = "Google account (chưa rõ email)";
+
+pub fn email_in(text: &str) -> Option<&str> {
+    let mut emails = text.split(|c: char| !c.is_ascii_alphanumeric() && !".+-_@%".contains(c))
+        .filter(|word| word.split_once('@').is_some_and(|(user, domain)| {
+            !user.is_empty() && !domain.contains('@') && domain.contains('.')
+                && domain.split('.').all(|part| !part.is_empty())
+        }));
+    let email = emails.next()?;
+    emails.next().is_none().then_some(email)
+}
+
+pub fn claims(value: &Value) -> Value {
+    [&value["id_token"], &value["token"]["id_token"]].into_iter()
+        .filter_map(|v| token(v).and_then(jwt))
+        .max_by_key(|c| token(&c["email"]).and_then(email_in).is_some()).unwrap_or_default()
+}
+
+pub fn resolve_email(value: &Value, local: Option<&str>, known: Option<&str>) -> Option<String> {
+    [token(&claims(value)["email"]), local, known].into_iter().flatten()
+        .find_map(email_in).map(str::to_owned)
+}
+
+// Only a structured OAuth success, never arbitrary email addresses from prompts.
+// File mtime alone is unsafe: an old session can keep appending after a switch.
+fn log_email(log: &str, since: DateTime<Local>, until: DateTime<Local>) -> Option<&str> {
+    let line = log.lines().rev().find(|l| l.contains(" server_oauth.go:") && l.contains("] OAuth: authenticated successfully as "))?;
+    let (prefix, email) = line.split_once("] OAuth: authenticated successfully as ")?;
+    let mut fields = prefix.split_whitespace();
+    let day = fields.next()?.strip_prefix('I')?;
+    let time = fields.next()?;
+    fields.next()?.parse::<u32>().ok()?;
+    fields.next()?.strip_prefix("server_oauth.go:")?.parse::<u32>().ok()?;
+    if fields.next().is_some() || email_in(email)? != email { return None; }
+    let stamp = NaiveDateTime::parse_from_str(&format!("{}{day} {time}", until.year()), "%Y%m%d %H:%M:%S%.f").ok()?.and_local_timezone(Local).single()?;
+    (since <= stamp && stamp <= until).then_some(email)
+}
+
 
 const PRIMARY: (&str, &str) = ("gemini:antigravity", "antigravity");
 const UNIFIED: (&str, &str) = ("gemini:antigravity-unified", "antigravity-unified");
@@ -14,6 +54,24 @@ pub struct Agy<C> {
 }
 
 impl<C: Credentials> Agy<C> {
+    fn local_email(&self, value: &Value) -> Option<String> {
+        if self.gemini.as_os_str().is_empty() { return None; }
+        let dir = self.gemini.join("antigravity-cli");
+        let mut mirror = std::fs::File::open(dir.join("antigravity-oauth-token")).ok()?;
+        let since = mirror.metadata().ok()?.modified().ok()?;
+        let mut bytes = Vec::new();
+        mirror.read_to_end(&mut bytes).ok()?;
+        let cached = parse(&bytes).ok()?;
+        if token(&value["token"]["refresh_token"])? != token(&cached["token"]["refresh_token"])? { return None; }
+        if let Some(email) = resolve_email(&cached, token(&cached["email"]), None) { return Some(email); }
+        let mut log = std::fs::File::open(dir.join("cli.log")).ok()?;
+        let meta = log.metadata().ok()?;
+        log.seek(SeekFrom::Start(meta.len().saturating_sub(512 * 1024))).ok()?;
+        bytes.clear();
+        log.take(512 * 1024).read_to_end(&mut bytes).ok()?;
+        log_email(&String::from_utf8_lossy(&bytes), since.into(), meta.modified().ok()?.into()).map(str::to_owned)
+    }
+
     fn unified_enabled(&self) -> Result<bool> {
         Ok(self.gemini.join("antigravity-unified-session").try_exists()?)
     }
@@ -95,10 +153,12 @@ impl<C: Credentials> Provider for Agy<C> {
     fn identity(&self, snapshot: &Snapshot) -> Identity {
         let Snapshot::Agy { primary, .. } = snapshot else { return Identity::default() };
         let value = parse(primary).unwrap_or_default();
-        let claims = token(&value["id_token"]).and_then(jwt).unwrap_or_default();
-        let email = token(&claims["email"]);
-        let key = token(&claims["sub"]).or(email).map(str::to_lowercase);
-        Identity { label: Some(email.unwrap_or("Google account (chưa rõ email)").to_owned()), key, plan: None }
+        let claims = claims(&value);
+        // Display hints must never authorize deduplication or token write-back.
+        let key = token(&claims["sub"]).or_else(|| token(&claims["email"])).map(str::to_lowercase);
+        let email = resolve_email(&value, token(&value["email"]), None)
+            .or_else(|| self.local_email(&value));
+        Identity { label: Some(email.unwrap_or_else(|| UNKNOWN.into())), key, plan: None }
     }
 }
 
@@ -165,5 +225,42 @@ mod tests {
         let id = agy.identity(&Snapshot::Agy { primary: FIXTURE.to_vec(), unified: None });
         assert_eq!(id.label.as_deref(), Some("Google account (chưa rõ email)"));
     }
-}
 
+    #[test]
+    fn binds_oauth_log_to_matching_mirror() {
+        use std::fs;
+        let root = TestDir::new();
+        let cli = root.0.join("antigravity-cli");
+        fs::create_dir(&cli).unwrap();
+        let agy = Agy { gemini: root.0.clone(), credentials: FakeCredentials::default() };
+        let snap = Snapshot::Agy { primary: FIXTURE.to_vec(), unified: None };
+        let now = chrono::Local::now();
+        let line = format!("I{}       1 server_oauth.go:327] OAuth: authenticated successfully as dev@example.org\n", now.format("%m%d %H:%M:%S%.6f"));
+        let mirror = cli.join("antigravity-oauth-token");
+        let log = cli.join("cli.log");
+        fs::write(&log, line).unwrap();
+        fs::File::options().write(true).open(&log).unwrap()
+            .set_modified((now + chrono::Duration::seconds(2)).into()).unwrap();
+        for (refresh, expected) in [("other", UNKNOWN), ("r", "dev@example.org")] {
+            fs::write(&mirror, serde_json::json!({"token":{"refresh_token":refresh}}).to_string()).unwrap();
+            fs::File::options().write(true).open(&mirror).unwrap()
+                .set_modified((now - chrono::Duration::seconds(2)).into()).unwrap();
+            let identity = agy.identity(&snap);
+            assert_eq!(identity.label.as_deref(), Some(expected));
+            assert!(identity.key.is_none());
+        }
+    }
+
+    #[test]
+    fn agy_email_priority_and_stale_log() {
+        let value = serde_json::json!({"id_token":"e30.eyJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20ifQ.signature"});
+        assert_eq!(resolve_email(&value, Some("local@example.org"), Some("old@example.org")).as_deref(), Some("test@example.com"));
+        assert_eq!(resolve_email(&Value::Null, Some("local@example.org"), Some("old@example.org")).as_deref(), Some("local@example.org"));
+        assert_eq!(resolve_email(&Value::Null, None, Some("old@example.org")).as_deref(), Some("old@example.org"));
+        let now = chrono::Local::now();
+        let line = format!("I{} 1 server_oauth.go:327] OAuth: authenticated successfully as local@example.org", now.format("%m%d %H:%M:%S%.6f"));
+        assert_eq!(log_email(&line, now - chrono::Duration::seconds(1), now), Some("local@example.org"));
+        assert_eq!(log_email(&line, now + chrono::Duration::seconds(1), now), None);
+        assert_eq!(log_email("prompt: local@example.org", now, now), None);
+    }
+}

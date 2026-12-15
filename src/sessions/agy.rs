@@ -331,6 +331,7 @@ pub fn scan_sessions(
                 let project_dir = hist.and_then(|h| h.workspace.clone());
 
                 summaries.push(SessionSummary {
+                    pid: None,
                     tool: ProviderId::Agy,
                     id,
                     project_dir,
@@ -394,6 +395,7 @@ pub fn scan_sessions(
                 .unwrap_or_else(|| format!("Phiên agy {}", truncate_text(&id, 12)));
 
             summaries.push(SessionSummary {
+                pid: None,
                 tool: ProviderId::Agy,
                 id,
                 project_dir: hist.and_then(|h| h.workspace.clone()),

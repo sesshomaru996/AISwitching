@@ -20,6 +20,7 @@ mod wincred;
 
 use crate::{
     fsutil::Transaction,
+    process::{Choice, Policy, Stage},
     login::{LoginMode, LoginSession, LoginState},
     logs::{LogBuffer, LogLevel},
     providers::{ALL_PROVIDERS, Agy, Claude, Codex, Provider, ProviderId, Snapshot, Status},
@@ -150,12 +151,28 @@ enum ControllerCmd {
     Shutdown,
 }
 
-struct PreSwitchCheckResult {
+struct SwitchRequest {
     provider: ProviderId,
     profile_id: Uuid,
     profile_name: String,
-    running_procs: Vec<String>,
-    running_sessions: Vec<String>,
+    processes: Vec<sessions::process::RunningProcess>,
+    sessions: Vec<SessionSummary>,
+    scan_failed: bool,
+}
+
+impl SwitchRequest {
+    fn running(&self) -> impl Iterator<Item = &SessionSummary> {
+        self.sessions.iter().filter(|s| s.status == SessionStatus::Running)
+    }
+
+    fn can_close(&self) -> bool {
+        !self.scan_failed && !self.processes.is_empty() && self.processes.iter().all(|p| p.stoppable)
+    }
+}
+
+enum SwitchEvent {
+    Checked(SwitchRequest),
+    Stopped(ProviderId, Uuid, anyhow::Result<()>),
 }
 
 enum SessionWorkerCmd {
@@ -200,13 +217,7 @@ enum Modal {
         id: Uuid,
         name: String,
     },
-    ConfirmSwitchRunning {
-        provider: ProviderId,
-        profile_id: Uuid,
-        profile_name: String,
-        running_procs: Vec<String>,
-        running_sessions: Vec<String>,
-    },
+    ConfirmSwitchRunning { request: SwitchRequest, stage: Stage },
     AddAccount {
         provider: ProviderId,
     },
@@ -227,6 +238,7 @@ enum Modal {
 }
 
 struct AppCore {
+    tray_switch: Option<(ProviderId, Uuid)>,
     vault_root: PathBuf,
     vault: Vault,
     codex: Codex,
@@ -299,6 +311,7 @@ impl AppCore {
             QuotaCache::default()
         });
         let mut core = Self {
+            tray_switch: None,
             vault_root: paths.vault_root,
             vault,
             codex,
@@ -328,14 +341,15 @@ impl AppCore {
 
     fn refresh_all_statuses(&mut self) {
         for pid in ALL_PROVIDERS {
-            let status = self.provider(pid).detect();
-            self.statuses.insert(pid, status);
+            self.refresh_provider_status(pid);
         }
-        self.codex_mode = self.codex.mode().ok();
     }
 
     fn refresh_provider_status(&mut self, pid: ProviderId) {
-        let status = self.provider(pid).detect();
+        let (mut status, snapshot) = self.provider(pid).detect();
+        if let Some(live @ Snapshot::Agy { .. }) = snapshot {
+            status.label = self.vault.agy_label(&live, status.label);
+        }
         self.statuses.insert(pid, status);
         if pid == ProviderId::Codex {
             self.codex_mode = self.codex.mode().ok();
@@ -421,7 +435,7 @@ impl AppCore {
             .profiles()
             .iter()
             .find(|p| p.id == active_id && p.provider == pid)
-            .map(|p| p.name.clone())
+            .map(|p| p.display_name().to_owned())
     }
 
     fn switch_profile(&mut self, pid: ProviderId, id: Uuid) -> anyhow::Result<String> {
@@ -430,7 +444,7 @@ impl AppCore {
             .profiles()
             .iter()
             .find(|p| p.id == id && p.provider == pid)
-            .map(|p| p.name.clone())
+            .map(|p| p.display_name().to_owned())
             .ok_or_else(|| anyhow::anyhow!("Không tìm thấy hồ sơ"))?;
 
         let result = match pid {
@@ -480,7 +494,7 @@ struct App {
     show_log_panel: bool,
     login_session: Option<LoginSession>,
     login_handled: bool,
-    pre_switch_rx: Option<Receiver<PreSwitchCheckResult>>,
+    pre_switch_rx: Option<Receiver<SwitchEvent>>,
     initial_size: [f32; 2],
     last_window_size: Option<[f32; 2]>,
 }
@@ -599,7 +613,7 @@ impl App {
 
     fn action_begin_save_current(&mut self, pid: ProviderId) {
         let (live, suggested_name, duplicate) = {
-            let core = self.core.lock().unwrap();
+            let mut core = self.core.lock().unwrap();
             let provider = core.provider(pid);
             let live = match provider.capture() {
                 Ok(snap) => snap,
@@ -612,7 +626,7 @@ impl App {
                     return;
                 }
             };
-            let suggested_name = suggested_profile_name(provider, &live);
+            let mut suggested_name = suggested_profile_name(provider, &live);
 
             let duplicate = match core.vault.duplicate(provider, &live) {
                 Ok(Some(dup_id)) => core
@@ -631,6 +645,9 @@ impl App {
                     return;
                 }
             };
+            if pid == ProviderId::Agy {
+                suggested_name = core.vault.agy_label(&live, Some(suggested_name)).unwrap_or_default();
+            }
             (live, suggested_name, duplicate)
         };
 
@@ -673,6 +690,7 @@ impl App {
     }
 
     fn action_request_switch(&mut self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
+        if self.pre_switch_rx.is_some() || self.modal.is_some() { return; }
         let profile_name = {
             let mut core = self.core.lock().unwrap();
             let Some(name) = core
@@ -680,7 +698,7 @@ impl App {
                 .profiles()
                 .iter()
                 .find(|p| p.id == id && p.provider == pid)
-                .map(|p| p.name.clone())
+                .map(|p| p.display_name().to_owned())
             else {
                 core.set_notice(NoticeKind::Error, "Không tìm thấy hồ sơ");
                 return;
@@ -688,37 +706,20 @@ impl App {
             name
         };
 
-        let running_sessions: Vec<String> = self
-            .sessions_state
-            .lock()
-            .map(|st| {
-                st.sessions
-                    .iter()
-                    .filter(|s| s.tool == pid && s.status == SessionStatus::Running)
-                    .map(|s| s.title.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-
+        let state = Arc::clone(&self.sessions_state);
         let (tx, rx) = mpsc::channel();
         self.pre_switch_rx = Some(rx);
-        let ctx_bg = ctx.clone();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut running_procs = process::running_for(pid);
-            let snapshot = sessions::process::scan_processes();
-            for label in snapshot.labels_for(pid) {
-                if !running_procs.contains(&label) {
-                    running_procs.push(label);
-                }
-            }
-            let _ = tx.send(PreSwitchCheckResult {
-                provider: pid,
-                profile_id: id,
-                profile_name,
-                running_procs,
-                running_sessions,
-            });
-            ctx_bg.request_repaint();
+            let scan = process::targets(pid);
+            let sessions = state.lock().unwrap().sessions.iter()
+                .filter(|s| s.tool == pid && (s.status == SessionStatus::Running || s.pid.is_some()))
+                .cloned().collect();
+            let _ = tx.send(SwitchEvent::Checked(SwitchRequest {
+                provider: pid, profile_id: id, profile_name, sessions,
+                scan_failed: scan.is_err(), processes: scan.unwrap_or_default(),
+            }));
+            ctx.request_repaint();
         });
     }
 
@@ -765,34 +766,38 @@ impl App {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
+        if self.pre_switch_rx.is_none() && self.modal.is_none() {
+            let pending = self.core.lock().unwrap().tray_switch.take();
+            if let Some((pid, id)) = pending {
+                self.action_request_switch(pid, id, ctx);
+            }
+        }
         if let Some(rx) = &self.pre_switch_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.pre_switch_rx = None;
-                if process::should_warn_before_switch_with_sessions(
-                    &res.running_procs,
-                    &res.running_sessions,
-                ) {
-                    let warn_msg = process::format_running_warning_with_sessions(
-                        res.provider,
-                        &res.running_procs,
-                        &res.running_sessions,
-                    );
-                    {
-                        let mut core = self.core.lock().unwrap();
-                        core.running_procs
-                            .insert(res.provider, res.running_procs.clone());
-                        core.log(LogLevel::Warn, &warn_msg);
+            match rx.try_recv() {
+                Ok(SwitchEvent::Checked(request)) => {
+                    self.pre_switch_rx = None;
+                    let policy = self.core.lock().unwrap().settings.switch_policy;
+                    let active = request.scan_failed || !request.processes.is_empty() || request.running().next().is_some();
+                    let stage = process::start(policy, active, request.can_close());
+                    if stage == Stage::Switch {
+                        self.perform_switch_profile(request.provider, request.profile_id, ctx);
+                    } else {
+                        self.modal = Some(Modal::ConfirmSwitchRunning { request, stage });
                     }
-                    self.modal = Some(Modal::ConfirmSwitchRunning {
-                        provider: res.provider,
-                        profile_id: res.profile_id,
-                        profile_name: res.profile_name,
-                        running_procs: res.running_procs,
-                        running_sessions: res.running_sessions,
-                    });
-                } else {
-                    self.perform_switch_profile(res.provider, res.profile_id, ctx);
                 }
+                Ok(SwitchEvent::Stopped(pid, id, result)) => {
+                    self.pre_switch_rx = None;
+                    match result {
+                        Ok(()) => self.perform_switch_profile(pid, id, ctx),
+                        Err(err) => self.core.lock().unwrap().set_notice(NoticeKind::Error,
+                            format!("Chưa chuyển tài khoản: {err:#}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pre_switch_rx = None;
+                    self.core.lock().unwrap().set_notice(NoticeKind::Error, "Kiểm tra bị gián đoạn. Chưa chuyển tài khoản.");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1689,7 +1694,7 @@ impl App {
                             ui.colored_label(Color32::from_rgb(r, g, b), "●");
                         }
                         ui.label(
-                            RichText::new(&profile.name)
+                            RichText::new(profile.display_name())
                                 .size(15.5)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -1749,7 +1754,13 @@ impl App {
                     // Metadata row: email/label & last_used
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        let label = profile.label.as_deref().unwrap_or("Không rõ định danh");
+                        let label = if pid == ProviderId::Agy && profile.name != profile.display_name()
+                            && !profile.name.contains(providers::agy::UNKNOWN)
+                            && providers::agy::email_in(&profile.name).is_none() {
+                            &profile.name
+                        } else {
+                            profile.label.as_deref().unwrap_or("Không rõ định danh")
+                        };
                         ui.label(RichText::new(label).size(12.5).color(Color32::from_rgb(185, 194, 210)));
                         ui.label(RichText::new("·").color(Color32::from_rgb(100, 108, 122)));
                         let used_str = match profile.last_used {
@@ -2421,6 +2432,14 @@ impl App {
         ui.add_space(10.0);
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.strong("Ghi nhớ lựa chọn");
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(&mut settings.switch_policy, Policy::Ask, "Hỏi mỗi lần");
+                ui.radio_value(&mut settings.switch_policy, Policy::Close, "Luôn tắt hết");
+                ui.radio_value(&mut settings.switch_policy, Policy::Now, "Luôn chuyển luôn");
+            });
+            ui.small("Áp dụng cả ở khay. Luôn tắt hết vẫn cần xác nhận danh sách trước khi đóng.");
+            ui.separator();
             // Section 1: Quota schedule & alerts (V2-3)
             egui::Frame::NONE
                 .fill(Color32::from_rgb(25, 28, 36))
@@ -2748,7 +2767,14 @@ impl App {
         let mut action_endpoint: Option<(ProviderId, String, String, String, String)> = None;
         let mut action_edit_profile: Option<(Uuid, String, String, ColorTag)> = None;
         let mut action_delete: Option<(Uuid, String)> = None;
-        let mut action_confirm_switch: Option<(ProviderId, Uuid)> = None;
+        if self.pre_switch_rx.is_some() {
+            egui::Modal::new("switch_pending".into()).show(ctx, |ui| {
+                ui.spinner();
+                ui.label("Đang xử lý tiến trình trước khi chuyển…");
+            });
+            return;
+        }
+        let mut action_confirm_switch = None;
         let mut action_start_login: Option<(ProviderId, LoginMode)> = None;
         let mut action_cancel_login = false;
         let mut action_export: Option<(String, String, String)> = None;
@@ -2891,42 +2917,56 @@ impl App {
                             });
                         });
                 }
-                Modal::ConfirmSwitchRunning {
-                    provider,
-                    profile_id,
-                    profile_name,
-                    running_procs,
-                    running_sessions,
-                } => {
-                    dialog(ctx, "Cảnh báo tiến trình đang chạy", 400.0)
-                        .show(ctx, |ui| {
-                            ui.label(process::format_running_warning_with_sessions(
-                                *provider,
-                                running_procs,
-                                running_sessions,
-                            ));
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("Hồ sơ đích: \"{profile_name}\""))
-                                    .color(Color32::from_rgb(180, 200, 228)),
-                            );
-                            ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let cont_btn = egui::Button::new(
-                                    RichText::new("Chuyển vẫn tiếp tục")
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(190, 125, 38));
-                                if ui.add(cont_btn).clicked() {
-                                    action_confirm_switch = Some((*provider, *profile_id));
-                                    close_modal = true;
+                Modal::ConfirmSwitchRunning { request, stage } => {
+                    let confirm = *stage == Stage::Confirm;
+                    let mut choice = None;
+                    let response = egui::Modal::new(egui::Id::new(("switch", confirm))).show(ctx, |ui| {
+                        ui.set_width(470.0);
+                        ui.heading(if confirm { "Xác nhận tắt tiến trình" } else { "Chuyển tài khoản" });
+                        ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
+                        ui.label(format!("Phiên Running: {}", request.running().count()));
+                        egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+                            for p in &request.processes {
+                                let running = request.running().any(|s| s.pid == Some(p.pid));
+                                let status = if running { "Có" } else if request.running().any(|s| s.pid.is_none()) {
+                                    "Chưa rõ PID"
+                                } else { "Không" };
+                                ui.label(format!("{} · PID {} · Running: {status}{}", p.name, p.pid,
+                                    if !p.stoppable { " · Chưa xác minh" } else { "" }));
+                                for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
+                                    if let Some(dir) = &session.project_dir { ui.small(dir); }
                                 }
-                                if ui.button("Hủy").clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                            }
+                            for s in request.running().filter(|s| s.pid.is_none()) {
+                                if let Some(dir) = &s.project_dir { ui.small(format!("Running · {dir} (không rõ PID)")); }
+                            }
                         });
+                        ui.separator();
+                        if confirm {
+                            ui.colored_label(Color32::YELLOW, "Sẽ yêu cầu đóng các PID trên. Sau 4 giây, tiến trình còn lại sẽ bị buộc dừng. Có thể mất dữ liệu chưa lưu.");
+                        } else if !request.can_close() {
+                            ui.label("Không xác minh được đầy đủ tiến trình. Hãy tự đóng phiên hoặc huỷ và thử lại.");
+                        }
+                        let cancel = ui.button("Huỷ");
+                        if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
+                        if cancel.clicked() { choice = Some(Choice::default()); }
+                        let close_text = if confirm { "Xác nhận tắt và chuyển" } else { "Tắt hết tiến trình liên quan rồi chuyển" };
+                        if ui.add_enabled(request.can_close(), egui::Button::new(close_text)).clicked() {
+                            choice = Some(Choice::Close);
+                        }
+                        if !confirm && ui.button("Chuyển nhưng tôi tự tắt để áp dụng").clicked() {
+                            choice = Some(Choice::Now);
+                        }
+                    });
+                    if response.should_close() { choice = Some(Choice::Cancel); }
+                    if let Some(choice) = choice {
+                        *stage = process::choose(*stage, choice);
+                        close_modal = *stage != Stage::Confirm;
+                        if matches!(*stage, Stage::Switch | Stage::Stop) {
+                            action_confirm_switch = Some((request.provider, request.profile_id,
+                                (*stage == Stage::Stop).then(|| request.processes.clone())));
+                        }
+                    }
                 }
                 Modal::AddAccount { provider } => {
                     dialog(ctx, format!("Thêm tài khoản — {}", provider.display_name()), 440.0)
@@ -3222,8 +3262,19 @@ impl App {
         if let Some((pid, mode)) = action_start_login {
             self.start_isolated_login(pid, mode, ctx);
         }
-        if let Some((pid, profile_id)) = action_confirm_switch {
-            self.perform_switch_profile(pid, profile_id, ctx);
+        if let Some((pid, profile_id, approved)) = action_confirm_switch {
+            if let Some(approved) = approved {
+                let (tx, rx) = mpsc::channel();
+                self.pre_switch_rx = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = process::stop_confirmed(pid, &approved);
+                    let _ = tx.send(SwitchEvent::Stopped(pid, profile_id, result));
+                    ctx.request_repaint();
+                });
+            } else {
+                self.perform_switch_profile(pid, profile_id, ctx);
+            }
         }
         if let Some((pid, existing_id, name, snapshot, activate)) = action_save {
             {
@@ -3289,7 +3340,10 @@ impl App {
                 let mut core = self.core.lock().unwrap();
                 let opt_note = (!note.trim().is_empty()).then_some(note);
                 match core.vault.update_metadata(id, &name, opt_note, color_tag) {
-                    Ok(()) => core.set_notice(NoticeKind::Success, format!("Đã cập nhật hồ sơ \"{name}\".")),
+                    Ok(()) => {
+                        core.refresh_provider_status(ProviderId::Agy);
+                        core.set_notice(NoticeKind::Success, format!("Đã cập nhật hồ sơ \"{name}\"."));
+                    }
                     Err(err) => core.set_notice(NoticeKind::Error, format!("Cập nhật hồ sơ thất bại: {err:#}")),
                 }
             }
@@ -3409,30 +3463,10 @@ fn run_controller(
                     provider,
                     profile_id,
                 } => {
-                    let (res, model) = {
-                        let mut guard = core.lock().unwrap();
-                        let res = guard
-                            .switch_profile(provider, profile_id)
-                            .map_err(|e| format!("{e:#}"));
-                        let model = guard.tray_model();
-                        (res, model)
-                    };
-                    sync_tray_model(&tray, model);
-                    match res {
-                        Ok(name) => {
-                            let (title, body) = format_switch_notification(provider, &name);
-                            show_tray_balloon(&tray, &title, &body, false);
-                        }
-                        Err(err) => {
-                            show_tray_balloon(
-                                &tray,
-                                "Chuyển tài khoản thất bại",
-                                &err,
-                                true,
-                            );
-                        }
-                    }
-                    spawn_process_check(Arc::clone(&core), provider, ctx.clone());
+                    core.lock().unwrap().tray_switch = Some((provider, profile_id));
+                    tray::show_window_native(main_hwnd.load(Ordering::SeqCst));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
                 }
                 TrayAction::RefreshProviderQuota(pid) => {
@@ -3684,7 +3718,7 @@ fn spawn_quota_fetch(
 
 fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egui::Context) {
     std::thread::spawn(move || {
-        let procs = process::running_for(provider);
+        let procs = sessions::process::scan_processes().labels_for(provider);
         {
             let mut guard = core.lock().unwrap();
             guard.running_procs.insert(provider, procs);

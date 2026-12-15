@@ -317,6 +317,7 @@ pub fn scan_sessions(
             .unwrap_or_else(|| format!("Phiên Claude {}", truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
+            pid: reg.map(|r| r.pid),
             tool: ProviderId::Claude,
             id,
             project_dir,

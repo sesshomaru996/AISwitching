@@ -1,176 +1,37 @@
-use crate::providers::ProviderId;
-use std::{
-    ffi::OsString,
-    io::Read,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+use crate::{providers::ProviderId, sessions::process::{scan, classify_process, creation_time, RunningProcess}};
+use anyhow::{ensure, Result};
+use std::{os::windows::io::{FromRawHandle, OwnedHandle, AsRawHandle}, time::{Duration,Instant}};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-    System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    },
+    Foundation::{HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE},
+    UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE},
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Policy { #[default] Ask, Close, Now }
 
-/// Returns a list of detected running process labels for the given provider.
-/// Non-blocking fallback: if inspection fails, returns whatever was detected.
-pub fn running_for(provider: ProviderId) -> Vec<String> {
-    let names = snapshot_process_names();
-    detect_from_names(provider, &names, || node_has_claude_process())
-}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Choice { #[default] Cancel, Close, Now }
 
-fn detect_from_names<F>(provider: ProviderId, names: &[String], check_node_claude: F) -> Vec<String>
-where
-    F: FnOnce() -> bool,
-{
-    let mut found = Vec::new();
-    match provider {
-        ProviderId::Codex => {
-            if has_name(names, "codex.exe") {
-                found.push("codex.exe".to_owned());
-            }
-        }
-        ProviderId::Claude => {
-            if has_name(names, "claude.exe") {
-                found.push("claude.exe".to_owned());
-            }
-            if has_name(names, "node.exe") && check_node_claude() {
-                found.push("node.exe (claude)".to_owned());
-            }
-        }
-        ProviderId::Agy => {
-            if has_name(names, "agy.exe") {
-                found.push("agy.exe".to_owned());
-            }
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage { Ask, Confirm, Stop, Switch, Cancel }
+
+pub fn start(policy: Policy, active: bool, can_close: bool) -> Stage {
+    match policy {
+        _ if !active => Stage::Switch,
+        Policy::Now => Stage::Switch,
+        Policy::Close if can_close => Stage::Confirm,
+        _ => Stage::Ask,
     }
-    found
 }
 
-fn has_name(names: &[String], target: &str) -> bool {
-    names.iter().any(|n| n.eq_ignore_ascii_case(target))
-}
-
-fn snapshot_process_names() -> Vec<String> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
-    }
-    let mut names = Vec::new();
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
-        loop {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = OsString::from_wide(&entry.szExeFile[..len])
-                .to_string_lossy()
-                .into_owned();
-            names.push(name);
-            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
-                break;
-            }
-        }
-    }
-    unsafe { CloseHandle(snapshot) };
-    names
-}
-
-fn node_has_claude_process() -> bool {
-    let Ok(mut child) = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { $_.CommandLine }",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
-
-    let reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf);
-        buf
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-
-    let output = reader.join().unwrap_or_default();
-    output.lines().any(matches_node_claude_cmdline)
-}
-
-pub fn should_warn_before_switch(running: &[String]) -> bool {
-    !running.is_empty()
-}
-
-pub fn should_warn_before_switch_with_sessions(
-    running_procs: &[String],
-    running_sessions: &[String],
-) -> bool {
-    should_warn_before_switch(running_procs) || !running_sessions.is_empty()
-}
-
-pub fn format_running_warning(provider: ProviderId, running: &[String]) -> String {
-    format!(
-        "{} đang chạy ({}). Chuyển tài khoản lúc này có thể cần khởi động lại phiên đang chạy; tiếp tục chuyển?",
-        provider.display_name(),
-        running.join(", ")
-    )
-}
-
-pub fn format_running_warning_with_sessions(
-    provider: ProviderId,
-    running_procs: &[String],
-    running_sessions: &[String],
-) -> String {
-    match (running_procs.is_empty(), running_sessions.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => format_running_warning(provider, running_procs),
-        (true, false) => format!(
-            "{} có {} phiên đang hoạt động ({}). Chuyển tài khoản lúc này có thể làm gián đoạn hoặc cần khởi động lại phiên; tiếp tục chuyển?",
-            provider.display_name(),
-            running_sessions.len(),
-            running_sessions.join(", ")
-        ),
-        (false, false) => format!(
-            "{} đang chạy tiến trình ({}) và có {} phiên đang hoạt động ({}). Chuyển tài khoản lúc này có thể cần khởi động lại phiên đang chạy; tiếp tục chuyển?",
-            provider.display_name(),
-            running_procs.join(", "),
-            running_sessions.len(),
-            running_sessions.join(", ")
-        ),
+pub fn choose(stage: Stage, choice: Choice) -> Stage {
+    match (stage,choice) {
+        (Stage::Ask,Choice::Close) => Stage::Confirm,
+        (Stage::Ask,Choice::Now) => Stage::Switch,
+        (Stage::Confirm,Choice::Close) => Stage::Stop,
+        _ => Stage::Cancel,
     }
 }
 
@@ -187,54 +48,200 @@ pub(crate) fn matches_node_claude_cmdline(cmdline: &str) -> bool {
         || lower.contains("claude.cjs")
 }
 
+
+// A path mentioned in an argument or prompt is not proof that node runs this CLI.
+pub(crate) fn eligible(tool: ProviderId, pid: u32, own: u32, exe: &str, cmd: &str) -> bool {
+    if pid == own || pid == 0 || cmd.trim().is_empty() || classify_process(exe, Some(cmd)) != Some(tool) {
+        return false;
+    }
+    if !exe.eq_ignore_ascii_case("node.exe") {
+        return true;
+    }
+    fn arg(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        if let Some(s) = s.strip_prefix('"') {
+            s.split_once('"')
+        } else {
+            Some(s.split_once(char::is_whitespace).unwrap_or((s, "")))
+        }
+    }
+    let Some((script, _)) = arg(cmd).and_then(|(_, rest)| arg(rest)) else { return false };
+    let script = script.to_ascii_lowercase().replace('\\', "/");
+    let expected = match tool {
+        ProviderId::Claude => "/@anthropic-ai/claude-code/cli.js",
+        ProviderId::Codex => "/@openai/codex/bin/codex.js",
+        ProviderId::Agy => return false,
+    };
+    script.ends_with(expected)
+}
+
+pub fn targets(tool: ProviderId) -> Result<Vec<RunningProcess>> {
+    Ok(scan(true)?.processes.into_iter()
+        .filter(|p| p.tool == tool && p.pid != std::process::id())
+        .collect())
+}
+
+trait Control {
+    fn close(&mut self);
+    fn wait(&mut self) -> bool;
+    fn force(&mut self) -> Result<()>;
+    fn clear(&mut self) -> Result<bool>;
+}
+
+fn stop(c: &mut impl Control) -> Result<()> {
+    c.close();
+    if !c.wait() {
+        c.force()?;
+    }
+    ensure!(c.clear()?, "Vẫn còn tiến trình hoặc có phiên mới. Chưa chuyển tài khoản.");
+    Ok(())
+}
+
+struct WindowsControl {
+    tool: ProviderId,
+    handles: Vec<(u32, OwnedHandle)>,
+}
+
+impl WindowsControl {
+    fn exited(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        self.handles.iter().all(|(_, h)| {
+            let ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            unsafe { WaitForSingleObject(h.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+        })
+    }
+}
+
+unsafe extern "system" fn close_window(hwnd: HWND, param: LPARAM) -> i32 {
+    let mut pid = 0;
+    // EnumWindows is synchronous; the owner keeps control alive for the whole call.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let control = &*(param as *const WindowsControl);
+        if IsWindowVisible(hwnd) != 0 && control.handles.iter().any(|(id, h)| {
+            *id == pid && WaitForSingleObject(h.as_raw_handle(), 0) == WAIT_TIMEOUT
+        }) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+impl Control for WindowsControl {
+    fn close(&mut self) {
+        unsafe { EnumWindows(Some(close_window), self as *const _ as LPARAM); }
+    }
+
+    fn wait(&mut self) -> bool {
+        self.exited(Duration::from_secs(4))
+    }
+
+    fn force(&mut self) -> Result<()> {
+        for (_, h) in &self.handles {
+            let raw = h.as_raw_handle();
+            unsafe {
+                if WaitForSingleObject(raw, 0) == WAIT_TIMEOUT && TerminateProcess(raw, 1) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if WaitForSingleObject(raw, 0) != WAIT_OBJECT_0 {
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+        ensure!(self.exited(Duration::from_secs(2)), "Chưa đóng hết tiến trình");
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<bool> {
+        Ok(targets(self.tool)?.is_empty())
+    }
+}
+
+fn approved_target(p: &RunningProcess, approved: &[RunningProcess]) -> bool {
+    p.stoppable && p.creation_filetime.is_some() && approved.iter().any(|a| {
+        a.stoppable && a.tool == p.tool && a.pid == p.pid
+            && a.creation_filetime == p.creation_filetime && a.name == p.name
+    })
+}
+
+pub fn stop_confirmed(tool: ProviderId, approved: &[RunningProcess]) -> Result<()> {
+    let mut control = WindowsControl { tool, handles: vec![] };
+    // Validate the entire set before posting any messages. Pin handles across the
+    // grace period so PID reuse cannot redirect forced termination.
+    for p in targets(tool)? {
+        ensure!(approved_target(&p, approved), "Danh sách tiến trình thay đổi. Hãy kiểm tra lại.");
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        let raw = unsafe { OpenProcess(access, 0, p.pid) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        ensure!(creation_time(raw) == p.creation_filetime, "PID đã thay đổi");
+        control.handles.push((p.pid, handle));
+    }
+    stop(&mut control)
+}
+
 #[cfg(test)]
-mod tests {
+mod switch_tests {
     use super::*;
-
+    use ProviderId::*;
     #[test]
-    fn detects_provider_processes_from_snapshot() {
-        let list = vec!["Explorer.EXE".into(), "CODEX.EXE".into(), "node.exe".into()];
-        assert_eq!(detect_from_names(ProviderId::Codex, &list, || false), vec!["codex.exe"]);
-        assert_eq!(
-            detect_from_names(ProviderId::Claude, &list, || true),
-            vec!["node.exe (claude)"]
-        );
-        assert!(detect_from_names(ProviderId::Claude, &list, || false).is_empty());
-        assert!(detect_from_names(ProviderId::Agy, &list, || false).is_empty());
+    fn switch_choices_default_cancel() {
+        assert_eq!(Choice::default(), Choice::Cancel);
+        assert_eq!(start(Policy::Ask,true,true), Stage::Ask);
+        assert_eq!(start(Policy::Close,true,true), Stage::Confirm);
+        assert_eq!(start(Policy::Close,true,false), Stage::Ask);
+        assert_eq!(start(Policy::Now,true,true), Stage::Switch);
+        assert_eq!(start(Policy::Ask,false,false), Stage::Switch);
+        assert_eq!(choose(Stage::Ask,Choice::Close),Stage::Confirm);
+        assert_eq!(choose(Stage::Confirm,Choice::Close),Stage::Stop);
+        assert_eq!(choose(Stage::Confirm,Choice::Cancel),Stage::Cancel);
+        assert_eq!(choose(Stage::Ask,Choice::Now),Stage::Switch);
+    }
+    #[test]
+    fn selects_only_verified_tool_processes() {
+        assert!(!eligible(Codex,1,1,"codex.exe","codex.exe exec"));
+        assert!(!eligible(Codex,2,1,"codex.exe","codex.exe app-server"));
+        assert!(!eligible(Codex,2,1,"claude.exe","claude.exe"));
+        assert!(!eligible(Claude,2,1,"node.exe","node.exe other.js @anthropic-ai/claude-code/cli.js"));
+        assert!(eligible(Claude,2,1,"node.exe","node.exe /npm/@anthropic-ai/claude-code/cli.js"));
+        assert!(eligible(Agy,2,1,"agy.exe","agy.exe"));
+        assert!(!eligible(Agy,2,1,"aiswitching.exe","agy.exe"));
+    }
+    #[test]
+    fn rejects_reused_or_unapproved_pid() {
+        let mut p = RunningProcess {
+            pid: 42, name: "agy.exe".into(), tool: Agy, creation_filetime: Some(100),
+            stoppable: true, session_candidate: true,
+        };
+        let approved = [p.clone()];
+        assert!(approved_target(&p, &approved));
+        p.creation_filetime = Some(101);
+        assert!(!approved_target(&p, &approved));
+        p.creation_filetime = Some(100);
+        p.pid = 43;
+        assert!(!approved_target(&p, &approved));
+        p.pid = 42;
+        p.stoppable = false;
+        assert!(!approved_target(&p, &approved));
     }
 
-    #[test]
-    fn matches_claude_node_command_lines() {
-        assert!(matches_node_claude_cmdline(
-            r#"node.exe "C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js""#
-        ));
-        assert!(!matches_node_claude_cmdline(r#"node.exe server.js"#));
+    #[derive(Default)]
+    struct Fake { events: Vec<&'static str>, alive: bool, remaining: bool }
+    impl Control for Fake {
+        fn close(&mut self) { self.events.push("close"); }
+        fn wait(&mut self) -> bool { self.events.push("wait"); !self.alive }
+        fn force(&mut self) -> anyhow::Result<()> { self.events.push("force"); Ok(()) }
+        fn clear(&mut self) -> anyhow::Result<bool> { self.events.push("check"); Ok(!self.remaining) }
     }
-
     #[test]
-    fn warns_when_processes_running_before_switch() {
-        assert!(!should_warn_before_switch(&[]));
-        let procs = vec!["codex.exe".to_owned()];
-        assert!(should_warn_before_switch(&procs));
-        let msg = format_running_warning(ProviderId::Codex, &procs);
-        assert!(msg.contains("Codex"));
-        assert!(msg.contains("codex.exe"));
-    }
-
-    #[test]
-    fn warns_when_running_sessions_exist_before_switch() {
-        assert!(!should_warn_before_switch_with_sessions(&[], &[]));
-        let sessions = vec!["Refactor parser".to_owned()];
-        assert!(should_warn_before_switch_with_sessions(&[], &sessions));
-        let msg_only_sessions =
-            format_running_warning_with_sessions(ProviderId::Claude, &[], &sessions);
-        assert!(msg_only_sessions.contains("Claude Code"));
-        assert!(msg_only_sessions.contains("1 phiên đang hoạt động"));
-        assert!(msg_only_sessions.contains("Refactor parser"));
-
-        let procs = vec!["claude.exe".to_owned()];
-        let msg_both = format_running_warning_with_sessions(ProviderId::Claude, &procs, &sessions);
-        assert!(msg_both.contains("claude.exe"));
-        assert!(msg_both.contains("Refactor parser"));
+    fn graceful_then_force_and_recheck() {
+        let mut fake = Fake::default();
+        stop(&mut fake).unwrap();
+        assert_eq!(fake.events, ["close","wait","check"]);
+        let mut fake = Fake { alive:true, remaining:true, ..Default::default() };
+        assert!(stop(&mut fake).is_err());
+        assert_eq!(fake.events, ["close","wait","force","check"]);
     }
 }

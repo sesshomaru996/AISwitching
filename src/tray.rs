@@ -114,7 +114,7 @@ pub fn build_tray_model(
     let mut tools = Vec::new();
     for pid in ALL_PROVIDERS {
         let profiles: Vec<_> = profiles.iter().filter(|p| p.provider == pid)
-            .map(|p| (p.id, p.name.clone())).collect();
+            .map(|p| (p.id, p.display_name().to_owned())).collect();
         let current = profiles.iter().find(|(id, _)| Some(id) == active.get(&pid));
         let name = current.map_or("Chưa chọn", |(_, name)| name.as_str());
         tooltip.push_str(&format!("\n{}: {name}", pid.display_name()));

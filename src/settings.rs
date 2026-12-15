@@ -21,6 +21,7 @@ impl Default for QuotaCheckScope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub switch_policy: crate::process::Policy,
     pub auto_check_quota: bool,
     pub quota_interval_minutes: u32,
     pub quota_check_scope: QuotaCheckScope,
@@ -35,6 +36,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            switch_policy: Default::default(),
             auto_check_quota: false,
             quota_interval_minutes: 15,
             quota_check_scope: QuotaCheckScope::ActiveOnly,
@@ -85,6 +87,7 @@ mod tests {
     #[test]
     fn settings_defaults_match_spec() {
         let s = AppSettings::default();
+        assert_eq!(s.switch_policy, crate::process::Policy::Ask);
         assert!(!s.auto_check_quota);
         assert_eq!(s.quota_interval_minutes, 15);
         assert_eq!(s.quota_check_scope, QuotaCheckScope::ActiveOnly);
@@ -100,6 +103,7 @@ mod tests {
     fn settings_roundtrip_and_sanitize() {
         let dir = TestDir::new();
         let raw = AppSettings {
+            switch_policy: crate::process::Policy::Close,
             auto_check_quota: true,
             quota_interval_minutes: 99,
             quota_check_scope: QuotaCheckScope::AllOAuth,
@@ -112,6 +116,7 @@ mod tests {
         };
         save_settings(&dir.0, &raw).unwrap();
         let loaded = load_settings(&dir.0).unwrap();
+        assert_eq!(loaded.switch_policy, crate::process::Policy::Close);
         assert!(loaded.auto_check_quota);
         assert_eq!(loaded.quota_interval_minutes, 15);
         assert_eq!(loaded.quota_check_scope, QuotaCheckScope::AllOAuth);

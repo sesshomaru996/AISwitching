@@ -33,7 +33,11 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
      - Với **Codex**: hỗ trợ chế độ lưu `file`. Nếu `config.toml` đang đặt `cli_auth_credentials_store` là `keyring` hoặc `auto`, ứng dụng sẽ hiện nút **Chuyển Codex sang lưu file** (tự sao lưu `config.toml` trước khi sửa).
 3. Lặp lại cho các tài khoản khác, hoặc dùng **Thêm endpoint thủ công** cho Codex / Claude Code.
 4. Bấm **Sửa** trên thẻ hồ sơ để đổi tên, thêm **Ghi chú** và gắn **Nhãn màu**; dùng thanh tìm kiếm, lọc theo nhãn màu và sắp xếp theo **Dùng gần nhất** / **Quota còn nhiều** / **Tên A–Z**.
-5. Khi muốn đổi tài khoản, bấm **Chuyển** ở hồ sơ tương ứng (hoặc chọn nhanh từ menu khay hệ thống). Nếu phát hiện tiến trình công cụ đang chạy, ứng dụng sẽ cảnh báo và hỏi **Chuyển vẫn tiếp tục**; sau khi chuyển xong sẽ hiện thông báo balloon và nhắc khởi động lại các phiên đang chạy.
+5. Bấm **Chuyển** hoặc chọn hồ sơ ở menu khay. Cả hai đều kiểm tra tiến trình và phiên Running của đúng công cụ. Khi có hoạt động:
+   - **Tắt hết tiến trình liên quan rồi chuyển**: xem tên, PID, trạng thái Running và thư mục phiên nếu biết. Xác nhận lần cuối trước khi đóng. Ứng dụng gửi WM_CLOSE tới cửa sổ thuộc PID đã xác minh, chờ tối đa 4 giây rồi buộc dừng tiến trình còn lại. CLI không có cửa sổ riêng có thể bị buộc dừng, mất dữ liệu chưa lưu. Không đóng cửa sổ terminal dùng chung, AISwitching, app-server hay daemon. Nếu không xác minh được PID, hãy tự đóng và thử lại. Chỉ chuyển sau khi quét lại thành công, vẫn dùng backup/rollback như trước.
+   - **Chuyển nhưng tôi tự tắt để áp dụng**: chuyển ngay, sau đó khởi động lại phiên theo lời nhắc.
+   - **Huỷ** (mặc định, hoặc Esc): không đóng tiến trình, không chuyển.
+   - **Cài đặt → Ghi nhớ lựa chọn**: Hỏi mỗi lần (mặc định), Luôn tắt hết (vẫn xác nhận danh sách cuối) hoặc Luôn chuyển luôn. Áp dụng cả từ khay.
 6. Bấm **Kiểm tra quota** (hoặc **Kiểm tra tất cả**) để xem hạn mức còn lại theo yêu cầu.
    - Kết quả gần nhất được ghi nguyên tử vào `%APPDATA%\AISwitching\quota_cache.json` theo công cụ và ID hồ sơ, không lưu token. Ứng dụng đọc lại khi mở; chuyển hồ sơ không mất kết quả, xóa hồ sơ sẽ xóa cache tương ứng.
    - Thẻ hồ sơ, thẻ công cụ và menu khay hiện giờ kiểm tra. Nhãn **cũ** xuất hiện sau hơn một giờ hoặc khi đã tới mốc reset. Lỗi mạng, 401/403 hoặc 429 được ghi kèm thời điểm lỗi, không thay thế quota tốt trước đó.
@@ -53,6 +57,10 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
    - **Xuất / Nhập kho mã hoá**: xuất toàn bộ hồ sơ ra tệp `.aiswitch` mã hoá bằng **AES-256-GCM + PBKDF2-HMAC-SHA256** với mật khẩu để chuyển sang máy khác.
    - Mọi cài đặt được lưu tại `%APPDATA%\AISwitching\settings.json`.
 
+### Email agy
+
+Tên hồ sơ là tên gợi ý lúc lưu và có thể đổi thủ công. Nhãn, thẻ công cụ, danh sách và khay ưu tiên email trong `id_token`, sau đó email trong payload hoặc bản sao cục bộ khớp refresh token, dòng xác thực OAuth thành công của `server_oauth.go` trong `%USERPROFILE%\.gemini\antigravity-cli\cli.log` kể từ lúc ghi bản sao, cuối cùng là email đã lưu trong thông tin, nhãn hoặc tên hồ sơ. Không suy đoán email từ nội dung hội thoại hay liên kết hồ sơ chỉ dựa vào dấu “Đang dùng”. Email suy ra từ log/tên chỉ dùng hiển thị, không dùng để ghi đè credential hay suy ra gói dịch vụ. Hồ sơ cũ được chuẩn hoá trong bộ nhớ khi nạp, lưu cùng giao dịch kho tiếp theo.
+
 ## Cơ chế & Cảnh báo an toàn
 
 - **Mã hoá snapshot bằng Windows DPAPI**: mọi snapshot hồ sơ (`%APPDATA%\AISwitching\profiles\<id>\snapshot.dpapi`) và bản sao lưu (`%APPDATA%\AISwitching\backups\`) đều được mã hoá gắn với tài khoản Windows hiện tại (`CryptProtectData`), không lưu token dạng văn bản thuần trên đĩa.
@@ -68,7 +76,7 @@ File thực thi sau khi build nằm tại: `target\release\aiswitching.exe`.
 - **V2-3 (Xong):** Trang **Cài đặt** với lưu trữ `%APPDATA%\AISwitching\settings.json`, bộ lập lịch nền (chu kỳ 5/15/30/60 phút, phạm vi tài khoản đang dùng hoặc tất cả hồ sơ OAuth, bỏ qua token hết hạn, backoff lỗi, tạm dừng 30 phút khi HTTP 429) và cảnh báo ngưỡng quota thấp.
 - **V2-4 (Xong):** Nút **Thêm tài khoản** dùng CLI chính thức trong thư mục tạm cô lập cho Codex (`codex login` và `codex login --device-auth`, có hủy/timeout 10 phút) và Claude Code (`claude auth login` kèm fallback mở console `claude` để gõ `/login`); agy giữ hướng dẫn thủ công.
 - **V2-5 (Xong):** Khay hệ thống Win32 (thu xuống khay khi đóng, menu chuyển nhanh từng công cụ có tiền tố ●/○ & thông báo balloon, dòng quota 5h cập nhật gần nhất, tooltip tài khoản đang dùng, single-instance đưa cửa sổ hiện có lên trước, tùy chọn khởi động thu nhỏ và chạy cùng Windows).
-- **V2-6 (Xong):** Thông báo balloon khi chuyển xong hoặc quota thấp; xuất/nhập kho mã hoá AES-256-GCM + PBKDF2-HMAC-SHA256; cảnh báo tiến trình đang chạy kèm **Chuyển vẫn tiếp tục**; ghi chú + nhãn màu; tìm kiếm/lọc/sắp xếp; bảng nhật ký 200 dòng che token và nút **Mở thư mục backup**.
+- **V2-6 (Xong):** Thông báo balloon khi chuyển xong hoặc quota thấp; xuất/nhập kho mã hoá AES-256-GCM + PBKDF2-HMAC-SHA256; hộp thoại chuyển tài khoản khi có tiến trình đang chạy; ghi chú + nhãn màu; tìm kiếm/lọc/sắp xếp; bảng nhật ký 200 dòng che token và nút **Mở thư mục backup**.
 - Tự chuyển khi hết quota là ý tưởng tương lai, hiện không được hỗ trợ.
 
 ## Trạng thái SPEC v3
