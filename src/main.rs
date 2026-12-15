@@ -50,6 +50,7 @@ use std::{
 use uuid::Uuid;
 
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [940.0, 620.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 
 fn main() -> eframe::Result<()> {
     let _single_instance = match instance::SingleInstance::acquire(instance::APP_MUTEX_NAME) {
@@ -62,13 +63,16 @@ fn main() -> eframe::Result<()> {
     };
 
     let paths = AppPaths::from_env();
-    let initial_size = store::read_window_size(&paths.vault_root).unwrap_or(DEFAULT_WINDOW_SIZE);
+    let mut initial_size = store::read_window_size(&paths.vault_root).unwrap_or(DEFAULT_WINDOW_SIZE);
+    for (side, minimum) in initial_size.iter_mut().zip(MIN_WINDOW_SIZE) {
+        *side = side.max(minimum);
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AISwitching — Quản lý tài khoản CLI")
             .with_inner_size(initial_size)
-            .with_min_inner_size([760.0, 500.0]),
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
 
@@ -998,6 +1002,17 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    if ui.button("Mở thư mục backup").clicked() {
+                        self.open_backup_folder();
+                    }
+                    let log_btn_label = if self.show_log_panel {
+                        format!("Ẩn nhật ký ({log_count})")
+                    } else {
+                        format!("Nhật ký ({log_count})")
+                    };
+                    if ui.button(log_btn_label).clicked() {
+                        self.show_log_panel = !self.show_log_panel;
+                    }
                     let (dot_color, text_color) = match notice.kind {
                         NoticeKind::Info => (Color32::from_rgb(120, 165, 240), Color32::from_rgb(205, 212, 224)),
                         NoticeKind::Success => (Color32::from_rgb(76, 195, 130), Color32::from_rgb(185, 238, 205)),
@@ -1008,20 +1023,8 @@ impl eframe::App for App {
                     ui.add(
                         egui::Label::new(RichText::new(&notice.text).color(text_color).size(12.5))
                             .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Mở thư mục backup").clicked() {
-                            self.open_backup_folder();
-                        }
-                        let log_btn_label = if self.show_log_panel {
-                            format!("Ẩn nhật ký ({log_count})")
-                        } else {
-                            format!("Nhật ký ({log_count})")
-                        };
-                        if ui.button(log_btn_label).clicked() {
-                            self.show_log_panel = !self.show_log_panel;
-                        }
-                    });
+                    )
+                    .on_hover_text(&notice.text);
                 });
             });
 
@@ -1040,41 +1043,45 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("AISwitching").size(20.0).strong().color(Color32::WHITE));
-                ui.label(
-                    RichText::new("Quản lý & chuyển đổi tài khoản CLI")
-                        .size(12.0)
-                        .color(Color32::from_rgb(150, 158, 174)),
-                );
-                ui.add_space(12.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("AISwitching").size(20.0).strong().color(Color32::WHITE));
+                        ui.label(
+                            RichText::new("Quản lý & chuyển đổi tài khoản CLI")
+                                .size(12.0)
+                                .color(Color32::from_rgb(150, 158, 174)),
+                        );
+                        ui.add_space(12.0);
 
-                for pid in ALL_PROVIDERS {
-                    self.render_sidebar_card(ui, pid);
-                    ui.add_space(8.0);
-                }
+                        for pid in ALL_PROVIDERS {
+                            self.render_sidebar_card(ui, pid);
+                            ui.add_space(8.0);
+                        }
 
-                ui.add_space(4.0);
-                self.render_sessions_nav_button(ui);
-                ui.add_space(6.0);
-                self.render_settings_nav_button(ui);
+                        ui.add_space(4.0);
+                        self.render_sessions_nav_button(ui);
+                        ui.add_space(6.0);
+                        self.render_settings_nav_button(ui);
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT).with_cross_justify(true), |ui| {
-                    if ui.button("Làm mới trạng thái").clicked() {
-                        let model = {
-                            let mut core = self.core.lock().unwrap();
-                            core.refresh_all_statuses();
-                            core.set_notice(NoticeKind::Info, "Đã làm mới trạng thái 3 công cụ.");
-                            core.tray_model()
-                        };
-                        sync_tray_model(&self.tray, model);
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Mọi snapshot được mã hoá DPAPI (chỉ tài khoản Windows này đọc được).")
-                            .size(11.0)
-                            .color(Color32::from_rgb(120, 128, 144)),
-                    );
-                });
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Mọi snapshot được mã hoá DPAPI (chỉ tài khoản Windows này đọc được).")
+                                .size(11.0)
+                                .color(Color32::from_rgb(120, 128, 144)),
+                        );
+                        ui.add_space(6.0);
+                        if ui.button("Làm mới trạng thái").clicked() {
+                            let model = {
+                                let mut core = self.core.lock().unwrap();
+                                core.refresh_all_statuses();
+                                core.set_notice(NoticeKind::Info, "Đã làm mới trạng thái 3 công cụ.");
+                                core.tray_model()
+                            };
+                            sync_tray_model(&self.tray, model);
+                        }
+                    });
             });
 
         // Main panel
@@ -1085,8 +1092,18 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(ctx, |ui| match self.page {
-                ActivePage::Provider(pid) => self.render_main_panel(ui, ctx, pid),
-                ActivePage::Sessions => self.render_sessions_panel(ui, ctx),
+                ActivePage::Provider(pid) => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("profiles", pid))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.render_main_panel(ui, ctx, pid));
+                }
+                ActivePage::Sessions => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sessions")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.render_sessions_panel(ui, ctx));
+                }
                 ActivePage::Settings => self.render_settings_panel(ui),
             });
 
@@ -1159,16 +1176,14 @@ impl App {
         let resp = frame
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(display_name).size(15.0).strong().color(Color32::WHITE));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (badge, color) = if installed {
-                            ("Đã cài", Color32::from_rgb(76, 195, 130))
-                        } else {
-                            ("Chưa cài", Color32::from_rgb(135, 142, 156))
-                        };
-                        ui.label(RichText::new(badge).size(11.5).color(color));
-                    });
+                    let (badge, color) = if installed {
+                        ("Đã cài", Color32::from_rgb(76, 195, 130))
+                    } else {
+                        ("Chưa cài", Color32::from_rgb(135, 142, 156))
+                    };
+                    ui.label(RichText::new(badge).size(11.5).color(color));
                 });
 
                 ui.add_space(4.0);
@@ -1187,7 +1202,7 @@ impl App {
                                 Color32::from_rgb(130, 138, 152)
                             }),
                     )
-                    .truncate(),
+                    .wrap(),
                 );
 
                 let active_text = active_name.as_deref().unwrap_or("Chưa lưu");
@@ -1201,7 +1216,7 @@ impl App {
                                 Color32::from_rgb(130, 138, 152)
                             }),
                     )
-                    .truncate(),
+                    .wrap(),
                 );
 
                 if has_warning {
@@ -1253,16 +1268,14 @@ impl App {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Phiên").size(14.5).strong().color(Color32::WHITE));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let color = if running_count > 0 {
-                            Color32::from_rgb(125, 232, 170)
-                        } else {
-                            Color32::from_rgb(155, 175, 205)
-                        };
-                        ui.label(RichText::new(badge_text).size(11.0).color(color));
-                    });
+                    let color = if running_count > 0 {
+                        Color32::from_rgb(125, 232, 170)
+                    } else {
+                        Color32::from_rgb(155, 175, 205)
+                    };
+                    ui.label(RichText::new(badge_text).size(11.0).color(color));
                 });
             })
             .response
@@ -1303,15 +1316,13 @@ impl App {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Cài đặt").size(14.5).strong().color(Color32::WHITE));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(auto_summary)
-                                .size(11.0)
-                                .color(Color32::from_rgb(155, 175, 205)),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(auto_summary)
+                            .size(11.0)
+                            .color(Color32::from_rgb(155, 175, 205)),
+                    );
                 });
             })
             .response
@@ -1351,47 +1362,42 @@ impl App {
             )
         };
 
-        // Header row
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(display_name).size(22.0).strong().color(Color32::WHITE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save_btn = egui::Button::new(
-                    RichText::new("Lưu tài khoản hiện tại")
-                        .color(Color32::WHITE)
-                        .strong(),
-                )
-                .fill(Color32::from_rgb(46, 108, 214))
-                .corner_radius(6.0);
-                if ui.add(save_btn).clicked() {
-                    self.action_begin_save_current(pid);
+        ui.label(RichText::new(display_name).size(22.0).strong().color(Color32::WHITE));
+        ui.horizontal_wrapped(|ui| {
+            if !profiles.is_empty() && ui.button("Kiểm tra tất cả").clicked() {
+                for profile in &profiles {
+                    self.start_quota_check(profile, ctx);
                 }
-
-                let add_btn = egui::Button::new(
-                    RichText::new("Thêm tài khoản").color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(56, 86, 152))
-                .corner_radius(6.0);
-                if ui.add(add_btn).clicked() {
-                    self.login_session = None;
-                    self.login_handled = false;
-                    self.modal = Some(Modal::AddAccount { provider: pid });
-                }
-
-                if pid != ProviderId::Agy && ui.button("Thêm endpoint thủ công").clicked() {
-                    self.modal = Some(Modal::Endpoint {
-                        provider: pid,
-                        name: String::new(),
-                        base_url: String::new(),
-                        key: String::new(),
-                        model: String::new(),
-                    });
-                }
-                if !profiles.is_empty() && ui.button("Kiểm tra tất cả").clicked() {
-                    for profile in &profiles {
-                        self.start_quota_check(profile, ctx);
-                    }
-                }
-            });
+            }
+            if pid != ProviderId::Agy && ui.button("Thêm endpoint thủ công").clicked() {
+                self.modal = Some(Modal::Endpoint {
+                    provider: pid,
+                    name: String::new(),
+                    base_url: String::new(),
+                    key: String::new(),
+                    model: String::new(),
+                });
+            }
+            let add_btn = egui::Button::new(
+                RichText::new("Thêm tài khoản").color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgb(56, 86, 152))
+            .corner_radius(6.0);
+            if ui.add(add_btn).clicked() {
+                self.login_session = None;
+                self.login_handled = false;
+                self.modal = Some(Modal::AddAccount { provider: pid });
+            }
+            let save_btn = egui::Button::new(
+                RichText::new("Lưu tài khoản hiện tại")
+                    .color(Color32::WHITE)
+                    .strong(),
+            )
+            .fill(Color32::from_rgb(46, 108, 214))
+            .corner_radius(6.0);
+            if ui.add(save_btn).clicked() {
+                self.action_begin_save_current(pid);
+            }
         });
 
         ui.add_space(6.0);
@@ -1563,183 +1569,177 @@ impl App {
         let mut pending_edit: Option<(Uuid, String, String, ColorTag)> = None;
         let mut pending_delete: Option<(Uuid, String)> = None;
         let mut pending_quota: Option<Profile> = None;
-        let mut clear_filter = false;
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if profiles.is_empty() {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(24, 27, 34))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(format!("Chưa có hồ sơ {display_name} nào được lưu"))
-                                    .size(15.0)
-                                    .color(Color32::from_rgb(185, 192, 206)),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(
-                                    "Hãy bấm \"Thêm tài khoản\" hoặc đăng nhập trong terminal rồi bấm \"Lưu tài khoản hiện tại\".",
-                                )
-                                .size(12.5)
-                                .color(Color32::from_rgb(130, 138, 154)),
-                            );
-                        });
-                    });
-                return;
-            }
-
-            if filtered_profiles.is_empty() {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(24, 27, 34))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(20))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Không tìm thấy hồ sơ nào khớp bộ lọc.")
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(185, 192, 206)),
-                            );
-                            ui.add_space(6.0);
-                            if ui.button("Xoá bộ lọc").clicked() {
-                                clear_filter = true;
-                            }
-                        });
-                    });
-                return;
-            }
-
-            for profile in &filtered_profiles {
-                let is_active = active_id == Some(profile.id);
-                let is_loading_quota = quota_loading.contains(&profile.id);
-                let quota_report = quotas.get(&profile.id).cloned();
-
-                let border = if is_active {
-                    Stroke::new(1.2_f32, Color32::from_rgb(76, 165, 118))
-                } else {
-                    Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62))
-                };
-
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(25, 28, 36))
-                    .stroke(border)
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-
-                        // Top row: Color tag + Name + active/plan badges + action buttons
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some((r, g, b)) = profile.color_tag.rgb() {
-                                ui.colored_label(Color32::from_rgb(r, g, b), "●");
-                            }
-                            ui.label(
-                                RichText::new(&profile.name)
-                                    .size(15.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            if let Some((r, g, b)) = profile.color_tag.rgb() {
-                                badge(
-                                    ui,
-                                    profile.color_tag.label(),
-                                    Color32::from_rgb(r / 4, g / 4, b / 4),
-                                    Color32::from_rgb(r, g, b),
-                                );
-                            }
-                            if is_active {
-                                badge(ui, "Đang dùng", Color32::from_rgb(30, 74, 52), Color32::from_rgb(125, 232, 170));
-                            }
-                            if let Some(plan) = profile.plan.as_deref() {
-                                badge(ui, plan, Color32::from_rgb(40, 50, 74), Color32::from_rgb(156, 195, 255));
-                            }
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Xoá").clicked() {
-                                    pending_delete = Some((profile.id, profile.name.clone()));
-                                }
-                                if ui.button("Sửa").clicked() {
-                                    pending_edit = Some((
-                                        profile.id,
-                                        profile.name.clone(),
-                                        profile.note.clone().unwrap_or_default(),
-                                        profile.color_tag,
-                                    ));
-                                }
-                                if ui.button("Cập nhật từ hiện tại").clicked() {
-                                    pending_update = Some((profile.id, profile.name.clone()));
-                                }
-                                let quota_label = if is_loading_quota {
-                                    "Đang kiểm tra..."
-                                } else {
-                                    "Kiểm tra quota"
-                                };
-                                if ui
-                                    .add_enabled(!is_loading_quota, egui::Button::new(quota_label))
-                                    .clicked()
-                                {
-                                    pending_quota = Some(profile.clone());
-                                }
-                                let switch_btn = egui::Button::new(
-                                    RichText::new("Chuyển").color(Color32::WHITE).strong(),
-                                )
-                                .fill(Color32::from_rgb(46, 118, 86))
-                                .corner_radius(5.0);
-                                if ui.add(switch_btn).clicked() {
-                                    pending_switch = Some(profile.id);
-                                }
-                            });
-                        });
-
-                        // Metadata row: email/label & last_used
+        if profiles.is_empty() {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(24, 27, 34))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!("Chưa có hồ sơ {display_name} nào được lưu"))
+                                .size(15.0)
+                                .color(Color32::from_rgb(185, 192, 206)),
+                        );
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let label = profile.label.as_deref().unwrap_or("Không rõ định danh");
-                            ui.label(RichText::new(label).size(12.5).color(Color32::from_rgb(185, 194, 210)));
-                            ui.label(RichText::new("·").color(Color32::from_rgb(100, 108, 122)));
-                            let used_str = match profile.last_used {
-                                Some(dt) => format!("Dùng lần cuối: {}", format_local_dt(dt)),
-                                None => "Chưa chuyển lần nào".to_owned(),
-                            };
-                            ui.label(RichText::new(used_str).size(12.0).color(Color32::from_rgb(138, 146, 162)));
-                        });
+                        ui.label(
+                            RichText::new(
+                                "Hãy bấm \"Thêm tài khoản\" hoặc đăng nhập trong terminal rồi bấm \"Lưu tài khoản hiện tại\".",
+                            )
+                            .size(12.5)
+                            .color(Color32::from_rgb(130, 138, 154)),
+                        );
+                    });
+                });
+            return;
+        }
 
-                        if let Some(note) = profile.note.as_deref() {
-                            ui.label(
-                                RichText::new(format!("Ghi chú: {note}"))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(170, 182, 200)),
+        if filtered_profiles.is_empty() {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(24, 27, 34))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Không tìm thấy hồ sơ nào khớp bộ lọc.")
+                                .size(14.0)
+                                .color(Color32::from_rgb(185, 192, 206)),
+                        );
+                        ui.add_space(6.0);
+                        if ui.button("Xoá bộ lọc").clicked() {
+                            self.filter.query.clear();
+                            self.filter.color_tag = None;
+                        }
+                    });
+                });
+            return;
+        }
+
+        for profile in &filtered_profiles {
+            let is_active = active_id == Some(profile.id);
+            let is_loading_quota = quota_loading.contains(&profile.id);
+            let quota_report = quotas.get(&profile.id).cloned();
+
+            let border = if is_active {
+                Stroke::new(1.2_f32, Color32::from_rgb(76, 165, 118))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62))
+            };
+
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(25, 28, 36))
+                .stroke(border)
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+
+                    // Keep the name and badges separate from the action row.
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some((r, g, b)) = profile.color_tag.rgb() {
+                            ui.colored_label(Color32::from_rgb(r, g, b), "●");
+                        }
+                        ui.label(
+                            RichText::new(&profile.name)
+                                .size(15.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        if let Some((r, g, b)) = profile.color_tag.rgb() {
+                            badge(
+                                ui,
+                                profile.color_tag.label(),
+                                Color32::from_rgb(r / 4, g / 4, b / 4),
+                                Color32::from_rgb(r, g, b),
                             );
                         }
-
-                        if profile.info.auth_kind == "endpoint" {
-                            ui.label(format!(
-                                "Endpoint: {} · Model: {}",
-                                profile.info.base_url.as_deref().unwrap_or("?"),
-                                profile.info.model.as_deref().unwrap_or("?")
+                        if is_active {
+                            badge(ui, "Đang dùng", Color32::from_rgb(30, 74, 52), Color32::from_rgb(125, 232, 170));
+                        }
+                        if let Some(plan) = profile.plan.as_deref() {
+                            badge(ui, plan, Color32::from_rgb(40, 50, 74), Color32::from_rgb(156, 195, 255));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let switch_btn = egui::Button::new(
+                            RichText::new("Chuyển").color(Color32::WHITE).strong(),
+                        )
+                        .fill(Color32::from_rgb(46, 118, 86))
+                        .corner_radius(5.0);
+                        if ui.add(switch_btn).clicked() {
+                            pending_switch = Some(profile.id);
+                        }
+                        let quota_label = if is_loading_quota {
+                            "Đang kiểm tra..."
+                        } else {
+                            "Kiểm tra quota"
+                        };
+                        if ui
+                            .add_enabled(!is_loading_quota, egui::Button::new(quota_label))
+                            .clicked()
+                        {
+                            pending_quota = Some(profile.clone());
+                        }
+                        if ui.button("Cập nhật từ hiện tại").clicked() {
+                            pending_update = Some((profile.id, profile.name.clone()));
+                        }
+                        if ui.button("Sửa").clicked() {
+                            pending_edit = Some((
+                                profile.id,
+                                profile.name.clone(),
+                                profile.note.clone().unwrap_or_default(),
+                                profile.color_tag,
                             ));
                         }
-                        // Quota section
-                        if let Some(report) = quota_report {
-                            ui.add_space(8.0);
-                            render_quota_report(ui, &report);
+                        if ui.button("Xoá").clicked() {
+                            pending_delete = Some((profile.id, profile.name.clone()));
                         }
                     });
-                ui.add_space(8.0);
-            }
-        });
 
-        if clear_filter {
-            self.filter.query.clear();
-            self.filter.color_tag = None;
+                    // Metadata row: email/label & last_used
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let label = profile.label.as_deref().unwrap_or("Không rõ định danh");
+                        ui.label(RichText::new(label).size(12.5).color(Color32::from_rgb(185, 194, 210)));
+                        ui.label(RichText::new("·").color(Color32::from_rgb(100, 108, 122)));
+                        let used_str = match profile.last_used {
+                            Some(dt) => format!("Dùng lần cuối: {}", format_local_dt(dt)),
+                            None => "Chưa chuyển lần nào".to_owned(),
+                        };
+                        ui.label(RichText::new(used_str).size(12.0).color(Color32::from_rgb(138, 146, 162)));
+                    });
+
+                    if let Some(note) = profile.note.as_deref() {
+                        ui.label(
+                            RichText::new(format!("Ghi chú: {note}"))
+                                .size(12.0)
+                                .color(Color32::from_rgb(170, 182, 200)),
+                        );
+                    }
+
+                    if profile.info.auth_kind == "endpoint" {
+                        ui.label(format!(
+                            "Endpoint: {} · Model: {}",
+                            profile.info.base_url.as_deref().unwrap_or("?"),
+                            profile.info.model.as_deref().unwrap_or("?")
+                        ));
+                    }
+                    // Quota section
+                    if let Some(report) = quota_report {
+                        ui.add_space(8.0);
+                        render_quota_report(ui, &report);
+                    }
+                });
+            ui.add_space(8.0);
         }
+
         if let Some(id) = pending_switch {
             self.action_request_switch(pid, id, ctx);
         }
@@ -1785,30 +1785,28 @@ impl App {
         };
 
         // Header row
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Phiên làm việc")
                     .size(22.0)
                     .strong()
                     .color(Color32::WHITE),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Làm mới ngay").clicked() {
-                    let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-                }
-                let refresh_text = match last_refreshed {
-                    Some(ts) => format!(
-                        "Tự làm mới 3s · cập nhật {}",
-                        ts.with_timezone(&Local).format("%H:%M:%S")
-                    ),
-                    None => "Đang quét phiên...".to_owned(),
-                };
-                ui.label(
-                    RichText::new(refresh_text)
-                        .size(11.5)
-                        .color(Color32::from_rgb(142, 152, 170)),
-                );
-            });
+            if ui.button("Làm mới ngay").clicked() {
+                let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
+            }
+            let refresh_text = match last_refreshed {
+                Some(ts) => format!(
+                    "Tự làm mới 3s · cập nhật {}",
+                    ts.with_timezone(&Local).format("%H:%M:%S")
+                ),
+                None => "Đang quét phiên...".to_owned(),
+            };
+            ui.label(
+                RichText::new(refresh_text)
+                    .size(11.5)
+                    .color(Color32::from_rgb(142, 152, 170)),
+            );
         });
         ui.add_space(6.0);
 
@@ -1979,7 +1977,7 @@ impl App {
 
         let mut next_selected: Option<(ProviderId, String)> = None;
         let avail = ui.available_size();
-        let left_width = 335.0_f32.min((avail.x * 0.40).max(240.0));
+        let left_width = (avail.x * 0.40).min(335.0);
         let pane_height = avail.y.max(220.0);
 
         ui.horizontal_top(|ui| {
@@ -2031,7 +2029,7 @@ impl App {
                                     .inner_margin(egui::Margin::same(9))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             badge(
                                                 ui,
                                                 s.tool.display_name(),
@@ -2041,20 +2039,15 @@ impl App {
                                             let (st_fill, st_fg) = status_badge_colors(s.status);
                                             badge(ui, s.status.label(), st_fill, st_fg);
                                             if s.tokens.effective_total() > 0 {
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{} tok",
-                                                                sessions::format_token_count(
-                                                                    s.tokens.effective_total()
-                                                                )
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(Color32::from_rgb(145, 165, 195)),
-                                                        );
-                                                    },
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} tok",
+                                                        sessions::format_token_count(
+                                                            s.tokens.effective_total()
+                                                        )
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(145, 165, 195)),
                                                 );
                                             }
                                         });
@@ -2067,7 +2060,7 @@ impl App {
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             )
-                                            .truncate(),
+                                            .wrap(),
                                         );
 
                                         let proj_text = s
@@ -2100,7 +2093,7 @@ impl App {
                                                     .size(11.0)
                                                     .color(Color32::from_rgb(132, 144, 164)),
                                             )
-                                            .truncate(),
+                                            .wrap(),
                                         );
 
                                         if s.partial_only {
@@ -2128,7 +2121,7 @@ impl App {
 
             // Right column: session details + timeline
             ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width().max(260.0), pane_height),
+                Vec2::new(ui.available_width(), pane_height),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     let Some(summary) = selected_summary else {
@@ -2370,16 +2363,14 @@ impl App {
         let original = settings.clone();
         let prev_startup = settings.launch_on_startup;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Cài đặt").size(22.0).strong().color(Color32::WHITE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(loading_count == 0, egui::Button::new("Kiểm tra quota ngay"))
-                    .clicked()
-                {
-                    let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
-                }
-            });
+            if ui
+                .add_enabled(loading_count == 0, egui::Button::new("Kiểm tra quota ngay"))
+                .clicked()
+            {
+                let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+            }
         });
         ui.add_space(10.0);
 
@@ -2434,7 +2425,7 @@ impl App {
                     });
                     ui.add_space(6.0);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut settings.low_quota_alert_enabled, "Cảnh báo khi còn dưới");
                         let mut threshold = i32::from(settings.low_quota_threshold_percent);
                         let drag = egui::DragValue::new(&mut threshold)
@@ -2563,7 +2554,7 @@ impl App {
                         .color(Color32::from_rgb(162, 172, 188)),
                     );
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Xuất kho mã hoá...").clicked() {
                             let default_path = vault_crypto::pick_export_file_path(
                                 self.main_hwnd.load(Ordering::SeqCst),
@@ -2644,7 +2635,7 @@ impl App {
             .resizable(true)
             .default_height(170.0)
             .min_height(100.0)
-            .max_height(360.0)
+            .max_height((ctx.available_rect().height() * 0.45).min(360.0))
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(17, 19, 25))
@@ -2652,27 +2643,26 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Nhật ký hoạt động ({}/200 dòng, đã che token)", entries.len()))
                             .size(12.5)
                             .strong()
                             .color(Color32::from_rgb(205, 214, 228)),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Ẩn").clicked() {
-                            self.show_log_panel = false;
-                        }
-                        if ui.button("Xoá").clicked() {
-                            self.core.lock().unwrap().logs.clear();
-                        }
-                        if ui.button("Sao chép").clicked() {
-                            ctx.copy_text(formatted_all.clone());
-                        }
-                    });
+                    if ui.button("Ẩn").clicked() {
+                        self.show_log_panel = false;
+                    }
+                    if ui.button("Xoá").clicked() {
+                        self.core.lock().unwrap().logs.clear();
+                    }
+                    if ui.button("Sao chép").clicked() {
+                        ctx.copy_text(formatted_all.clone());
+                    }
                 });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
+                    .min_scrolled_height(0.0)
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2732,6 +2722,10 @@ impl App {
                 } => {
                     egui::Window::new("Thêm endpoint thủ công")
                         .collapsible(false)
+                        .vscroll(true)
+                        .max_height(ctx.screen_rect().height() - 80.0)
+                        .default_width(380.0)
+                        .min_width(260.0)
                         .show(ctx, |ui| {
                             ui.label("Tên");
                             ui.text_edit_singleline(name);
@@ -2741,7 +2735,7 @@ impl App {
                             ui.add(egui::TextEdit::singleline(key).password(true));
                             ui.label("Model");
                             ui.text_edit_singleline(model);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Lưu").clicked() {
                                     action_endpoint = Some((
                                         *provider,
@@ -2763,15 +2757,11 @@ impl App {
                     duplicate,
                     activate,
                 } => {
-                    egui::Window::new("Lưu tài khoản hiện tại")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, "Lưu tài khoản hiện tại", 380.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(380.0);
                             if let Some((dup_id, dup_name)) = duplicate.as_ref() {
                                 ui.label(format!("Cập nhật hồ sơ có sẵn \"{dup_name}\"?"));
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.button("Cập nhật").clicked() {
                                         action_save = Some((
                                             *provider,
@@ -2795,12 +2785,8 @@ impl App {
                     note,
                     color_tag,
                 } => {
-                    egui::Window::new("Chỉnh sửa hồ sơ")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, "Chỉnh sửa hồ sơ", 380.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(380.0);
                             ui.label("Tên hồ sơ:");
                             ui.text_edit_singleline(name);
                             ui.add_space(6.0);
@@ -2821,7 +2807,7 @@ impl App {
                                     .hint_text("Ghi chú tuỳ chọn cho tài khoản này..."),
                             );
                             ui.add_space(10.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Lưu thay đổi").clicked() {
                                     action_edit_profile = Some((
                                         *id,
@@ -2838,17 +2824,13 @@ impl App {
                         });
                 }
                 Modal::ConfirmDelete { id, name } => {
-                    egui::Window::new("Xác nhận xoá hồ sơ")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, "Xác nhận xoá hồ sơ", 340.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(340.0);
                             ui.label(format!(
                                 "Bạn có chắc muốn xoá hồ sơ \"{name}\"? Thao tác này không ảnh hưởng đến phiên đang đăng nhập hiện tại."
                             ));
                             ui.add_space(10.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let del_btn = egui::Button::new(
                                     RichText::new("Xoá hồ sơ").color(Color32::WHITE).strong(),
                                 )
@@ -2870,12 +2852,8 @@ impl App {
                     running_procs,
                     running_sessions,
                 } => {
-                    egui::Window::new("Cảnh báo tiến trình đang chạy")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, "Cảnh báo tiến trình đang chạy", 400.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(400.0);
                             ui.label(process::format_running_warning_with_sessions(
                                 *provider,
                                 running_procs,
@@ -2887,7 +2865,7 @@ impl App {
                                     .color(Color32::from_rgb(180, 200, 228)),
                             );
                             ui.add_space(10.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let cont_btn = egui::Button::new(
                                     RichText::new("Chuyển vẫn tiếp tục")
                                         .color(Color32::WHITE)
@@ -2905,12 +2883,8 @@ impl App {
                         });
                 }
                 Modal::AddAccount { provider } => {
-                    egui::Window::new(format!("Thêm tài khoản — {}", provider.display_name()))
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, format!("Thêm tài khoản — {}", provider.display_name()), 440.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(440.0);
                             let is_running =
                                 matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
 
@@ -3062,7 +3036,7 @@ impl App {
                             }
 
                             ui.add_space(10.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if is_running {
                                     if ui.button("Hủy").clicked() {
                                         action_cancel_login = true;
@@ -3080,14 +3054,10 @@ impl App {
                     show_passphrase,
                     error,
                 } => {
-                    egui::Window::new("Xuất kho mã hoá")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, "Xuất kho mã hoá", 430.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(430.0);
                             ui.label("Tệp đích (.aiswitch):");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(path)
                                         .desired_width(310.0)
@@ -3122,7 +3092,7 @@ impl App {
                                 );
                             }
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Xuất kho").clicked() {
                                     action_export = Some((
                                         path.clone(),
@@ -3143,14 +3113,10 @@ impl App {
                     overwrite_duplicates,
                     error,
                 } => {
-                    egui::Window::new("Nhập kho mã hoá")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    dialog(ctx, "Nhập kho mã hoá", 430.0)
                         .show(ctx, |ui| {
-                            ui.set_min_width(430.0);
                             ui.label("Tệp kho mã hoá (.aiswitch):");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(path)
                                         .desired_width(310.0)
@@ -3182,7 +3148,7 @@ impl App {
                                 );
                             }
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Nhập kho").clicked() {
                                     action_import = Some((
                                         path.clone(),
@@ -3956,14 +3922,32 @@ fn show_tray_balloon(
     }
 }
 
+fn dialog(
+    ctx: &egui::Context,
+    title: impl Into<egui::WidgetText>,
+    width: f32,
+) -> egui::Window<'static> {
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .min_width(width)
+        .default_width(width)
+        .vscroll(true)
+        .max_height(ctx.screen_rect().height() - 80.0)
+}
+
 fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
-    egui::Frame::NONE
-        .fill(fill)
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).color(fg));
-        });
+    // Allocate the badge as one widget so wrapping moves its background too.
+    ui.add(
+        egui::Button::new(RichText::new(text).size(11.5).color(fg))
+            .sense(egui::Sense::hover())
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(4.0)
+            .truncate(),
+    )
+    .on_hover_text(text);
 }
 
 fn manual_endpoint(
@@ -4014,6 +3998,47 @@ fn manual_endpoint(
     Ok(snapshot)
 }
 
+#[test]
+fn tall_dialog_fits_minimum_viewport() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_WINDOW_SIZE.into());
+    // Allow the window to measure its contents before checking the anchored position.
+    for frame in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let window = dialog(ctx, "Thêm tài khoản", 440.0)
+                .show(ctx, |ui| {
+                    ui.label("https://example.test/".repeat(200));
+                    let _ = ui.button("Đóng");
+                })
+                .unwrap();
+            if frame == 2 {
+                assert!(screen.contains_rect(window.response.rect));
+            }
+        });
+    }
+}
+
+#[test]
+fn long_session_badges_stay_inside_the_column() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.set_width(210.0);
+            let right = ui.max_rect().right();
+            let row = ui.horizontal_wrapped(|ui| {
+                for text in ["Claude", "Đang chạy", &"account".repeat(60)] {
+                    badge(ui, text, Color32::BLACK, Color32::WHITE);
+                }
+            });
+            assert!(row.response.rect.right() <= right + 1.0);
+        });
+    });
+}
+
 #[cfg(test)]
 mod endpoint_form_tests {
     use super::*;
@@ -4058,7 +4083,7 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                     windows,
                     limit_reached,
                 } => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let title = match plan {
                             Some(p) => format!("Quota ({p})"),
                             None => "Quota".to_owned(),
@@ -4077,13 +4102,11 @@ fn render_quota_report(ui: &mut egui::Ui, report: &QuotaReport) {
                                 Color32::from_rgb(255, 165, 165),
                             );
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("cập nhật lúc {fetched_hm}"))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(125, 134, 150)),
-                            );
-                        });
+                        ui.label(
+                            RichText::new(format!("cập nhật lúc {fetched_hm}"))
+                                .size(11.0)
+                                .color(Color32::from_rgb(125, 134, 150)),
+                        );
                     });
                     ui.add_space(4.0);
                     for window in windows {
@@ -4137,7 +4160,7 @@ fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
         Color32::from_rgb(225, 78, 78)
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let reset_text = window
             .reset_at
             .map(|dt| format!(" · đặt lại {}", format_local_short(dt)))
@@ -4148,13 +4171,11 @@ fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
                 .size(12.0)
                 .color(Color32::from_rgb(198, 206, 220)),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("còn {:.0}%{reset_text}", pct))
-                    .size(11.5)
-                    .color(Color32::from_rgb(165, 175, 192)),
-            );
-        });
+        ui.label(
+            RichText::new(format!("còn {:.0}%{reset_text}", pct))
+                .size(11.5)
+                .color(Color32::from_rgb(165, 175, 192)),
+        );
     });
 
     let bar = egui::ProgressBar::new(pct / 100.0)
