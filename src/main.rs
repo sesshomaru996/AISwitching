@@ -546,6 +546,7 @@ struct App {
     cmd_tx: Sender<ControllerCmd>,
     controller_thread: Option<std::thread::JoinHandle<()>>,
     sessions_state: Arc<Mutex<SessionWorkerState>>,
+    _session_control: Arc<remote::api::SessionControl>,
     sessions_tx: Sender<SessionWorkerCmd>,
     sessions_thread: Option<std::thread::JoinHandle<()>>,
     main_hwnd: Arc<AtomicIsize>,
@@ -614,6 +615,8 @@ impl App {
             })
             .ok()};
 
+        let session_control = Arc::new(remote::api::SessionControl::default());
+        let sessions_control = Arc::clone(&session_control);
         let sessions_state = Arc::new(Mutex::new(SessionWorkerState::default()));
         let (sessions_tx, sessions_rx) = mpsc::channel::<SessionWorkerCmd>();
         let sessions_core = Arc::clone(&core);
@@ -628,6 +631,7 @@ impl App {
                     sessions_core,
                     sessions_tray,
                     sessions_state_bg,
+                    sessions_control,
                     sessions_ctx,
                     sessions_rx,
                 );
@@ -645,6 +649,7 @@ impl App {
             cmd_tx,
             controller_thread,
             sessions_state,
+            _session_control: session_control,
             sessions_tx,
             sessions_thread,
             main_hwnd,
@@ -2472,11 +2477,12 @@ fn run_session_worker(
     core: Arc<Mutex<AppCore>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
     state: Arc<Mutex<SessionWorkerState>>,
+    control: Arc<remote::api::SessionControl>,
     ctx: egui::Context,
     cmd_rx: Receiver<SessionWorkerCmd>,
 ) {
     let mut monitor = SessionMonitor::default();
-    refresh_session_worker_once(&scan_paths, &core, &tray, &state, &mut monitor, &ctx);
+    refresh_session_worker_once(&scan_paths, &core, &tray, &state, &control, &mut monitor, &ctx);
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_secs(3)) {
@@ -2486,7 +2492,7 @@ fn run_session_worker(
                     monitor.cache = Default::default();
                     state.lock().unwrap().selected_loaded_sig = None;
                 }
-                refresh_session_worker_once(&scan_paths, &core, &tray, &state, &mut monitor, &ctx);
+                refresh_session_worker_once(&scan_paths, &core, &tray, &state, &control, &mut monitor, &ctx);
             }
             Ok(SessionWorkerCmd::Select(key)) => {
                 let target = {
@@ -2519,6 +2525,7 @@ fn refresh_session_worker_once(
     core: &Arc<Mutex<AppCore>>,
     tray: &Arc<Mutex<Option<TrayHandle>>>,
     state: &Arc<Mutex<SessionWorkerState>>,
+    control: &remote::api::SessionControl,
     monitor: &mut SessionMonitor,
     ctx: &egui::Context,
 ) {
@@ -2575,6 +2582,7 @@ fn refresh_session_worker_once(
     let reload_target = {
         let mut st = state.lock().unwrap();
         st.sessions = Arc::new(scanned);
+        *control.sessions.write().unwrap() = st.sessions.clone();
         st.stats = stats;
         st.last_refreshed = Some(now);
 
