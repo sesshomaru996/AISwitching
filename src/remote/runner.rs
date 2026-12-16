@@ -96,3 +96,270 @@ mod tests {
         assert!(validate_cwd(path, &[path.join("nonexistent").to_string_lossy().into_owned()]).is_err());
     }
 }
+use std::{collections::{HashMap, HashSet, VecDeque}, io::{Read, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, process::{Command, Stdio}, sync::{Arc, Mutex}, thread, time::{Duration, Instant, SystemTime}};
+use serde::Serialize;
+use uuid::Uuid;
+
+const BUFFER_SIZE: usize = 1024 * 1024;
+const OUTPUT_SIZE: usize = 64 * 1024;
+const MAX_RUNNING: usize = 4;
+const MAX_QUEUED: usize = 5;
+
+// The Job Object APIs are declared here to keep the existing windows-sys feature set unchanged.
+#[repr(C)]
+#[derive(Default)]
+struct BasicLimits { process_time: i64, job_time: i64, flags: u32, min_working: usize, max_working: usize, active_processes: u32, affinity: usize, priority: u32, scheduling: u32 }
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters { read_ops: u64, write_ops: u64, other_ops: u64, read_bytes: u64, write_bytes: u64, other_bytes: u64 }
+#[repr(C)]
+#[derive(Default)]
+struct ExtendedLimits { basic: BasicLimits, io: IoCounters, process_memory: usize, job_memory: usize, peak_process: usize, peak_job: usize }
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(job: *mut std::ffi::c_void, class: i32, info: *const std::ffi::c_void, size: u32) -> i32;
+    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn TerminateJobObject(job: *mut std::ffi::c_void, code: u32) -> i32;
+}
+struct Job(*mut std::ffi::c_void);
+impl Job {
+    fn new() -> std::io::Result<Self> {
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() { return Err(std::io::Error::last_os_error()); }
+        let job = Self(handle);
+        let mut limits = ExtendedLimits::default();
+        limits.basic.flags = 0x2000;
+        if unsafe { SetInformationJobObject(handle, 9, &limits as *const _ as _, std::mem::size_of_val(&limits) as u32) } == 0 { return Err(std::io::Error::last_os_error()); }
+        Ok(job)
+    }
+    fn assign(&self, child: &std::process::Child) -> std::io::Result<()> {
+        if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as _) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+    fn kill(&self) { unsafe { TerminateJobObject(self.0, 1); } }
+}
+impl Drop for Job { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus { Queued, Running, Completed, Failed, Cancelled }
+#[derive(Clone, Debug, Serialize)]
+pub struct Run {
+    pub id: Uuid,
+    pub tool: ProviderId,
+    pub session_id: Option<String>,
+    pub status: RunStatus,
+    pub reason: Option<String>,
+    pub output: String,
+}
+struct Entry { run: Run, buffer: VecDeque<u8>, cancel: bool }
+struct Pending { id: Uuid, key: String, tool: ProviderId, instance: Option<Uuid>, cwd: PathBuf, invocation: Invocation, timeout: Duration, is_new: bool, #[cfg(test)] command: Option<(PathBuf, Vec<String>)> }
+#[derive(Default)]
+struct State { entries: HashMap<Uuid, Entry>, pending: VecDeque<Pending>, active: HashSet<String>, running: usize }
+
+fn session_key(tool: ProviderId, instance: Option<Uuid>, id: &str) -> String {
+    match instance { Some(instance) => format!("{}:@{instance}:{id}", tool.slug()), None => format!("{}:{id}", tool.slug()) }
+}
+
+/// Shared process manager. Construct one instance and share it between callers.
+#[derive(Clone)]
+pub struct SessionControl { state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths }
+impl SessionControl {
+    pub fn new(paths: sessions::SessionScanPaths) -> Self { Self { state: Arc::new(Mutex::new(State::default())), paths } }
+    pub fn submit(&self, session: &sessions::SessionSummary, text: &str, force: bool, settings: &RemoteSettings) -> Result<Uuid, String> {
+        let cwd = session.project_dir.as_deref().ok_or("session has no project directory")?;
+        let cwd = validate_cwd(Path::new(cwd), &[]).map_err(|e| format!("invalid session directory: {e}"))?;
+        if session.instance.is_some() && session.tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
+        let invocation = build_args(session.tool, Some(&session.id), text, settings).map_err(str::to_owned)?;
+        let key = format!("{}:{}", session.tool.slug(), session.scoped_id());
+        let mut state = self.state.lock().unwrap();
+        let owned = state.active.contains(&key) || state.pending.iter().any(|p| p.key == key);
+        if !force && !owned && (session.status == sessions::SessionStatus::Running || (session.status == sessions::SessionStatus::Idle && { let processes = sessions::process::scan_processes(); session.pid.map_or_else(|| processes.has_tool(session.tool), |pid| processes.processes.iter().any(|p| p.pid == pid)) })) {
+            return Err("\u{111}ang ch\u{1ea1}y \u{1edf} terminal kh\u{e1}c".into());
+        }
+        self.enqueue(&mut state, Pending { id: Uuid::new_v4(), key, tool: session.tool, instance: session.instance, cwd, invocation, timeout: Duration::from_secs(u64::from(settings.turn_timeout_minutes) * 60), is_new: false, #[cfg(test)] command: None }, Some(session.id.clone()))
+    }
+    pub fn submit_new(&self, tool: ProviderId, instance: Option<Uuid>, cwd: &Path, text: &str, settings: &RemoteSettings) -> Result<Uuid, String> {
+        let cwd = validate_cwd(cwd, &settings.allowed_roots).map_err(|e| format!("invalid directory: {e}"))?;
+        if instance.is_some() && tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
+        let invocation = build_args(tool, None, text, settings).map_err(str::to_owned)?;
+        let id = Uuid::new_v4();
+        let mut state = self.state.lock().unwrap();
+        let key = format!("new:{}:{instance:?}:{}", tool.slug(), cwd.display());
+        self.enqueue(&mut state, Pending { id, key, tool, instance, cwd, invocation, timeout: Duration::from_secs(u64::from(settings.turn_timeout_minutes) * 60), is_new: true, #[cfg(test)] command: None }, None)
+    }
+    fn enqueue(&self, state: &mut State, pending: Pending, session_id: Option<String>) -> Result<Uuid, String> {
+        if state.pending.iter().filter(|p| p.key == pending.key).count() >= MAX_QUEUED { return Err("session queue full".into()); }
+        let id = pending.id;
+        state.entries.insert(id, Entry { run: Run { id, tool: pending.tool, session_id, status: RunStatus::Queued, reason: None, output: String::new() }, buffer: VecDeque::new(), cancel: false });
+        state.pending.push_back(pending);
+        self.schedule(state);
+        Ok(id)
+    }
+    fn schedule(&self, state: &mut State) {
+        while state.running < MAX_RUNNING {
+            let Some(index) = state.pending.iter().position(|p| !state.active.contains(&p.key)) else { break };
+            let pending = state.pending.remove(index).unwrap();
+            state.active.insert(pending.key.clone());
+            state.running += 1;
+            state.entries.get_mut(&pending.id).unwrap().run.status = RunStatus::Running;
+            let control = self.clone();
+            thread::spawn(move || { control.execute(pending); });
+        }
+    }
+    pub fn cancel(&self, id: Uuid) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.entries.get_mut(&id) else { return false };
+        if !matches!(entry.run.status, RunStatus::Queued | RunStatus::Running) { return false; }
+        entry.cancel = true;
+        if entry.run.status == RunStatus::Queued {
+            entry.run.status = RunStatus::Cancelled;
+            state.pending.retain(|p| p.id != id);
+            self.schedule(&mut state);
+        }
+        true
+    }
+    pub fn get_run(&self, id: Uuid) -> Option<Run> { self.state.lock().unwrap().entries.get(&id).map(Self::snapshot) }
+    pub fn list_runs(&self) -> Vec<Run> { self.state.lock().unwrap().entries.values().map(Self::snapshot).collect() }
+    fn snapshot(entry: &Entry) -> Run {
+        let mut run = entry.run.clone();
+        let bytes: Vec<u8> = entry.buffer.iter().skip(entry.buffer.len().saturating_sub(OUTPUT_SIZE)).copied().collect();
+        run.output = String::from_utf8_lossy(&bytes).into_owned();
+        run
+    }
+    fn execute(&self, pending: Pending) {
+        let result = self.run_process(&pending);
+        let mut state = self.state.lock().unwrap();
+        let entry = state.entries.get_mut(&pending.id).unwrap();
+        match result { Ok(status) => entry.run.status = status, Err(error) => { entry.run.status = RunStatus::Failed; entry.run.reason = Some(error); } }
+        let discovered = if pending.is_new { entry.run.session_id.clone() } else { None };
+        state.running -= 1;
+        state.active.remove(&pending.key);
+        if let Some(id) = discovered { state.active.remove(&session_key(pending.tool, pending.instance, &id)); }
+        self.schedule(&mut state);
+    }
+    fn run_process(&self, p: &Pending) -> Result<RunStatus, String> {
+        let before = if p.is_new { self.scan_ids(p) } else { HashSet::new() };
+        let started = SystemTime::now();
+        let search = crate::login::CliSearchEnv::from_system();
+        #[cfg(test)]
+        let fake = p.command.clone();
+        #[cfg(not(test))]
+        let fake: Option<(PathBuf, Vec<String>)> = None;
+        let (exe, args) = if let Some(fake) = fake { fake } else {
+            let exe = match p.tool {
+                ProviderId::Codex => crate::login::find_codex_cli(&search),
+                ProviderId::Claude => crate::login::find_claude_cli(&search),
+                ProviderId::Agy => search.path_dirs.iter().map(|d| d.join("agy.exe")).find(|p| p.is_absolute() && p.is_file()),
+            }.ok_or("CLI executable not found")?;
+            (exe, p.invocation.args.clone())
+        };
+        let shim = exe.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("cmd") || x.eq_ignore_ascii_case("bat"));
+        let mut cmd = if shim {
+            if p.invocation.stdin.is_none() || exe.to_string_lossy().contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')']) { return Err("unsafe command shim".into()); }
+            let mut cmd = Command::new("cmd.exe"); cmd.args(["/d", "/c"]).arg(&exe); cmd
+        } else { Command::new(&exe) };
+        cmd.args(args).current_dir(&p.cwd).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(instance) = p.instance {
+            if p.tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
+            for key in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] { cmd.env_remove(key); }
+            cmd.env(if p.tool == ProviderId::Codex { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }, self.paths.vault_root.join("instances").join(instance.to_string()));
+        }
+        let job = Job::new().map_err(|e| format!("job creation: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+        if let Err(e) = job.assign(&child) { let _ = child.kill(); let _ = child.wait(); return Err(format!("job assignment: {e}")); }
+        let mut readers = Vec::new();
+        for mut pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+            let state = self.state.clone(); let id = p.id;
+            readers.push(thread::spawn(move || { let mut bytes = [0; 8192]; while let Ok(n) = pipe.read(&mut bytes) { if n == 0 { break; } let mut s = state.lock().unwrap(); let b = &mut s.entries.get_mut(&id).unwrap().buffer; b.extend(&bytes[..n]); if b.len() > BUFFER_SIZE { b.drain(..b.len() - BUFFER_SIZE); } } }));
+        }
+        if let Some(mut input) = child.stdin.take() { if let Some(text) = &p.invocation.stdin { let text = text.clone(); thread::spawn(move || { let _ = input.write_all(text.as_bytes()); }); } }
+        let clock = Instant::now();
+        let mut last_scan = Instant::now() - Duration::from_secs(2);
+        let result = loop {
+            if p.is_new && last_scan.elapsed() >= Duration::from_secs(1) { self.detect(p, &before, started); last_scan = Instant::now(); }
+            if self.state.lock().unwrap().entries[&p.id].cancel { job.kill(); let _ = child.wait(); break Ok(RunStatus::Cancelled); }
+            if clock.elapsed() >= p.timeout { job.kill(); let _ = child.wait(); break Err("timeout".into()); }
+            match child.try_wait() { Ok(Some(status)) => { if p.is_new { self.detect(p, &before, started); } break if status.success() { Ok(RunStatus::Completed) } else { Err(format!("process exited: {status}")) }; }, Ok(None) => {}, Err(e) => { job.kill(); let _ = child.wait(); break Err(format!("process wait: {e}")); } }
+            thread::sleep(Duration::from_millis(50));
+        };
+        drop(job);
+        for reader in readers { let _ = reader.join(); }
+        result
+    }
+    fn scan(&self, p: &Pending) -> Vec<sessions::SessionSummary> {
+        let mut cache = sessions::SummaryCache::default();
+        let home = p.instance.map(|id| self.paths.vault_root.join("instances").join(id.to_string()));
+        match p.tool {
+            ProviderId::Codex => sessions::codex::scan_sessions(&mut cache, home.as_deref().unwrap_or(&self.paths.codex_home), false, chrono::Utc::now()),
+            ProviderId::Claude => sessions::claude::scan_sessions(&mut cache, home.as_deref().unwrap_or(&self.paths.claude_config), &HashMap::new(), false, chrono::Utc::now()),
+            ProviderId::Agy => sessions::agy::scan_sessions(&mut cache, &self.paths.gemini_dir, false, chrono::Utc::now()),
+        }
+    }
+    fn scan_ids(&self, p: &Pending) -> HashSet<String> { self.scan(p).into_iter().map(|s| s.id).collect() }
+    fn detect(&self, p: &Pending, before: &HashSet<String>, started: SystemTime) {
+        if self.state.lock().unwrap().entries[&p.id].run.session_id.is_some() { return; }
+        let found = self.scan(p).into_iter().filter(|s| !before.contains(&s.id) && s.project_dir.as_ref().is_some_and(|d| Path::new(d).canonicalize().is_ok_and(|d| d == p.cwd)) && (s.log_path.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.created().ok()).is_some_and(|t| t >= started) || (p.tool == ProviderId::Agy && s.started.is_some_and(|t| SystemTime::from(t) >= started)))).max_by_key(|s| s.started.or(s.last_activity));
+        if let Some(s) = found {
+            let mut state = self.state.lock().unwrap();
+            state.active.insert(session_key(p.tool, p.instance, &s.id));
+            state.entries.get_mut(&p.id).unwrap().run.session_id = Some(s.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    fn control() -> SessionControl {
+        let temp = std::env::temp_dir();
+        SessionControl::new(sessions::SessionScanPaths { vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp })
+    }
+    fn fake(control: &SessionControl, key: &str, script: &str) -> Result<Uuid, String> {
+        let mut state = control.state.lock().unwrap();
+        control.enqueue(&mut state, Pending { id: Uuid::new_v4(), key: key.into(), tool: ProviderId::Codex, instance: None, cwd: std::env::temp_dir(), invocation: Invocation { args: vec![], stdin: None }, timeout: Duration::from_secs(10), is_new: false, command: Some((PathBuf::from("cmd.exe"), vec!["/d".into(), "/c".into(), script.into()])) }, Some(key.into()))
+    }
+    fn wait(control: &SessionControl, id: Uuid) -> Run {
+        let start = Instant::now();
+        loop { let run = control.get_run(id).unwrap(); if !matches!(run.status, RunStatus::Running | RunStatus::Queued) { return run; } assert!(start.elapsed() < Duration::from_secs(15)); thread::sleep(Duration::from_millis(25)); }
+    }
+    #[test]
+    fn queue_limit_fifo_and_cancel() {
+        let c = control();
+        let first = fake(&c, "same", "ping -n 3 127.0.0.1 >nul").unwrap();
+        let queued: Vec<_> = (0..5).map(|i| fake(&c, "same", &format!("echo {i}")).unwrap()).collect();
+        assert!(fake(&c, "same", "echo overflow").is_err());
+        assert!(queued.iter().all(|id| c.get_run(*id).unwrap().status == RunStatus::Queued));
+        assert_eq!(c.state.lock().unwrap().pending.iter().map(|p| p.id).collect::<Vec<_>>(), queued);
+        assert!(c.cancel(queued[2]));
+        assert_eq!(wait(&c, queued[2]).status, RunStatus::Cancelled);
+        assert_eq!(wait(&c, first).status, RunStatus::Completed);
+        for id in [queued[0], queued[1], queued[3], queued[4]] { assert_eq!(wait(&c, id).status, RunStatus::Completed); }
+    }
+    #[test]
+    fn global_limit_and_running_cancel() {
+        let c = control();
+        let ids: Vec<_> = (0..5).map(|i| fake(&c, &format!("{i}"), "ping -n 4 127.0.0.1 >nul").unwrap()).collect();
+        assert_eq!(ids.iter().filter(|id| c.get_run(**id).unwrap().status == RunStatus::Running).count(), 4);
+        assert_eq!(c.get_run(ids[4]).unwrap().status, RunStatus::Queued);
+        assert!(c.cancel(ids[0]));
+        assert_eq!(wait(&c, ids[0]).status, RunStatus::Cancelled);
+        for id in &ids[1..] { assert!(c.cancel(*id)); }
+        for id in &ids[1..] { assert_eq!(wait(&c, *id).status, RunStatus::Cancelled); }
+    }
+    #[test]
+    fn captures_output_and_reports_timeout() {
+        let c = control();
+        let id = fake(&c, "output", "echo hello && echo problem 1>&2").unwrap();
+        let run = wait(&c, id);
+        assert_eq!(run.status, RunStatus::Completed);
+        assert!(run.output.contains("hello") && run.output.contains("problem"));
+        let mut state = c.state.lock().unwrap();
+        let id = c.enqueue(&mut state, Pending { id: Uuid::new_v4(), key: "timeout".into(), tool: ProviderId::Codex, instance: None, cwd: std::env::temp_dir(), invocation: Invocation { args: vec![], stdin: None }, timeout: Duration::ZERO, is_new: false, command: Some((PathBuf::from("cmd.exe"), vec!["/d".into(), "/c".into(), "ping -n 3 127.0.0.1 >nul".into()])) }, None).unwrap();
+        drop(state);
+        let run = wait(&c, id);
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.reason.as_deref(), Some("timeout"));
+    }
+
+}
