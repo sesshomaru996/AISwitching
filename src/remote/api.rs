@@ -327,6 +327,10 @@ mod tests {
         let sessions = request(server.address, "GET /api/sessions HTTP/1.0\r\nCookie: aisw_token=fixture-token\r\n\r\n");
         assert!(sessions.starts_with("HTTP/1.0 200"), "{sessions}");
         assert!(sessions.contains("fixture-session"));
+        assert!(!sessions.split("\r\n\r\n").last().unwrap().contains("fixture-token"));
+        let status = request(server.address, "GET /api/status HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\n\r\n");
+        let body = status.split("\r\n\r\n").last().unwrap();
+        assert!(!body.contains("fixture-token") && !body.contains("credential") && !body.contains("snapshot"));
         let bearer = request(server.address, "GET /api/sessions HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\n\r\n");
         assert!(bearer.starts_with("HTTP/1.0 200"));
         let static_page = request(server.address, "GET / HTTP/1.0\r\n\r\n");

@@ -1307,13 +1307,9 @@ impl App {
         let last = self.session_control.last_request.load(Ordering::Relaxed);
         let last = chrono::DateTime::from_timestamp(last as i64, 0).map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "?".into());
         ui.label(format!("{}: {clients}  |  {}: {last}", t("remote.clients"), t("remote.last")));
-        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if socket.connect("192.0.2.1:80").is_ok() {
-                if let Ok(ip) = socket.local_addr() {
-                    let url = format!("http://{}:{}/", ip.ip(), remote.port);
-                    ui.horizontal(|ui| { ui.label(&url); if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); } if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(format!("{url}?token={}", remote.token)); } });
-                }
-            }
+        for ip in remote::ipv4_addresses() {
+            let url = format!("http://{}:{}/", ip, remote.port);
+            ui.horizontal(|ui| { ui.label(&url); if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); } if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(format!("{url}?token={}", remote.token)); } });
         }
         ui.horizontal(|ui| {
             ui.label(t("remote.token"));

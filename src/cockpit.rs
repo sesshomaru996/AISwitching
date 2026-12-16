@@ -243,6 +243,7 @@ impl App {
                     };
                     nav(ui, self, ActivePage::Sessions, '\u{E8B7}', t("desk.sessions"), &n);
                     nav(ui, self, ActivePage::Stats, '\u{E9D2}', t("main.stats"), "");
+                    nav(ui, self, ActivePage::Remote, '\u{E774}', t("remote.title"), "");
                     nav(ui, self, ActivePage::Settings, '\u{E713}', t("ui.settings"), "");
                     if !self.stats.privacy
                         && nav_button(ui, '\u{E9D9}', t("desk.activity"), "", self.show_log_panel)
@@ -681,6 +682,7 @@ impl App {
                 (t("desk.overview").to_owned(), Action::Page(ActivePage::Overview)),
                 (t("desk.sessions").to_owned(), Action::Page(ActivePage::Sessions)),
                 (t("main.stats").to_owned(), Action::Page(ActivePage::Stats)),
+                (t("remote.title").to_owned(), Action::Page(ActivePage::Remote)),
                 (t("ui.settings").to_owned(), Action::Page(ActivePage::Settings)),
                 (t("ui.check_now").to_owned(), Action::Refresh),
             ];

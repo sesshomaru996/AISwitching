@@ -1718,6 +1718,19 @@
       e.preventDefault();
       const text = dom.promptInput.value;
       if (!text.trim()) return;
+      if (text.trim() === '/new') {
+        const tool = state.selectedKey && state.selectedKey.tool;
+        const option = dom.newToolGroup.querySelector('[data-tool="' + tool + '"]');
+        if (option) option.click();
+        if (state.selectedSession && state.selectedSession.project_dir) dom.newCwd.value = state.selectedSession.project_dir;
+        openNewSessionModal();
+        return;
+      }
+      if (text.trimStart().startsWith('/') && state.selectedKey && state.selectedKey.tool !== 'claude') {
+        dom.runBanner.hidden = false;
+        dom.runBannerText.textContent = 'Lệnh này cần terminal; tính năng terminal sẽ được bổ sung sau.';
+        return;
+      }
       sendPrompt(text, false);
     });
 
