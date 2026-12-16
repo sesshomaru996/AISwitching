@@ -56,6 +56,20 @@ impl AppCore {
         let id = duplicate.or_else(|| {
             self.vault.active(pid).filter(|&id| self.vault.snapshot(id).as_ref().ok() == Some(snapshot))
         });
+        let id = id.or_else(|| {
+            let login = Codex::endpoint_login(snapshot)?;
+            let mut matches = self.vault.profiles().iter().filter(|p| p.provider == pid)
+                .filter_map(|p| {
+                    let saved = self.vault.snapshot(p.id).ok()?;
+                    (Codex::endpoint_login(&saved)? == login).then_some(p.id)
+                });
+            let first = matches.next()?;
+            let active = self.vault.active(pid);
+            match matches.next() {
+                None => Some(first),
+                Some(second) => active.filter(|&id| id == first || id == second || matches.any(|m| m == id)),
+            }
+        });
         if let Some(id) = id {
             self.discovery.live.insert(pid, id);
         }

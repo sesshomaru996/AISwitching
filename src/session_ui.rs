@@ -113,6 +113,41 @@ fn group_labels() -> [&'static str; 6] {
     ]
 }
 
+fn project_row(ui: &mut egui::Ui, p: &str, count: usize, running: usize, tokens: u64) -> egui::Response {
+    let path = if p.is_empty() { t("ui.unknown_folder") } else { p };
+    let name = Path::new(p).file_name().and_then(|v| v.to_str()).unwrap_or(path);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 56.), egui::Sense::click(),
+    );
+    let style = ui.style().interact(&response);
+    ui.painter().rect_filled(rect, 7., style.weak_bg_fill);
+    ui.painter().rect_stroke(rect, 7., style.bg_stroke, egui::StrokeKind::Inside);
+    let area = rect.shrink2(egui::vec2(12., 7.));
+    let col = (area.width() * 0.21).min(128.);
+    let mut title = ui.new_child(egui::UiBuilder::new()
+        .max_rect(egui::Rect::from_min_max(area.min, area.max - egui::vec2(3. * col, 0.)))
+        .layout(egui::Layout::top_down(egui::Align::LEFT)));
+    title.spacing_mut().item_spacing.y = 2.;
+    title.add(egui::Label::new(RichText::new(name).strong().size(15.)).truncate());
+    if name != path {
+        title.add(egui::Label::new(RichText::new(path).small()).truncate());
+    }
+    let ink = ui.visuals().strong_text_color();
+    for (i, (label, value, color)) in [
+        (t("stats.sessions"), count.to_string(), ink),
+        (t("desk.running"), running.to_string(), if running > 0 { cockpit::positive(ui) } else { ink }),
+        (t("stats.tokens"), format_token_count(tokens), ui.visuals().hyperlink_color),
+    ].into_iter().enumerate() {
+        let center = area.center() + egui::vec2(area.width() / 2. - (2.5 - i as f32) * col, 0.);
+        ui.painter().text(center - egui::vec2(0., 10.), egui::Align2::CENTER_CENTER,
+            label, egui::FontId::proportional(11.), ui.visuals().text_color());
+        ui.painter().text(center + egui::vec2(0., 9.), egui::Align2::CENTER_CENTER,
+            value, egui::FontId::proportional(15.), color);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, path));
+    response.on_hover_text(path).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn project_text(s: &SessionSummary) -> &str {
     s.project_dir
         .as_deref()
@@ -347,7 +382,7 @@ impl App {
             if !private {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.session_query)
-                        .desired_width(150.)
+                        .desired_width((ui.available_width() - 510.).clamp(150., 310.))
                         .hint_text(t("ui.search_sessions")),
                 );
             }
@@ -479,20 +514,7 @@ impl App {
                 ui.label(t("ui.no_sessions"));
             }
             for (p, (count, running, tokens)) in projects {
-                let name = if p.is_empty() { t("ui.unknown_folder") } else { p };
-                let label = format!(
-                    "{} · {} · {}",
-                    tr!("ui.total_sessions", count = count),
-                    tr!("ui.running_sessions", count = running),
-                    tr!("ui.tokens_total", count = format_token_count(tokens))
-                );
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 52.],
-                        egui::Button::new(format!("{}\n{label}", sessions::truncate_text(name, 85))).wrap(),
-                    )
-                    .clicked()
-                {
+                if project_row(ui, p, count, running, tokens).clicked() {
                     f.project = Some(p.into());
                 }
             }
@@ -624,7 +646,9 @@ impl App {
                                     egui::Sense::click(),
                                 );
                                 let visuals = ui.style().interact_selectable(&response, active);
-                                ui.painter().rect_filled(card, 7., visuals.weak_bg_fill);
+                                let accent = cockpit::provider_color(ui, s.tool);
+                                ui.painter().rect_filled(card, 7., visuals.weak_bg_fill.blend(accent.gamma_multiply(0.10)));
+                                ui.painter().vline(card.left() + 3., card.y_range().shrink(7.), (3., accent));
                                 ui.painter().rect_stroke(
                                     card,
                                     7.,
@@ -637,11 +661,11 @@ impl App {
                                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                                 );
                                 inner.spacing_mut().item_spacing.y = 3.;
-                                let mut line = RichText::new(&heading).small();
+                                let mut line = RichText::new(&heading).small().color(accent);
                                 if s.activity.attention() {
                                     line = line.strong().color(inner.visuals().warn_fg_color);
                                 } else if s.status == SessionStatus::Running {
-                                    line = line.strong().color(inner.visuals().hyperlink_color);
+                                    line = line.strong();
                                 }
                                 for text in [
                                     line,
@@ -1198,20 +1222,26 @@ fn is_error(ev: &SessionEvent) -> bool {
 }
 
 fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
+    let v = ui.visuals();
+    let accent = if is_error(ev) {
+        v.error_fg_color
+    } else {
+        match ev.kind {
+            EventKind::User => v.hyperlink_color,
+            EventKind::Assistant => cockpit::positive(ui),
+            EventKind::Thinking => if v.dark_mode { Color32::from_rgb(202, 167, 255) } else { Color32::from_rgb(113, 55, 164) },
+            EventKind::ToolCall => v.warn_fg_color,
+            EventKind::ToolResult => if v.dark_mode { Color32::from_rgb(99, 220, 240) } else { Color32::from_rgb(0, 101, 128) },
+            EventKind::System => v.text_color(),
+        }
+    };
     egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
+        .fill(v.faint_bg_color.blend(accent.gamma_multiply(0.07)))
+        .stroke(Stroke::new(1_f32, accent.gamma_multiply(0.40)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let text = RichText::new(ev.kind.label()).strong();
-                let text = if is_error(ev) {
-                    text.color(ui.visuals().error_fg_color)
-                } else if ev.kind == EventKind::User {
-                    text.color(ui.visuals().hyperlink_color)
-                } else {
-                    text
-                };
-                ui.label(text);
+                ui.label(RichText::new(ev.kind.label()).strong().color(accent));
                 if let Some(tool) = ev.tool_name.as_deref() {
                     ui.small(tool);
                 }
@@ -1290,6 +1320,58 @@ fn resume(s: &SessionSummary, dir: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_rows_keep_metrics_clear_of_long_paths() {
+        let ctx = egui::Context::default();
+        for width in [520., 1280.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.))),
+                ..Default::default()
+            };
+            let path = format!(r"D:\{}\Example", "workspace".repeat(30));
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    project_row(ui, &path, 42, 3, 1_500_000);
+                });
+            });
+            let texts: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            }).collect();
+            assert!(texts.iter().any(|t| t.galley.text() == "Example"));
+            assert!(texts.iter().any(|t| t.galley.text() == "42"));
+            for (i, text) in texts.iter().enumerate() {
+                let rect = text.visual_bounding_rect();
+                assert!(rect.right() <= width);
+                assert!(texts[..i].iter().all(|other| !rect.intersects(other.visual_bounding_rect())));
+            }
+        }
+    }
+
+    #[test]
+    fn activity_and_provider_colors_are_distinct_in_both_themes() {
+        let ctx = egui::Context::default();
+        for dark in [false, true] {
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let colors = ALL_PROVIDERS.map(|pid| cockpit::provider_color(ui, pid));
+                    assert_eq!(colors.into_iter().collect::<HashSet<_>>().len(), 3);
+                    for kind in [EventKind::User, EventKind::Assistant, EventKind::Thinking,
+                        EventKind::ToolCall, EventKind::ToolResult, EventKind::System] {
+                        render_event(ui, &SessionEvent { time: None, kind, text: "test".into(), tool_name: None });
+                    }
+                });
+            });
+            let colors: HashSet<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() != "test" && t.galley.text() != crate::i18n::t("ui.copy") =>
+                    Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            }).collect();
+            assert_eq!(colors.len(), 6);
+        }
+    }
 
     #[test]
     fn metadata_and_exports_never_change_the_original_transcript() {

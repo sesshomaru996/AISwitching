@@ -35,6 +35,26 @@ pub(super) fn positive(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode { Color32::from_rgb(66, 215, 171) } else { Color32::from_rgb(0, 117, 88) }
 }
 
+pub(super) fn provider_color(ui: &egui::Ui, pid: ProviderId) -> Color32 {
+    match pid {
+        ProviderId::Codex => ui.visuals().hyperlink_color,
+        ProviderId::Claude => ui.visuals().warn_fg_color,
+        ProviderId::Agy => positive(ui),
+    }
+}
+
+pub(super) fn plan_label<'a>(profile: &'a Profile, entry: Option<&'a quota::cache::Entry>) -> &'a str {
+    if matches!(profile.info.auth_kind.as_str(), "endpoint" | "apikey") {
+        return "API";
+    }
+    entry.and_then(|e| match &e.report.state {
+        QuotaState::Ok { plan, .. } => plan.as_deref(),
+        _ => None,
+    }).filter(|p| !p.trim().is_empty())
+        .or(profile.plan.as_deref().filter(|p| !p.trim().is_empty()))
+        .unwrap_or_else(|| t("ep.no_tier"))
+}
+
 fn nav_button(ui: &mut egui::Ui, icon: char, label: &str, suffix: &str, selected: bool) -> bool {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let title = if ui.fonts(|fonts| fonts.has_glyph(&font, icon)) {
@@ -357,13 +377,15 @@ impl App {
         ui.strong(format!("{}  ·  {total}", t("desk.accounts")));
         for pid in ALL_PROVIDERS {
             ui.push_id(pid, |ui| {
+                let accent = provider_color(ui, pid);
                 egui::Frame::group(ui.style())
                     .corner_radius(10)
                     .inner_margin(12)
-                    .fill(ui.visuals().faint_bg_color)
+                    .fill(ui.visuals().faint_bg_color.blend(accent.gamma_multiply(0.08)))
+                    .stroke(Stroke::new(1_f32, accent.gamma_multiply(0.45)))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        let (id, label, entry, endpoint) = {
+                        let (id, label, entry, endpoint, plan) = {
                             let c = self.core.lock().unwrap();
                             let id = c.displayed_active_id(pid);
                             let profile = id.and_then(|id| c.vault.profiles().iter().find(|p| p.id == id));
@@ -371,13 +393,14 @@ impl App {
                                 .unwrap_or_else(|| c.local_status(pid).into());
                             let endpoint = profile.filter(|p| p.info.auth_kind == "endpoint");
                             let entry = id.filter(|_| endpoint.is_none()).and_then(|id| c.quotas.get(pid, id));
-                            (id, label, entry.cloned(), endpoint.filter(|_| !c.settings.privacy).cloned())
+                            let plan = profile.map(|p| plan_label(p, entry).to_uppercase());
+                            (id, label, entry.cloned(), endpoint.filter(|_| !c.settings.privacy).cloned(), plan)
                         };
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_sized(
                                     [104., ui.spacing().interact_size.y],
-                                    egui::Button::new(pid.display_name()),
+                                    egui::Button::new(RichText::new(pid.display_name()).color(accent).strong()),
                                 )
                                 .clicked()
                             {
@@ -388,10 +411,10 @@ impl App {
                                 }
                             }
                             ui.strong(label);
+                            if let Some(plan) = plan {
+                                ui.colored_label(accent, plan);
+                            }
                             if let Some(e) = &entry {
-                                if let QuotaState::Ok { plan: Some(plan), .. } = &e.report.state {
-                                    ui.colored_label(ui.visuals().hyperlink_color, plan);
-                                }
                                 ui.label(e.summary(pid));
                                 ui.small(e.age(Utc::now()));
                                 render_cached_error(ui, e, pid, true);

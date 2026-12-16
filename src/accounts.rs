@@ -273,13 +273,7 @@ impl App {
             let is_loading_quota = quota_loading.contains(&profile.id);
             let quota_entry = entries.get(&profile.id);
 
-            let plan = quota_entry
-                .and_then(|e| match &e.report.state {
-                    QuotaState::Ok { plan, .. } => plan.as_deref(),
-                    _ => None,
-                })
-                .or(profile.plan.as_deref())
-                .or_else(|| (pid == ProviderId::Agy).then(|| t("ep.no_tier")));
+            let plan = cockpit::plan_label(profile, quota_entry);
             let expanded = self.desk.detail == Some(profile.id);
             let display = cockpit::name(profile, private);
             if settings.compact && !expanded {
@@ -293,9 +287,7 @@ impl App {
                         } else if !self.desk.archived && ui.button(t("ui.switch")).clicked() {
                             pending_switch = Some(profile.id);
                         }
-                        if let Some(plan) = plan {
-                            ui.small(plan);
-                        }
+                        ui.small(plan);
                         if let Some(e) = quota_entry {
                             if let QuotaState::Ok { windows, .. } = &e.report.state {
                                 for w in windows.iter().filter(|w| !w.disabled) {
@@ -331,7 +323,7 @@ impl App {
             };
 
             egui::Frame::NONE
-                .fill(ui.visuals().faint_bg_color)
+                .fill(ui.visuals().faint_bg_color.blend(cockpit::provider_color(ui, pid).gamma_multiply(0.07)))
                 .stroke(border)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(12))
@@ -369,14 +361,7 @@ impl App {
                                 Color32::from_rgb(125, 232, 170),
                             );
                         }
-                        if let Some(plan) = plan {
-                            badge(
-                                ui,
-                                plan,
-                                Color32::from_rgb(40, 50, 74),
-                                Color32::from_rgb(156, 195, 255),
-                            );
-                        }
+                        badge(ui, plan, Color32::from_rgb(40, 50, 74), Color32::from_rgb(156, 195, 255));
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {

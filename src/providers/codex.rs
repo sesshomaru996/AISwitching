@@ -7,6 +7,19 @@ use toml_edit::{DocumentMut, value};
 pub struct Codex(pub PathBuf);
 
 impl Codex {
+    // Local login matching only: saved presets can share credentials but differ in model.
+    pub(crate) fn endpoint_login(snapshot: &Snapshot) -> Option<String> {
+        let Snapshot::Endpoint { provider: ProviderId::Codex, auth: Some(auth), config } = snapshot else {
+            return None;
+        };
+        let doc = config.parse::<DocumentMut>().ok()?;
+        let base = super::codex_endpoint_base(&doc)?.trim().trim_end_matches('/');
+        let auth = parse(auth).ok()?;
+        let key = token(&auth["OPENAI_API_KEY"])?;
+        if base.is_empty() { return None; }
+        Some(fingerprint("codex-login", &format!("{base}\0{key}")))
+    }
+
     fn config(&self) -> Result<(Option<Vec<u8>>, DocumentMut)> {
         let raw = fsutil::read(&self.0.join("config.toml"))?;
         let text = std::str::from_utf8(raw.as_deref().unwrap_or_default())

@@ -16,7 +16,7 @@ fn claude_fixture(core: &AppCore, workspace: &str, expiry: i64) {
     std::fs::write(
         core.claude.config.join(".credentials.json"),
         serde_json::to_vec(
-            &serde_json::json!({"claudeAiOauth":{"accessToken":"fixture","expiresAt":expiry}}),
+            &serde_json::json!({"claudeAiOauth":{"accessToken":"fixture","expiresAt":expiry,"subscriptionType":"pro"}}),
         )
         .unwrap(),
     )
@@ -42,6 +42,29 @@ fn quota_retry_requires_a_renewed_active_claude_login() {
     core.settings.claude_refresh_mode = ClaudeRefreshMode::OfficialOnly;
     claude_fixture(&core, "b", 2100000000000);
     assert!(quota_worker::renewed_claude_login(&core, id, &previous).is_none());
+}
+
+#[test]
+fn codex_login_matches_url_and_key_without_merging_presets() {
+    let dir = fsutil::TestDir::new();
+    let mut core = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    let pid = ProviderId::Codex;
+    let preset = |url, key| manual_endpoint(pid, "Saved", url, key, "a").unwrap();
+    let saved = preset("https://example.test/v1", "fixture-key");
+    let id = core.vault.save_with_active(&core.codex, None, "Demo", saved, false).unwrap();
+    assert_eq!(cockpit::plan_label(&core.vault.profiles()[0], None), "API");
+    for (url, key, expected) in [
+        ("https://example.test/v1/", "fixture-key", Some(id)),
+        ("https://example.test/v1", "different", None),
+        ("https://example.test/v2", "fixture-key", None),
+    ] {
+        let mut live = preset(url, key);
+        let Snapshot::Endpoint { config, .. } = &mut live else { unreachable!() };
+        *config = config.replace("aiswitching", "local") + "# local settings";
+        assert_eq!(core.vault.duplicate(&core.codex, &live).unwrap(), None);
+        core.observe(pid, Some(&live));
+        assert_eq!(core.displayed_active_id(pid), expected);
+    }
 }
 
 #[test]
@@ -308,6 +331,9 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
             }
             assert!(texts.iter().any(|s| s == "AISwitching"));
             assert!(!texts.iter().any(|s| s.contains("claude.exe")));
+            if page == ActivePage::Overview {
+                assert!(texts.iter().any(|s| s == "PRO"));
+            }
             if privacy {
                 assert!(!texts.iter().any(|s| s.contains("fixture@example.test")));
             } else if page == ActivePage::Provider(pid) {
