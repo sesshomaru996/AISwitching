@@ -1150,6 +1150,7 @@ impl eframe::App for App {
         }
 
         self.sync_remote_server();
+        self.remote_desktop_tick(ctx);
         self.poll_background_events(ctx);
 
         let (notice, log_count) = {

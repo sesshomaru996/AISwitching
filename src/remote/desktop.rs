@@ -1,0 +1,137 @@
+﻿use std::sync::{Mutex, mpsc};
+use serde_json::{Value, json};
+use crate::*;
+
+#[derive(Default)]
+pub struct Bridge {
+    pub snapshot: std::sync::RwLock<Value>,
+    pub commands: Mutex<Vec<(Command, mpsc::Sender<(u16, Value)>)>>,
+}
+pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value) }
+
+fn public_settings(s: &settings::AppSettings) -> Value {
+    json!({"language":s.language,"theme":s.theme,"privacy":s.privacy,"compact":s.compact,
+        "auto_check_quota":s.auto_check_quota,"quota_interval_minutes":s.quota_interval_minutes,
+        "quota_check_scope":s.quota_check_scope,"low_quota_alert_enabled":s.low_quota_alert_enabled,
+        "low_quota_threshold_percent":s.low_quota_threshold_percent,"session_notifications_enabled":s.session_notifications_enabled,
+        "session_alerts":s.session_alerts,"switch_policy":s.switch_policy,
+        "remote":{"claude_permission_mode":s.remote.claude_permission_mode,"codex_sandbox":s.remote.codex_sandbox,"agy_mode":s.remote.agy_mode}})
+}
+fn settings_patch(s: &settings::AppSettings, patch: Value) -> Result<settings::AppSettings, &'static str> {
+    let mut full = serde_json::to_value(s).map_err(|_| "invalid settings")?;
+    let allowed = public_settings(s);
+    let obj = patch.as_object().ok_or("expected object")?;
+    for (key, value) in obj {
+        if key == "remote" {
+            let remote = value.as_object().ok_or("invalid remote settings")?;
+            for (k, v) in remote {
+                if allowed["remote"].get(k).is_none() { return Err("unknown field"); }
+                full["remote"][k] = v.clone();
+            }
+        } else {
+            if allowed.get(key).is_none() { return Err("unknown field"); }
+            if key == "session_alerts" {
+                let alerts = value.as_object().ok_or("invalid session alerts")?;
+                for (name, setting) in alerts {
+                    if allowed["session_alerts"].get(name).is_none() { return Err("unknown field"); }
+                    full["session_alerts"][name] = setting.clone();
+                }
+            } else { full[key] = value.clone(); }
+        }
+    }
+    let next: settings::AppSettings = serde_json::from_value(full).map_err(|_| "invalid settings value")?;
+    if !settings::ALLOWED_INTERVALS.contains(&next.quota_interval_minutes) || !(1..=95).contains(&next.low_quota_threshold_percent)
+        || !["default", "acceptEdits", "plan", "bypassPermissions"].contains(&next.remote.claude_permission_mode.as_str())
+        || !["read-only", "workspace-write", "danger-full-access"].contains(&next.remote.codex_sandbox.as_str())
+        || !["accept-edits", "auto", "plan"].contains(&next.remote.agy_mode.as_str()) { return Err("invalid settings value"); }
+    Ok(next)
+}
+impl App {
+    pub(crate) fn remote_desktop_tick(&mut self, ctx: &egui::Context) {
+        if self.remote_server.is_none() { return; }
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let commands = std::mem::take(&mut *self.session_control.desktop.commands.lock().unwrap());
+        for (command, reply) in commands {
+            let result = match command {
+                Command::Settings(value) => {
+                    let mut core = self.core.lock().unwrap();
+                    match settings_patch(&core.settings, value) {
+                        Err(e) => (400, json!({"error":e})),
+                        Ok(next) => if settings::save_settings(&core.vault_root, &next).is_err() { (500,json!({"error":"could not save settings"})) } else {
+                            let language_changed = next.language != core.settings.language;
+                            core.settings = next;
+                            if language_changed { i18n::activate(core.settings.language); core.refresh_all_statuses(); }
+                            let out = public_settings(&core.settings); drop(core);
+                            if language_changed { self.stats.language_changed(); let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow); ctx.send_viewport_cmd(egui::ViewportCommand::Title(t("main.title").into())); }
+                            self.sync_tray(); (200,out)
+                        }
+                    }
+                }
+                Command::Quota(value) => {
+                    let provider = value.get("provider").and_then(Value::as_str);
+                    let id = value.get("profile_id").and_then(Value::as_str);
+                    let parsed = id.and_then(|v| Uuid::parse_str(v).ok());
+                    if !value.is_object() || (value.get("provider").is_some() && !matches!(provider,Some("codex"|"claude"|"agy"))) || (value.get("profile_id").is_some() && parsed.is_none()) {
+                        (400,json!({"error":"invalid quota request"}))
+                    } else if provider.is_none() && parsed.is_none() {
+                        quota_worker::trigger_all_quota_check(&self.core, &self.tray, ctx);
+                        (202,json!({"accepted":"eligible profiles"}))
+                    } else {
+                        let targets: Vec<_> = { let c = self.core.lock().unwrap(); c.vault.profiles().iter().filter(|p| provider.is_none_or(|v| p.provider.slug()==v) && parsed.is_none_or(|id|p.id==id) && p.info.auth_kind=="oauth" && !c.settings.archived.contains(&p.id)).cloned().collect() };
+                        if parsed.is_some() && targets.is_empty() { (404,json!({"error":"profile unavailable"})) } else {
+                            let count=targets.len(); for p in targets { quota_worker::spawn_quota_fetch(self.core.clone(),self.tray.clone(),ctx.clone(),p,false); }
+                            (202,json!({"accepted":count}))
+                        }
+                    }
+                }
+                Command::Switch(id, value) => {
+                    let force = value.get("force").and_then(Value::as_bool).unwrap_or(false);
+                    let found = { let c=self.core.lock().unwrap(); c.vault.profiles().iter().find(|p|p.id==id && !c.settings.archived.contains(&id)).map(|p|p.provider) };
+                    if !value.is_object() || value.get("force").is_some_and(|v| !v.is_boolean()) { (400,json!({"error":"invalid switch request"})) }
+                    else if let Some(pid)=found {
+                        if self.pre_switch_rx.is_some() || self.modal.is_some() || self.desk.busy() { (409,json!({"reason":"desktop is busy"})) } else {
+                            let scan=process::targets(pid); let active=scan.is_err() || scan.as_ref().is_ok_and(|p|!p.is_empty()) || self.sessions_state.lock().unwrap().sessions.iter().any(|s|s.tool==pid && s.status==SessionStatus::Running);
+                            let stage=process::start(self.core.lock().unwrap().settings.switch_policy, active, scan.as_ref().is_ok_and(|p|!p.is_empty() && p.iter().all(|p|p.stoppable)));
+                            if stage==Stage::Confirm { (409,json!({"reason":"desktop policy requires closing processes on the desktop"})) }
+                            else if stage==Stage::Ask && !force { (409,json!({"reason":"running processes require confirmation","force_allowed":true})) }
+                            else {
+                                let (result, model)={ let mut c=self.core.lock().unwrap(); let result=c.switch_profile(pid,id); (result,c.tray_model()) };
+                                sync_tray_model(&self.tray,model);
+                                match result { Ok(_) => { quota_worker::after_switch(&self.core,&self.tray,ctx,pid,id); spawn_process_check(self.core.clone(),pid,ctx.clone()); (200,json!({"switched":true})) }, Err(_) => (409,json!({"reason":"switch failed or could not be verified"})) }
+                            }
+                        }
+                    } else { (404,json!({"error":"profile not found"})) }
+                }
+            };
+            let _=reply.send(result);
+        }
+        let core=self.core.lock().unwrap();
+        let mut providers=serde_json::Map::new();
+        for pid in ALL_PROVIDERS {
+            let rows:Vec<_>=core.vault.profiles().iter().filter(|p|p.provider==pid && !core.settings.archived.contains(&p.id)).map(|p| {
+                let entry=core.quotas.get(pid,p.id);
+                let windows=entry.and_then(|e|match &e.report.state { QuotaState::Ok {windows,..} => Some(windows.clone()), _=>None }).unwrap_or_default();
+                let error=entry.and_then(|e|e.error.as_ref()).map(|_|"quota check failed");
+                json!({"id":p.id,"label":if core.settings.privacy {cockpit::alias(p.id)} else {logs::mask_secrets(p.display_name())},"active":core.displayed_active_id(pid)==Some(p.id),"plan":logs::mask_secrets(cockpit::plan_label(p,entry)),"quota_buckets":windows,"checked_at":entry.map(|e|e.report.fetched_at),"stale":entry.is_none_or(|e|quota::cache::stale(&e.report,Utc::now())),"error":error})
+            }).collect(); providers.insert(pid.slug().into(),json!(rows));
+        }
+        let profiles=Value::Object(providers);
+        *self.session_control.desktop.snapshot.write().unwrap()=json!({"overview":{"providers":profiles,"running":core.running_count,"attention":core.attention_count},"profiles":profiles,"settings":public_settings(&core.settings),"stats":{"today_tokens":self.stats.today_tokens(),"week":self.stats.week()}});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_allowlist_never_changes_secrets() {
+        let mut original = settings::AppSettings::default();
+        original.remote.token = "secret-fixture".into();
+        assert!(!public_settings(&original).to_string().contains("secret-fixture"));
+        assert!(settings_patch(&original, json!({"remote":{"token":"replacement"}})).is_err());
+        assert!(settings_patch(&original, json!({"quota_interval_minutes":1})).is_err());
+        assert!(settings_patch(&original, json!({"session_alerts":{"unknown":true}})).is_err());
+        let changed = settings_patch(&original, json!({"theme":"Light"})).unwrap();
+        assert_eq!(changed.remote.token, "secret-fixture");
+    }
+}

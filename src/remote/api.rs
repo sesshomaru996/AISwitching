@@ -112,6 +112,33 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 return;
             }
         }
+        if method == Method::Get && ["/api/overview", "/api/profiles", "/api/settings", "/api/stats"].contains(&path) {
+            let snapshot = control.desktop.snapshot.read().unwrap();
+            let key = path.trim_start_matches("/api/");
+            if let Some(value) = snapshot.get(key) { json(request, 200, value.clone()); }
+            else { json(request, 503, serde_json::json!({"error":"desktop state unavailable"})); }
+            return;
+        }
+        let command = if method == Method::Post && path == "/api/quota/check" {
+            Some(super::desktop::Command::Quota(read_json(&mut request)))
+        } else if method == Method::Put && path == "/api/settings" {
+            Some(super::desktop::Command::Settings(read_json(&mut request)))
+        } else if method == Method::Post && path.starts_with("/api/profiles/") && path.ends_with("/switch") {
+            let id = path.trim_start_matches("/api/profiles/").trim_end_matches("/switch");
+            match uuid::Uuid::parse_str(id) {
+                Ok(id) => Some(super::desktop::Command::Switch(id, read_json(&mut request))),
+                Err(_) => { json(request, 400, serde_json::json!({"error":"invalid profile id"})); return; }
+            }
+        } else { None };
+        if let Some(command) = command {
+            let (tx, rx) = std::sync::mpsc::channel();
+            control.desktop.commands.lock().unwrap().push((command, tx));
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok((status, body)) => json(request, status, body),
+                Err(_) => json(request, 503, serde_json::json!({"error":"desktop unavailable"})),
+            }
+            return;
+        }
         if method == Method::Get && path == "/api/status" {
             let search = crate::login::CliSearchEnv::from_system();
             let providers = serde_json::json!({"claude": crate::login::find_claude_cli(&search).is_some(), "codex": crate::login::find_codex_cli(&search).is_some(), "agy": search.path_dirs.iter().any(|p| p.join("agy.exe").is_file())});
@@ -306,6 +333,34 @@ mod tests {
         let mut result = String::new();
         socket.read_to_string(&mut result).unwrap();
         result
+    }
+    #[test]
+    fn desktop_endpoints_use_fake_bridge_and_never_expose_secrets() {
+        use super::super::desktop::Command;
+        let temp = std::env::temp_dir();
+        let control = Arc::new(SessionControl::new(crate::sessions::SessionScanPaths { vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp }));
+        *control.desktop.snapshot.write().unwrap() = serde_json::json!({"overview":{"running":1},"profiles":{"codex":[{"id":"00000000-0000-0000-0000-000000000001","label":"fake"}]},"stats":{"today_tokens":3},"settings":{"theme":"Dark"}});
+        let server = RemoteServer::start("127.0.0.1:0", "fixture-secret-token".into(), control.clone()).unwrap();
+        for path in ["overview", "profiles", "stats", "settings"] {
+            let response = request(server.address, &format!("GET /api/{path} HTTP/1.0\r\nAuthorization: Bearer fixture-secret-token\r\n\r\n"));
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            let body=response.split("\r\n\r\n").last().unwrap();
+            assert!(!body.contains("fixture-secret-token") && !body.contains("credential") && !body.contains("snapshot"));
+        }
+        for (method,path,body) in [("POST","/api/quota/check",r#"{"provider":"codex"}"#), ("POST","/api/profiles/00000000-0000-0000-0000-000000000001/switch",r#"{"force":true}"#), ("PUT","/api/settings",r#"{"theme":"Dark"}"#)] {
+            let bridge=control.desktop.clone();
+            let worker=std::thread::spawn(move || loop {
+                let commands=std::mem::take(&mut *bridge.commands.lock().unwrap());
+                if let Some((command,reply))=commands.into_iter().next() {
+                    let status=match command {Command::Quota(v) => {assert_eq!(v["provider"],"codex");202}, Command::Switch(_,v) => {assert_eq!(v["force"],true);409}, Command::Settings(v) => {assert_eq!(v["theme"],"Dark");200}};
+                    reply.send((status,serde_json::json!({"ok":true}))).unwrap(); break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            });
+            let response=request(server.address,&format!("{method} {path} HTTP/1.0\r\nAuthorization: Bearer fixture-secret-token\r\nContent-Length: {}\r\n\r\n{body}",body.len()));
+            assert!(response.contains("{\"ok\":true}"),"{response}");
+            worker.join().unwrap();
+        }
     }
     #[test]
     fn server_requires_auth_and_accepts_login_cookie() {
