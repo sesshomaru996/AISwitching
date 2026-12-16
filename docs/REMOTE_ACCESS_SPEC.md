@@ -176,3 +176,19 @@ In the desktop Sessions view (`session_ui.rs`):
 4. Starting a new session from the web creates a session that also appears in the desktop Sessions view.
 5. Stop kills the run. Closing the app kills app-started runs and PTYs.
 6. Disabled by default; with it disabled no port is open.
+
+## Addendum 2 (owner request 2026-12-16, after resume)
+
+### Desktop: "Remote" tab
+A new top-level page next to Overview/Sessions/Statistics/Settings (replaces the earlier "Settings section" idea): start/stop switch, state and error reason, bind/port, LAN URLs with copy, one-tap link with token, token copy/regenerate, permission selects, connected clients count and last request time.
+
+### Web UI = the app in a browser
+Web navigation has the same pages as the desktop app: Overview, AI accounts (profiles per provider), Sessions, Statistics, Settings.
+- Overview / AI accounts: profiles with active marker, plan, quota bars with reset times, "Check quota" (one or all, through the existing quota worker and its cooldowns), switch active profile (same `Vault::switch` path and running-process rules as desktop, with confirm).
+- Statistics: same aggregates as the desktop Statistics page.
+- Settings: the non-secret app settings (language, theme, quota schedule, alerts, remote permission modes). No credential values, tokens or snapshot contents are ever sent to the browser.
+- Out of scope on web: adding accounts by logging in (needs a browser on the PC), import/export of the vault.
+
+### Slash commands
+- Native support comes from the live terminal (PTY): the real CLI TUI, so every command (`/new`, `/skills`, `/model`, pickers, permission prompts) behaves as at the desk. Web and desktop composers offer "open in terminal" for this.
+- Composer conveniences: `/new` opens the new-session dialog for the same tool and folder. Claude custom commands and skills are passed through to `claude -p`. Any other input starting with `/` shows a hint with a button that opens the terminal and types it there, instead of sending it as plain prompt text.
