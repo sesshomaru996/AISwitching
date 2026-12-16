@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1117">
+  <title>AISwitching — Truy cập từ xa</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Pane 1: Danh sách phiên -->
+    <aside id="view-list" class="pane-list" aria-label="Danh sách phiên">
+      <header class="pane-header list-header">
+        <div class="brand-row">
+          <div class="brand-title-wrap">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <h1 class="brand-title">AISwitching</h1>
+            <span id="status-pill" class="status-pill" title="Trạng thái máy chủ">Đang kết nối</span>
+          </div>
+          <div class="header-actions">
+            <button id="btn-refresh" type="button" class="btn btn-icon" aria-label="Làm mới danh sách" title="Làm mới">
+              <span aria-hidden="true">&#8635;</span>
+            </button>
+            <button id="btn-new-session" type="button" class="btn btn-primary btn-sm">+ Phiên mới</button>
+          </div>
+        </div>
+
+        <div class="search-row">
+          <input
+            id="search-input"
+            type="search"
+            class="search-input"
+            placeholder="Tìm theo tiêu đề, thư mục, model…"
+            autocomplete="off"
+            aria-label="Tìm kiếm phiên"
+          >
+          <button id="btn-clear-search" type="button" class="btn-clear-search" aria-label="Xóa tìm kiếm" hidden>&times;</button>
+        </div>
+
+        <div class="filter-bar" aria-label="Bộ lọc phiên">
+          <div class="chip-group" role="group" aria-label="Lọc theo công cụ">
+            <button type="button" class="chip active" data-filter-tool="">Tất cả</button>
+            <button type="button" class="chip" data-filter-tool="claude">Claude</button>
+            <button type="button" class="chip" data-filter-tool="codex">Codex</button>
+            <button type="button" class="chip" data-filter-tool="agy">agy</button>
+          </div>
+          <div class="chip-group" role="group" aria-label="Lọc theo trạng thái">
+            <button type="button" class="chip active" data-filter-status="">Mọi trạng thái</button>
+            <button type="button" class="chip" data-filter-status="running">Đang chạy</button>
+            <button type="button" class="chip" data-filter-status="recent">Gần đây</button>
+          </div>
+        </div>
+      </header>
+
+      <div id="pull-indicator" class="pull-indicator" hidden>Kéo xuống để làm mới…</div>
+      <div id="list-banner" class="banner" hidden></div>
+
+      <div id="session-list" class="session-list" role="list">
+        <div class="list-empty">Đang tải danh sách phiên…</div>
+      </div>
+    </aside>
+
+    <!-- Pane 2: Chi tiết phiên & Transcript -->
+    <main id="view-session" class="pane-session" aria-label="Nội dung phiên">
+      <div id="session-empty" class="session-empty">
+        <div class="empty-card">
+          <p class="empty-title">Chọn một phiên để xem nội dung</p>
+          <p class="empty-sub">Hoặc tạo phiên mới để bắt đầu làm việc với Claude Code, Codex hay Antigravity.</p>
+          <button id="btn-empty-new" type="button" class="btn btn-primary">+ Phiên mới</button>
+        </div>
+      </div>
+
+      <div id="session-active" class="session-active" hidden>
+        <header class="pane-header session-header">
+          <button id="btn-back" type="button" class="btn btn-icon btn-back" aria-label="Quay lại danh sách">
+            <span aria-hidden="true">&#8592;</span>
+          </button>
+          <div class="session-head-info">
+            <h2 id="session-title" class="session-title">Phiên làm việc</h2>
+            <div id="session-meta" class="session-meta"></div>
+          </div>
+          <div id="sse-status" class="sse-badge" title="Kết nối trực tiếp">Đang chờ</div>
+        </header>
+
+        <div id="transcript-wrap" class="transcript-wrap">
+          <div id="transcript-truncated" class="truncated-notice" hidden>
+            Đang hiển thị phần cuối nhật ký (nội dung cũ hơn đã được cắt bớt).
+          </div>
+          <div id="transcript-blocks" class="transcript-blocks"></div>
+          <button id="btn-scroll-bottom" type="button" class="btn-scroll-bottom" hidden>
+            &#8595; Xuống cuối
+          </button>
+        </div>
+
+        <footer class="composer-dock">
+          <div id="run-banner" class="run-banner" hidden>
+            <div class="run-banner-row">
+              <span id="run-banner-text" class="run-banner-text"></span>
+              <button id="btn-run-dismiss" type="button" class="btn-inline-close" aria-label="Đóng thông báo" hidden>&times;</button>
+            </div>
+            <pre id="run-banner-log" class="run-banner-log" hidden></pre>
+          </div>
+
+          <div id="conflict-banner" class="conflict-banner" hidden>
+            <div class="conflict-info">
+              <strong>Không thể gửi ngay:</strong>
+              <span id="conflict-reason">Phiên đang chạy ở terminal khác.</span>
+            </div>
+            <div class="conflict-actions">
+              <button id="btn-force-send" type="button" class="btn btn-warning btn-sm">Gửi vẫn gửi</button>
+              <button id="btn-cancel-conflict" type="button" class="btn btn-ghost btn-sm">Hủy</button>
+            </div>
+          </div>
+
+          <form id="composer-form" class="composer-form">
+            <textarea
+              id="prompt-input"
+              class="prompt-input"
+              rows="1"
+              placeholder="Nhập yêu cầu gửi tới phiên…"
+              aria-label="Nội dung yêu cầu"
+            ></textarea>
+            <div class="composer-buttons">
+              <button id="btn-stop" type="button" class="btn btn-danger" hidden>Dừng</button>
+              <button id="btn-send" type="submit" class="btn btn-primary">Gửi</button>
+            </div>
+          </form>
+        </footer>
+      </div>
+    </main>
+
+    <!-- Modal / Sheet: Tạo phiên mới -->
+    <div id="view-new" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="new-modal-title">
+      <section class="modal-sheet">
+        <header class="pane-header modal-header">
+          <button id="btn-new-close" type="button" class="btn btn-icon" aria-label="Đóng">
+            <span aria-hidden="true">&times;</span>
+          </button>
+          <h2 id="new-modal-title" class="modal-title">Phiên mới</h2>
+        </header>
+
+        <form id="new-session-form" class="modal-body">
+          <div class="field-group">
+            <span class="field-label">Công cụ</span>
+            <div id="new-tool-group" class="tool-selector" role="radiogroup" aria-label="Chọn công cụ">
+              <button type="button" class="tool-option active" data-tool="claude" aria-checked="true">Claude</button>
+              <button type="button" class="tool-option" data-tool="codex" aria-checked="false">Codex</button>
+              <button type="button" class="tool-option" data-tool="agy" aria-checked="false">agy</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="new-cwd" class="field-label">Thư mục làm việc</label>
+            <input
+              id="new-cwd"
+              type="text"
+              class="text-input"
+              placeholder="Ví dụ: D:\Projects\my-app"
+              autocomplete="off"
+              required
+            >
+            <div id="recent-folders-wrap" class="recent-folders-wrap" hidden>
+              <span class="sub-label">Thư mục gần đây:</span>
+              <div id="recent-folders" class="recent-folders"></div>
+            </div>
+
+            <div class="folder-browser">
+              <div class="folder-browser-head">
+                <button id="btn-folder-up" type="button" class="btn btn-ghost btn-xs" title="Thư mục cha">&#8593; Lên</button>
+                <span id="folder-current" class="folder-current">Đang tải…</span>
+              </div>
+              <div id="folder-status" class="folder-status" hidden></div>
+              <div id="folder-list" class="folder-list"></div>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="new-prompt" class="field-label">Yêu cầu đầu tiên</label>
+            <textarea
+              id="new-prompt"
+              class="text-input textarea-new"
+              rows="4"
+              placeholder="Mô tả việc bạn muốn trợ lý AI thực hiện…"
+              required
+            ></textarea>
+          </div>
+
+          <div id="new-error" class="banner banner-error" hidden></div>
+
+          <div id="new-run-panel" class="new-run-panel" hidden>
+            <div class="new-run-head">
+              <span id="new-run-status" class="new-run-status">Đang khởi tạo phiên…</span>
+              <button id="btn-new-stop" type="button" class="btn btn-danger btn-xs" hidden>Dừng</button>
+            </div>
+            <pre id="new-run-output" class="new-run-output" hidden></pre>
+          </div>
+
+          <div class="modal-actions">
+            <button id="btn-new-cancel" type="button" class="btn btn-ghost">Hủy</button>
+            <button id="btn-new-start" type="submit" class="btn btn-primary">Bắt đầu</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </div>
+</body>
+</html>
