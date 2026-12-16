@@ -4,7 +4,7 @@
 
 ![Biểu tượng AISwitching](assets/icon/aiswitching-128.png)
 
-AISwitching là ứng dụng Windows giúp bạn lưu và chuyển tài khoản **Codex CLI**, **Claude Code** và **agy (Antigravity CLI)**. Bạn có thể chọn hồ sơ từ cửa sổ hoặc khay hệ thống, kiểm tra quota, xem phiên trên máy và ước tính chi phí sử dụng.
+AISwitching là ứng dụng Windows giúp bạn lưu và chuyển tài khoản **Codex CLI**, **Claude Code** và **Antigravity (CLI: `agy`)**. Bạn có thể chọn hồ sơ từ cửa sổ hoặc khay hệ thống, kiểm tra quota, xem phiên trên máy và ước tính chi phí sử dụng.
 
 **Trước khi chuyển, hãy lưu công việc.** Ứng dụng thay đổi thông tin đăng nhập và cấu hình mà CLI sử dụng. Phiên đang chạy có thể vẫn dùng tài khoản cũ. Mỗi hồ sơ không phải là một môi trường làm việc riêng biệt.
 
@@ -32,6 +32,21 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 
 **Ngôn ngữ:** Mặc định là **English**. Trong **Settings → Language** (Cài đặt → Ngôn ngữ), chọn **English**, **Tiếng Việt** hoặc **Tự động**. Tự động chọn tiếng Việt khi ngôn ngữ vùng của người dùng Windows là tiếng Việt, tiếng Anh trong các trường hợp khác. Lựa chọn được lưu vào `settings.json` và áp dụng ngay cả cho tiêu đề và menu khay. Nội dung nhật ký cũ và đầu ra CLI không bị viết lại.
 
+## Kiểm tra tài khoản và endpoint
+
+- **Antigravity**: khi kiểm tra quota tài khoản đang dùng, app ưu tiên gói do CLI báo. Nếu thiếu, app đối chiếu tài khoản đang dùng và đọc gói Antigravity từ một phiên ACP trống của CLI, không gửi prompt. Kết quả được lưu trong bộ nhớ tối đa một giờ. Gói Cloud Code không đại diện cho gói Google AI. Không suy đoán gói từ quota hay các gói được phép đăng ký.
+- **Codex / Claude → Kiểm tra endpoint**: dùng trong biểu mẫu thêm endpoint hoặc trên hồ sơ đã lưu khi tắt chế độ riêng tư. Chỉ dùng URL tin cậy (HTTPS hoặc HTTP loopback). App gửi khóa đến URL này để lấy danh sách model và đối chiếu với yêu cầu không khóa. Không theo chuyển hướng hay chạy model. Dấu + chỉ danh sách chưa đầy đủ. Bấm model để điền vào biểu mẫu hoặc đổi model của hồ sơ đã lưu. Nếu hồ sơ đang dùng, app cập nhật cả cấu hình CLI trên máy. Dùng nút sao chép nếu chỉ cần mã model. Khi mở Tổng quan và tắt chế độ riêng tư, app kiểm tra endpoint đang dùng mỗi 5 phút mà không gửi khóa. HTTP 401 cho biết máy chủ có phản hồi, không kết luận khóa đã lưu bị lỗi.
+
+## Bắt đầu từ Tổng quan
+
+- **Tổng quan → Xem đăng nhập cục bộ**: kiểm tra ba CLI, chọn các tài khoản mới rồi bấm **Nhập mục đã chọn**. Hoặc mở từng công cụ → **Thêm tài khoản** để chọn phương thức đăng nhập, hồ sơ API hoặc bản sao lưu. Khi bạn lưu trực tiếp một đăng nhập OAuth, app có thể kiểm tra quota ngay cả khi tắt lịch tự động.
+- **Cài đặt → Đăng nhập cục bộ**: mặc định **Phát hiện và hỏi** định kỳ kiểm tra vị trí đăng nhập của CLI, đồng bộ hồ sơ đã khớp khi có thông tin mới phù hợp, không tự lưu tài khoản mới. **Tự động nhập** chỉ lưu OAuth có định danh đủ mạnh, không phát hiện hết hạn và ổn định qua hai lần đọc. **Tắt** dừng kiểm tra nền. Không quét trình duyệt.
+- **Đang dùng** là đăng nhập khớp trên máy ở lần kiểm tra cuối; **Đã chọn gần nhất** là lựa chọn trước đó. Đăng xuất CLI không xóa hồ sơ. Trong **Chi tiết**, xem nguồn, hạn đăng nhập, lịch sử quota, các phiên và thống kê; có thể ghim, đặt nhóm hoặc lưu trữ. Dùng **Đã lưu trữ → Chi tiết → Khôi phục** để hoàn tác. Xóa thật không có nút hoàn tác.
+- **Ctrl+K** tìm trang, phiên, lệnh và tài khoản. Nhấp trái biểu tượng khay để xem nhanh số phiên, quota và chọn tài khoản; nhấp đúp mở cửa sổ, nhấp phải mở menu đầy đủ. Chế độ riêng tư che thông tin trên giao diện, không mã hóa dữ liệu đã ghi.
+- **Phiên**: xem trực tiếp, theo dự án hoặc lịch sử. Chọn phiên để đọc hội thoại, dòng thời gian, mức sử dụng, lỗi và chi tiết. Tên riêng, thẻ và mục đã lưu trữ không sửa log CLI. Tùy chỉnh thông báo, giờ yên lặng và thời gian tối thiểu trong Cài đặt.
+- **Thống kê**: chọn cột thời gian, ô lịch hoặc liên kết phiên để mở các phiên liên quan. Bảng xếp hạng thay đổi theo chỉ số; so sánh kỳ trước và nhận xét được tính tại máy. Xem [cách tính và giới hạn](docs/STATISTICS.md).
+- **Phiên → Chi tiết → Mở bằng hồ sơ**: chọn hồ sơ Codex/Claude, lưu mặc định cho dự án nếu muốn rồi mở terminal mới. Mỗi lần mở có thư mục cấu hình riêng trong instances; không phải sandbox. Chỉ dùng với dự án tin cậy. Không mở đồng thời hai terminal độc lập từ cùng hồ sơ. Đóng terminal trước khi thoát app để dọn tệp đăng nhập. Log, bản sao do CLI tạo hoặc dữ liệu khi ứng dụng gặp sự cố có thể còn trên máy. Không hỗ trợ Antigravity ở chế độ này.
+
 ## Lưu và chuyển tài khoản
 
 Nếu đã đăng nhập, chọn công cụ, bấm **Lưu tài khoản hiện tại** và kiểm tra tên gợi ý. Nếu chưa đăng nhập:
@@ -40,9 +55,9 @@ Nếu đã đăng nhập, chọn công cụ, bấm **Lưu tài khoản hiện t�
 | --- | --- |
 | Codex | Thêm tài khoản qua trình duyệt hoặc mã thiết bị, hoặc chạy `codex login` rồi lưu tài khoản hiện tại. Codex cần lưu thông tin đăng nhập dạng tệp. Nếu có tùy chọn chuyển từ `keyring`/`auto` sang `file`, ứng dụng sẽ sao lưu cấu hình trước khi đổi. Đăng nhập lại nếu cần. |
 | Claude Code | Thêm tài khoản qua `claude auth login`. Nếu CLI không hỗ trợ lệnh này, nhập `/login` trong cửa sổ Claude riêng theo hướng dẫn. |
-| agy | Lưu tài khoản cũ **trước khi** đăng nhập lại. Chạy `agy login` trong terminal, hoàn tất đăng nhập trên trình duyệt rồi bấm **Lưu tài khoản hiện tại**. Thao tác đăng nhập sẽ đổi tài khoản đang dùng trong CLI. |
+| Antigravity | Lưu tài khoản cũ **trước khi** đăng nhập lại. Chạy `agy login` trong terminal, hoàn tất đăng nhập trên trình duyệt rồi bấm **Lưu tài khoản hiện tại**. Thao tác đăng nhập sẽ đổi tài khoản đang dùng trong CLI. |
 
-**Nếu không lưu được agy:** Ứng dụng kiểm tra theo thứ tự: kho Windows Credential Manager `unified` (khi có tệp đánh dấu `antigravity-unified-session`), rồi đến mục Credential Manager kiểu cũ, và cuối cùng mới tới tệp token dự phòng cục bộ. Nếu mục trong Credential Manager bị lỗi đọc/giải mã, ứng dụng báo lỗi thay vì tự lùi về tệp cũ. Xem chi tiết trong hộp thoại báo lỗi khi lưu. Nếu phiên đang mở vẫn hiện tài khoản cũ, hãy lưu công việc rồi khởi động lại phiên đó. Thiếu email không đồng nghĩa với lỗi đăng nhập.
+**Nếu không lưu được Antigravity:** Ứng dụng kiểm tra theo thứ tự: kho Windows Credential Manager `unified` (khi có tệp đánh dấu `antigravity-unified-session`), rồi đến mục Credential Manager kiểu cũ, và cuối cùng mới tới tệp token dự phòng cục bộ. Nếu mục trong Credential Manager bị lỗi đọc/giải mã, ứng dụng báo lỗi thay vì tự lùi về tệp cũ. Xem chi tiết trong hộp thoại báo lỗi khi lưu. Nếu phiên đang mở vẫn hiện tài khoản cũ, hãy lưu công việc rồi khởi động lại phiên đó. Thiếu email không đồng nghĩa với lỗi đăng nhập.
 
 Luồng thêm tài khoản tích hợp của Codex và Claude dùng thư mục cấu hình tạm. Hồ sơ mới tạo theo cách này chưa được kích hoạt. Dùng ghi chú, nhãn màu, tìm kiếm hoặc lọc để phân biệt hồ sơ; sắp xếp theo tên, lần dùng gần nhất hoặc quota còn lại.
 
@@ -52,13 +67,15 @@ Bấm **Chuyển** trên hồ sơ hoặc chọn từ khay hệ thống. Khi phá
 
 ## Theo dõi sử dụng
 
-- **Quota:** Kiểm tra một hoặc tất cả hồ sơ đủ điều kiện. Tự kiểm tra mặc định tắt. Chọn tài khoản đang dùng hoặc tất cả hồ sơ OAuth, chu kỳ 5, 15, 30 hoặc 60 phút và ngưỡng cảnh báo. Nếu kiểm tra thất bại, ứng dụng giữ số liệu gần nhất và đánh dấu cũ ngay. Dữ liệu cũng được đánh dấu cũ sau một giờ hoặc khi đến kỳ đặt lại. Nếu hồ sơ không dùng đã hết hạn, hãy chuyển sang hồ sơ đó. Hướng dẫn màu vàng dành cho đăng nhập đang dùng; màu đỏ báo lỗi như mất mạng, HTTP 429 hoặc dữ liệu không hợp lệ.
-  - **agy:** Chỉ kiểm tra hồ sơ đang dùng. Lệnh `agy usage --json` chạy ẩn tối đa 20 giây với đăng nhập thật để agy có thể tự làm mới. AISwitching đọc lại kho unified/legacy và chỉ lưu thay đổi khi xác minh được hồ sơ khớp.
+- **Quota:** Kiểm tra một hồ sơ hoặc theo phạm vi đã chọn (đang dùng hoặc mọi tài khoản OAuth đủ điều kiện). Kiểm tra tự động mặc định tắt. Chọn chu kỳ cơ sở 5, 15, 30 hoặc 60 phút. Lịch linh hoạt dùng chu kỳ này khi CLI chạy, 5 phút nếu hạn mức thấp, ít nhất 30 phút khi không hoạt động và ít nhất 60 phút cho hồ sơ dự phòng. Ứng dụng kiểm tra lại sau khi đặt lại hạn mức. Tắt lịch linh hoạt để dùng chu kỳ cố định. Lỗi làm chậm lịch của hồ sơ đó; HTTP 429 tạm dừng kiểm tra thủ công lẫn tự động cho cả công cụ ít nhất 30 phút, lâu hơn khi máy chủ yêu cầu. Nếu kiểm tra thất bại, ứng dụng giữ số liệu thành công gần nhất và đánh dấu cũ. Dữ liệu cũng được đánh dấu cũ sau một giờ hoặc khi đến kỳ đặt lại.
+  - **Lịch sử:** Chi tiết tài khoản hiển thị tối đa 512 lần đo mỗi hồ sơ trong 30 ngày kiểm tra gần nhất. Để ước tính thời điểm cạn hạn mức cần biết thời điểm đặt lại và có ít nhất ba lần đo trong ít nhất mười phút gần đây cho thấy hạn mức giảm trong cùng kỳ. Đây chỉ là dự báo.
+  - **Chuyển hồ sơ:** Mặc định chỉ gợi ý. Hồ sơ thay thế phải có kết quả kiểm tra mới, thành công, còn đủ hạn mức ở mọi kỳ tương ứng. Cần kiểm tra cả hồ sơ dự phòng vì lịch chỉ dành cho tài khoản đang dùng không cập nhật các hồ sơ này. Ngưỡng hạn mức thấp áp dụng cho gợi ý kể cả khi tắt thông báo. Mặc định chỉ xét cùng nhóm. Chế độ thủ công tắt gợi ý. Chế độ hỏi yêu cầu xác nhận. Chế độ tự động thay đổi **đăng nhập CLI trên máy cho phiên mới** khi cả hồ sơ nguồn lẫn đích đã được chọn rõ ràng và xác minh danh tính; không áp dụng cho Antigravity, khi còn phiên đang chạy hoặc không kiểm tra được tiến trình. Chỉ sử dụng tài khoản được phép và tuân thủ điều khoản của nhà cung cấp.
+  - **Antigravity:** Chỉ kiểm tra hồ sơ đang dùng. Lệnh `agy usage --json` chạy ẩn tối đa 20 giây với đăng nhập thật để Antigravity có thể tự làm mới. AISwitching đọc lại kho unified/legacy và chỉ lưu thay đổi khi xác minh được hồ sơ khớp.
   - **Claude Code:** Trong Cài đặt → Quota, `official_then_app` (mặc định) ưu tiên thông tin do Claude Code làm mới. Lệnh `auth status` chỉ xem trạng thái. Khi không có lệnh làm mới chính thức và token OAuth đang dùng đã hết hạn hoặc còn dưới hai phút, AISwitching có thể làm mới khi kiểm tra quota thủ công hoặc theo lịch. Hồ sơ không đang dùng và hồ sơ endpoint/API key không được tự làm mới. Chọn `official_only` để tắt bước ứng dụng tự làm mới, hoặc `off` để chỉ dùng bản đã lưu. Lựa chọn đã lưu được giữ nguyên.
   - App sao lưu thông tin đăng nhập và dữ liệu tài khoản bằng DPAPI. Bấm **Mở thư mục backup** trong Cài đặt để tìm bản sao. Claude Code không dùng chung khóa với ứng dụng nên việc làm mới đồng thời hoặc ghi file thất bại vẫn có thể khiến bạn phải đăng nhập lại. Nếu làm mới thất bại, hãy mở Claude Code một lần và đăng nhập lại nếu được yêu cầu trước khi kiểm tra quota.
 - **Khay hệ thống:** Mặc định đóng cửa sổ chỉ thu ứng dụng xuống khay. Nhấp phải biểu tượng để xem quota, chuyển hồ sơ hoặc thoát. Điều chỉnh khởi động, hành vi khi đóng và thông báo trong Cài đặt.
-- **Phiên:** Lọc theo công cụ, trạng thái hoặc từ khóa. Chọn phiên để xem dòng thời gian, mở thư mục dự án, sao chép lệnh tiếp tục nếu hỗ trợ hoặc xuất Markdown. Trạng thái chỉ là suy đoán. Log lớn có thể chỉ hiện phần gần nhất; agy thiếu bản ghi hội thoại có thể chỉ hiện thông tin tóm tắt. Xem [định dạng phiên](docs/SESSION_FORMATS.md).
-- **Thống kê:** Lọc theo công cụ, hồ sơ, mô hình, dự án và ngày địa phương, tính cả hai đầu. Tuần bắt đầu thứ Hai. Bấm Làm mới để đọc thêm log. Tệp CSV/JSON trong `%APPDATA%\AISwitching\stats-*` chứa tên hồ sơ và đường dẫn dự án, không chứa hội thoại. Chỉnh bảng giá API trong Cài đặt (USD/triệu token, ưu tiên tiền tố mô hình dài nhất). Thiếu giá thì CSV để trống chi phí, JSON ghi `null`. Ước tính này **không phải** hóa đơn thuê bao hay quota máy chủ.
+- **Phiên:** Lọc theo công cụ, trạng thái hoặc từ khóa. Chọn phiên để xem dòng thời gian, mở thư mục dự án, sao chép lệnh tiếp tục nếu hỗ trợ hoặc xuất Markdown. Trạng thái chỉ là suy đoán. Log lớn có thể chỉ hiện phần gần nhất; Antigravity thiếu bản ghi hội thoại có thể chỉ hiện thông tin tóm tắt. Xem [định dạng phiên](docs/SESSION_FORMATS.md).
+- **Thống kê:** Lọc theo công cụ, hồ sơ, mô hình, dự án và ngày địa phương, tính cả hai đầu. Tuần bắt đầu thứ Hai. Bấm Làm mới để đọc thêm log. Tệp CSV/JSON trong `%APPDATA%\AISwitching\stats-*` chứa tên hồ sơ và đường dẫn dự án, không chứa hội thoại. Trong **Cài đặt → Giá API**, bấm **Cập nhật giá API** để tải bảng giá LiteLLM hoặc bật tự cập nhật mỗi 24 giờ. Chọn một dòng từ bảng để sửa giá riêng cho đúng model đó; xóa dòng sửa để dùng lại giá tự động. Với giá tự nhập (USD/triệu token), tiền tố khớp dài nhất được ưu tiên. Thiếu giá thì CSV để trống chi phí, JSON ghi `null`. Ước tính này **không phải** hóa đơn thuê bao hay quota máy chủ.
 
 ## Bảo mật và quyền riêng tư
 
@@ -72,7 +89,7 @@ Chỉ hỗ trợ Windows và các định dạng lưu trữ CLI được mô t�
 
 ## Chẩn đoán chỉ đọc
 
-Trong PowerShell, chạy `.\aiswitching.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và agy, trạng thái/kích thước mục Credential Manager của agy, kho nguồn được chọn, trạng thái phân tích và email đã che (`a***@domain.com`). Chế độ này tuyệt đối không in token, không gọi mạng và không thay đổi đăng nhập.
+Trong PowerShell, chạy `.\aiswitching.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và Antigravity, trạng thái/kích thước mục Credential Manager của Antigravity, kho nguồn được chọn, trạng thái phân tích và email đã che (`a***@domain.com`). Chế độ này tuyệt đối không in token, không gọi mạng và không thay đổi đăng nhập.
 
 Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác nhận tài khoản đang dùng. Tệp token cục bộ chỉ được dùng dự phòng khi cả hai kho Credential Manager đều không có và có thể thuộc tài khoản trước.
 
@@ -80,7 +97,7 @@ Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác n
 
 **Vì sao vẫn là tài khoản cũ?** Khởi động lại CLI, kiểm tra thư mục cấu hình, biến môi trường và chế độ lưu tệp của Codex. Nếu không tìm thấy CLI, kiểm tra `PATH`, thoát hẳn AISwitching từ khay rồi mở lại.
 
-**Vì sao không có quota?** Hồ sơ endpoint không có quota OAuth. Đăng nhập lại qua CLI chính thức nếu tài khoản hết hạn. Khi bị giới hạn tần suất, chờ trước khi thử lại. Ứng dụng không tự chuyển tài khoản khi hết quota.
+**Vì sao không có quota?** Hồ sơ endpoint không có quota OAuth. Đăng nhập lại qua CLI chính thức nếu tài khoản hết hạn và cập nhật hồ sơ đã lưu. Lịch kiểm tra tạm dừng khi hết hạn cho tới khi hồ sơ thay đổi. Có thể kiểm tra thủ công sau khi đăng nhập lại, nhưng vẫn phải chờ nếu máy chủ giới hạn tần suất.
 
 **Vì sao thiếu thống kê?** Log có thể thiếu số token. Việc gán hồ sơ dựa vào lịch sử chuyển nên phiên trước mốc đầu có thể không rõ tài khoản. Để dựng lại chỉ mục hỏng, thoát hẳn ứng dụng rồi chỉ xóa `%APPDATA%\AISwitching\stats_index.json`.
 

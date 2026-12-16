@@ -109,7 +109,7 @@ pub fn report_with(paths: &AppPaths, creds: &impl Credentials, out: &mut impl Wr
     let providers: [(&str, &Path, &[&str], &dyn Provider); 3] = [
         ("Codex", &paths.codex_home, &["auth.json", "config.toml"], &codex),
         ("Claude", &paths.claude_config, &[".credentials.json", "settings.json"], &claude),
-        ("agy", &paths.gemini_dir, &["antigravity-unified-session", "jetski-standalone-oauth-token", "antigravity-cli/antigravity-oauth-token"], &agy),
+        ("Antigravity", &paths.gemini_dir, &["antigravity-unified-session", "jetski-standalone-oauth-token", "antigravity-cli/antigravity-oauth-token"], &agy),
     ];
 
     for (tool, base, files, provider) in providers {
@@ -117,7 +117,7 @@ pub fn report_with(paths: &AppPaths, creds: &impl Credentials, out: &mut impl Wr
         for file in files {
             writeln!(out, "  {file}: {}", metadata(&base.join(file)))?;
         }
-        if tool == "agy" {
+        if tool == "Antigravity" {
             for target in [agy::UNIFIED.0, agy::PRIMARY.0] {
                 writeln!(out, "  credential {target}: {}", cred_metadata(creds, target))?;
             }

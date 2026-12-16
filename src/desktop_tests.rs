@@ -1,0 +1,365 @@
+use super::*;
+use eframe::App as _;
+
+fn fixture(dir: &Path) -> AppPaths {
+    AppPaths {
+        vault_root: dir.join("vault"),
+        codex_home: dir.join("codex"),
+        claude_config: dir.join("claude"),
+        user_home: dir.to_owned(),
+        gemini_dir: dir.join("gemini"),
+    }
+}
+
+fn claude_fixture(core: &AppCore, workspace: &str, expiry: i64) {
+    std::fs::create_dir_all(&core.claude.config).unwrap();
+    std::fs::write(
+        core.claude.config.join(".credentials.json"),
+        serde_json::to_vec(
+            &serde_json::json!({"claudeAiOauth":{"accessToken":"fixture","expiresAt":expiry}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(core.claude.global().unwrap(),serde_json::to_vec(&serde_json::json!({"oauthAccount":{"emailAddress":"fixture@example.test","accountUuid":"demo","organizationUuid":workspace}})).unwrap()).unwrap();
+}
+
+#[test]
+fn quota_retry_requires_a_renewed_active_claude_login() {
+    let dir = fsutil::TestDir::new();
+    let mut core = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    claude_fixture(&core, "a", 2100000000000);
+    let current = core.claude.capture().unwrap();
+    let id = core.vault.save(&core.claude, None, "Claude", current.clone()).unwrap();
+    assert!(quota_worker::renewed_claude_login(&core, id, &current).is_none());
+    let mut previous = current.clone();
+    if let Snapshot::Claude { credentials, .. } = &mut previous {
+        *credentials = br#"{"claudeAiOauth":{"accessToken":"old","expiresAt":1}}"#.to_vec();
+    }
+    assert!(quota_worker::renewed_claude_login(&core, id, &previous).is_some());
+    core.settings.claude_refresh_mode = ClaudeRefreshMode::Off;
+    assert!(quota_worker::renewed_claude_login(&core, id, &previous).is_none());
+    core.settings.claude_refresh_mode = ClaudeRefreshMode::OfficialOnly;
+    claude_fixture(&core, "b", 2100000000000);
+    assert!(quota_worker::renewed_claude_login(&core, id, &previous).is_none());
+}
+
+#[test]
+fn quick_model_change_only_updates_the_selected_endpoint() {
+    for pid in [ProviderId::Codex, ProviderId::Claude] {
+        let dir = fsutil::TestDir::new();
+        let mut core = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+        let (provider, path): (&dyn Provider, _) = match pid {
+            ProviderId::Codex => (&core.codex, core.codex.0.join("config.toml")),
+            _ => (&core.claude, core.claude.config.join("settings.json")),
+        };
+        let saved = manual_endpoint(pid, "Example", "https://example.test/v1", "fixture-key", "a").unwrap();
+        let vault = &mut core.vault;
+        let id = vault.save_with_active(provider, None, "Demo", saved, false).unwrap();
+        let original = vault.profiles()[0].clone();
+        vault.change_endpoint_model(provider, &original, "b", None).unwrap();
+        assert!(!path.exists());
+        assert!(vault.active(pid).is_none());
+        vault.switch(provider, id).unwrap();
+        let current = vault.profiles()[0].clone();
+        assert_eq!(current.info.model.as_deref(), Some("b"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let extra = if pid == ProviderId::Codex {
+            format!("keep = true\n{raw}")
+        } else {
+            let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            json["keep"] = true.into();
+            json.to_string()
+        };
+        std::fs::write(&path, extra).unwrap();
+        vault.change_endpoint_model(provider, &current, "cx/new", Some(&path)).unwrap();
+        let live = provider.capture().unwrap();
+        assert_eq!(vault.duplicate(provider, &live).unwrap(), Some(id));
+        assert_eq!(providers::profile_info(&live).model.as_deref(), Some("cx/new"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("keep"));
+        assert!(vault.change_endpoint_model(provider, &current, "stale", Some(&path)).is_err());
+        let changed = std::fs::read_to_string(&path).unwrap().replace("cx/new", "external");
+        std::fs::write(&path, &changed).unwrap();
+        let latest = vault.profiles()[0].clone();
+        assert!(vault.change_endpoint_model(provider, &latest, "overwrite", Some(&path)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+}
+
+#[test]
+fn discovery_checks_stability_workspace_and_logout() {
+    let dir = fsutil::TestDir::new();
+    let mut core = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    let pid = ProviderId::Claude;
+    claude_fixture(&core, "a", 2100000000000);
+    core.refresh_provider_status(pid);
+    assert!(core.pending_local(pid));
+    core.settings.detection = settings::Detection::Auto;
+    core.reconcile(pid).unwrap();
+    assert!(core.vault.profiles().is_empty());
+    core.refresh_provider_status(pid);
+    core.reconcile(pid).unwrap();
+    let a = core.displayed_active_id(pid).unwrap();
+    assert_eq!(core.vault.active(pid), Some(a));
+    claude_fixture(&core, "b", 2100000000000);
+    core.refresh_provider_status(pid);
+    core.reconcile(pid).unwrap();
+    assert_eq!(core.displayed_active_id(pid), None);
+    assert_eq!(core.vault.profiles().len(), 1);
+    core.refresh_provider_status(pid);
+    core.reconcile(pid).unwrap();
+    let b = core.displayed_active_id(pid).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(core.vault.profiles().len(), 2);
+    claude_fixture(&core, "b", 2200000000000);
+    for _ in 0..2 {
+        core.refresh_provider_status(pid);
+        core.reconcile(pid).unwrap();
+    }
+    assert_eq!(core.vault.snapshot(b).unwrap(), core.claude.capture().unwrap());
+    let saved = core.vault.snapshot(b).unwrap();
+    claude_fixture(&core, "b", 2000000000000);
+    for _ in 0..2 {
+        core.refresh_provider_status(pid);
+        core.reconcile(pid).unwrap();
+    }
+    assert_eq!(core.vault.snapshot(b).unwrap(), saved);
+    std::fs::remove_file(core.claude.config.join(".credentials.json")).unwrap();
+    core.refresh_provider_status(pid);
+    assert_eq!(core.displayed_active_id(pid), None);
+    assert_eq!(core.vault.profiles().len(), 2);
+    core.switch_profile(pid, a).unwrap();
+    assert_eq!(core.displayed_active_id(pid), Some(a));
+}
+
+#[test]
+fn unreadable_index_is_not_replaced_by_auto_import() {
+    let dir = fsutil::TestDir::new();
+    let paths = fixture(&dir.0);
+    std::fs::create_dir_all(&paths.vault_root).unwrap();
+    let index = paths.vault_root.join("profiles.json");
+    std::fs::write(&index, b"truncated").unwrap();
+    let mut c =
+        AppCore::new(paths, Ok(AppSettings { detection: settings::Detection::Auto, ..Default::default() }));
+    claude_fixture(&c, "a", 2100000000000);
+    c.refresh_provider_status(ProviderId::Claude);
+    c.refresh_provider_status(ProviderId::Claude);
+    assert!(c.reconcile(ProviderId::Claude).is_err());
+    assert_eq!(std::fs::read(&index).unwrap(), b"truncated");
+}
+
+#[test]
+fn overview_probes_the_active_endpoint_without_sending_its_key() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), fixture(&dir.0),
+        MIN_WINDOW_SIZE, Ok(Default::default()));
+    {
+        let mut c = app.core.lock().unwrap();
+        let AppCore { vault, codex, .. } = &mut *c;
+        let snapshot = manual_endpoint(ProviderId::Codex, "local", &base, "private-key", "test-model").unwrap();
+        let id = vault.save_with_active(codex, None, "local", snapshot, false).unwrap();
+        vault.switch(codex, id).unwrap();
+        c.refresh_provider_status(ProviderId::Codex);
+        assert_eq!(c.displayed_active_id(ProviderId::Codex), Some(id));
+    }
+    let render = |app: &mut App| {
+        let out = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1600.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.overview(ui, ctx));
+        });
+        out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()), _ => None
+        }).collect::<Vec<_>>().join("\n")
+    };
+    app.stats.privacy = true;
+    app.core.lock().unwrap().settings.privacy = true;
+    assert!(!render(&mut app).contains(&base));
+    assert!(app.endpoint_live.is_empty());
+    app.stats.privacy = false;
+    app.core.lock().unwrap().settings.privacy = false;
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let headers = BufReader::new(&stream).lines().map(Result::unwrap)
+            .take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n").to_lowercase();
+        assert!(headers.starts_with("get /v1/models "));
+        assert!(!headers.contains("authorization") && !headers.contains("private-key"));
+        write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    let mut text = render(&mut app);
+    assert!(text.contains(&base) && text.contains("test-model"));
+    for _ in 0..100 {
+        if text.contains("HTTP 401") { break; }
+        std::thread::sleep(Duration::from_millis(15));
+        text = render(&mut app);
+    }
+    assert!(text.contains("HTTP 401") && text.contains(t("ep.auth_live")));
+    worker.join().unwrap();
+}
+
+#[test]
+fn vault_actions_present_in_both_privacy_modes() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), fixture(&dir.0),
+        MIN_WINDOW_SIZE, Ok(Default::default()));
+    for privacy in [false, true] {
+        app.core.lock().unwrap().settings.privacy = privacy;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 6000.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.render_settings_panel(ui));
+        });
+        let shown = |key: &'static str| out.shapes.iter().any(|s|
+            matches!(&s.shape, egui::Shape::Text(label) if label.galley.text() == t(key)));
+        assert!(shown("ui.export_action") && shown("ui.import_action"));
+        assert_eq!(shown("ui.vault_private"), privacy);
+    }
+}
+
+#[test]
+fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0),
+        MIN_WINDOW_SIZE,
+        Ok(Default::default()),
+    );
+    let pid = ProviderId::Claude;
+    {
+        let mut c = app.core.lock().unwrap();
+        claude_fixture(&c, "demo", 2100000000000);
+        c.settings.detection = settings::Detection::Auto;
+        for _ in 0..2 {
+            c.refresh_provider_status(pid);
+            c.reconcile(pid).unwrap();
+        }
+        let id = c.displayed_active_id(pid).unwrap();
+        c.record_quota(
+            pid,
+            id,
+            QuotaReport::now(QuotaState::Ok {
+                plan: None,
+                limit_reached: false,
+                windows: vec![QuotaWindow {
+                    label: "5h".into(),
+                    remaining_percent: 65.,
+                    reset_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                    disabled: false,
+                }],
+            }),
+        );
+        c.running_procs.insert(pid, vec!["claude.exe".into()]);
+        app.desk.detail = Some(id);
+    }
+    {
+        let mut c = app.core.lock().unwrap();
+        assert!(!c.tray_model().warning);
+        c.settings.tray_alert_icon = true;
+        c.attention_count = 1;
+        assert!(c.tray_model().warning);
+        c.attention_count = 0;
+        assert!(!c.tray_model().warning);
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    for privacy in [false, true] {
+        {
+            let mut c = app.core.lock().unwrap();
+            c.settings.privacy = privacy;
+            c.settings.theme = if privacy { settings::Theme::Light } else { settings::Theme::Dark };
+        }
+        for page in [
+            ActivePage::Overview,
+            ActivePage::Provider(pid),
+            ActivePage::Settings,
+            ActivePage::Sessions,
+            ActivePage::Stats,
+        ] {
+            app.go(page);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_WINDOW_SIZE.into())),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+                let sidebar_activity = out.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.pos.x < 212.
+                        && text.galley.text().ends_with(t("desk.activity"))
+                ));
+                assert_eq!(sidebar_activity, !privacy);
+                texts = out
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| match s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            assert!(texts.iter().any(|s| s == "AISwitching"));
+            assert!(!texts.iter().any(|s| s.contains("claude.exe")));
+            if privacy {
+                assert!(!texts.iter().any(|s| s.contains("fixture@example.test")));
+            } else if page == ActivePage::Provider(pid) {
+                assert!(texts.iter().any(|s| s.contains("fixture@example.test")));
+            }
+        }
+    }
+}
+#[test]
+fn automatic_switch_rechecks_external_logins_and_terminal_ownership() {
+    let dir = fsutil::TestDir::new();
+    let mut c = AppCore::new(
+        fixture(&dir.0),
+        Ok(AppSettings { detection: settings::Detection::Auto, ..Default::default() }),
+    );
+    let pid = ProviderId::Claude;
+    let mut ids = Vec::new();
+    for (org, remaining_percent) in [("standby", 80.), ("work", 5.)] {
+        claude_fixture(&c, org, 2100000000000);
+        for _ in 0..2 {
+            c.refresh_provider_status(pid);
+            c.reconcile(pid).unwrap();
+        }
+        let id = c.displayed_active_id(pid).unwrap();
+        ids.push(id);
+        c.quotas.record(
+            pid,
+            id,
+            QuotaReport::now(QuotaState::Ok {
+                plan: None,
+                limit_reached: false,
+                windows: vec![QuotaWindow {
+                    label: "5h".into(),
+                    remaining_percent,
+                    reset_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                    disabled: false,
+                }],
+            }),
+        );
+    }
+    c.settings.quota_policy.mode = scheduler::SwitchMode::Automatic;
+    c.scheduler.pending.insert(pid);
+    assert!(quota_worker::take_action(&mut c).is_none());
+    c.settings.quota_policy.allowed.extend(ids);
+    c.scheduler.pending.insert(pid);
+    let (_, suggestion, automatic) = quota_worker::take_action(&mut c).unwrap();
+    assert!(automatic);
+    c.terminals.insert(suggestion.to);
+    assert!(!quota_worker::eligible_auto(&c, pid, suggestion.from, suggestion.to));
+    c.terminals.clear();
+    assert!(quota_worker::eligible_auto(&c, pid, suggestion.from, suggestion.to));
+    claude_fixture(&c, "outside", 2100000000000);
+    assert!(!quota_worker::eligible_auto(&c, pid, suggestion.from, suggestion.to));
+    assert_eq!(c.vault.active(pid), Some(suggestion.from));
+}

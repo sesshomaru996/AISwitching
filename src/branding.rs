@@ -11,7 +11,6 @@ const APP_ID: windows_sys::core::PCWSTR = windows_sys::w!("AISwitching.App");
 pub const PRIMARY: Color32 = Color32::from_rgb(79, 70, 229);
 pub const VIOLET: Color32 = Color32::from_rgb(139, 92, 246);
 pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
-pub const SELECTED: Color32 = Color32::from_rgb(42, 35, 70);
 
 pub fn init_taskbar() {
     unsafe { SetCurrentProcessExplicitAppUserModelID(APP_ID) };
@@ -49,7 +48,10 @@ pub fn sidebar_logo(ctx: &egui::Context) -> egui::TextureHandle {
     ctx.load_texture("AISwitching", image, egui::TextureOptions::LINEAR)
 }
 
-pub fn tray_png(px: i32) -> &'static [u8] {
+pub fn tray_png(px: i32, warning: bool) -> &'static [u8] {
+    if warning {
+        return png!("alert");
+    }
     match px {
         ..=16 => png!(16),
         ..=24 => png!(24),
@@ -84,7 +86,7 @@ mod tests {
     fn png_dimensions_and_rgba() {
         for (size, bytes) in [
             (16, png!(16)), (24, png!(24)), (32, png!(32)), (48, png!(48)),
-            (64, png!(64)), (128, png!(128)), (256, png!(256)), (2048, png!("master")),
+            (64, png!(64)), (64, png!("alert")), (128, png!(128)), (256, png!(256)), (2048, png!("master")),
         ] {
             let icon = decode(bytes);
             assert_eq!((icon.width, icon.height), (size, size));
@@ -98,7 +100,7 @@ mod tests {
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(sidebar_logo(&egui::Context::default()).size(), [64, 64]);
         for (px, size) in [(16, 16), (20, 24), (24, 24), (32, 32), (40, 48), (64, 64)] {
-            let icon = decode(tray_png(px));
+            let icon = decode(tray_png(px, false));
             assert_eq!((icon.width, icon.height), (size, size));
         }
     }

@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod history;
 pub mod agy;
 pub mod claude;
 pub mod claude_refresh;
@@ -39,18 +40,35 @@ pub enum QuotaState {
 pub struct QuotaReport {
     pub state: QuotaState,
     pub fetched_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<DateTime<Utc>>,
 }
 
 impl QuotaReport {
+    pub fn pause_until(&self) -> DateTime<Utc> {
+        let fallback = self.fetched_at.checked_add_signed(
+            chrono::Duration::seconds(crate::scheduler::RATE_LIMIT_PAUSE_SECS)
+        ).unwrap_or(DateTime::<Utc>::MAX_UTC);
+        self.retry_after.map_or(fallback, |at| at.max(fallback))
+    }
+
     pub fn now(state: QuotaState) -> Self {
         Self {
             state,
             fetched_at: Utc::now(),
+            retry_after: None,
         }
     }
 }
 
-fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+fn retry_after(header: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Ok(seconds) = header.trim().parse::<u64>() {
+        return now.checked_add_signed(chrono::Duration::try_seconds(seconds.try_into().ok()?)?);
+    }
+    DateTime::parse_from_rfc2822(header.trim()).ok().map(|at| at.with_timezone(&Utc))
+}
+
+pub(crate) fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -65,10 +83,11 @@ pub(crate) fn http_agent() -> ureq::Agent {
 }
 
 pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool, usage: impl FnOnce() -> QuotaState) -> QuotaReport {
+    let mut retry_after = None;
     let state = match snapshot {
         Snapshot::Endpoint { .. } => QuotaState::Message(crate::i18n::t("quota.mod.na").into()),
-        Snapshot::Codex(bytes) => codex::fetch(bytes),
-        Snapshot::Claude { credentials, .. } => claude::fetch(credentials),
+        Snapshot::Codex(bytes) => codex::fetch(bytes, &mut retry_after),
+        Snapshot::Claude { credentials, .. } => claude::fetch(credentials, &mut retry_after),
         Snapshot::Agy { .. } => {
             if is_live_agy {
                 usage()
@@ -77,7 +96,7 @@ pub fn fetch_for_snapshot(snapshot: &Snapshot, is_live_agy: bool, usage: impl Fn
             }
         }
     };
-    QuotaReport::now(state)
+    QuotaReport { retry_after, ..QuotaReport::now(state) }
 }
 
 pub fn is_snapshot_oauth(snapshot: &Snapshot) -> bool {
@@ -141,6 +160,15 @@ mod endpoint_tests {
 mod tests {
     use super::*;
     use crate::providers::ProviderId;
+
+    #[test]
+    fn retry_header_supports_seconds_http_dates_and_invalid_values() {
+        let now = DateTime::from_timestamp(0, 0).unwrap();
+        assert_eq!(retry_after("3600", now), Some(now + chrono::Duration::hours(1)));
+        assert_eq!(retry_after("Thu, 01 Jan 1970 01:00:00 GMT", now), retry_after("3600", now));
+        assert_eq!(retry_after("18446744073709551615", now), None);
+        assert_eq!(retry_after("-1", now), None);
+    }
 
     #[test]
     fn recognizes_cached_windows_in_either_language() {

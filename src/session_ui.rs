@@ -1,0 +1,1332 @@
+use super::*;
+use crate::sessions::format_token_count;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, os::windows::process::CommandExt};
+
+type Key = (ProviderId, String);
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Note {
+    pinned: bool,
+    favorite: bool,
+    archived: bool,
+    alias: String,
+    tags: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Notes(HashMap<ProviderId, HashMap<String, Note>>);
+
+impl Notes {
+    fn get(&self, s: &SessionSummary) -> Option<&Note> {
+        self.0.get(&s.tool)?.get(s.scoped_id().as_ref())
+    }
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        Ok(match fsutil::read(path)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Self::default(),
+        })
+    }
+    fn save(&mut self, path: &Path, s: &SessionSummary, note: Note) -> anyhow::Result<()> {
+        let notes = self.0.entry(s.tool).or_default();
+        let old = notes.remove(s.scoped_id().as_ref());
+        if note != Note::default() {
+            notes.insert(s.scoped_id().into_owned(), note);
+        }
+        let result = serde_json::to_vec(self)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| fsutil::atomic_write(path, &bytes));
+        if result.is_err() {
+            let notes = self.0.entry(s.tool).or_default();
+            notes.remove(s.scoped_id().as_ref());
+            if let Some(old) = old {
+                notes.insert(s.scoped_id().into_owned(), old);
+            }
+        }
+        result
+    }
+}
+
+#[derive(Default, PartialEq, Copy, Clone)]
+enum View {
+    #[default]
+    All,
+    Live,
+    Projects,
+    History,
+    Favorites,
+    Archive,
+}
+#[derive(Default)]
+struct Filters {
+    view: View,
+    project: Option<String>,
+    profile: Option<Uuid>,
+    model: Option<String>,
+    period: usize,
+    paths: Option<HashSet<PathBuf>>,
+}
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    notes: Option<Notes>,
+    filters: Filters,
+    draft: Option<(Key, Note)>,
+    checked: HashSet<Key>,
+    preview: Option<Vec<SessionSummary>>,
+    resume: Option<Key>,
+    tab: usize,
+    search: String,
+    errors_only: bool,
+    page: usize,
+    previous: Option<Key>,
+    reveal_selected: Option<Key>,
+}
+
+fn is_key(s: &SessionSummary, key: &Key) -> bool {
+    s.tool == key.0 && s.scoped_id() == key.1
+}
+
+fn age_bucket(s: &SessionSummary, today: chrono::NaiveDate) -> usize {
+    match s
+        .last_activity
+        .map(|ts| (today - ts.with_timezone(&Local).date_naive()).num_days())
+    {
+        Some(..=0) => 1,
+        Some(1) => 2,
+        Some(2..=6) => 3,
+        Some(7..=29) => 4,
+        _ => 5,
+    }
+}
+
+fn group_labels() -> [&'static str; 6] {
+    [
+        t("sx.history"),
+        t("stats.today"),
+        t("sx.yesterday"),
+        t("sx.week"),
+        t("sx.month"),
+        t("sx.older"),
+    ]
+}
+
+fn project_text(s: &SessionSummary) -> &str {
+    s.project_dir
+        .as_deref()
+        .and_then(|dir| Path::new(dir).file_name()?.to_str())
+        .or(s.project_dir.as_deref())
+        .unwrap_or(t("ui.unknown_folder"))
+}
+
+fn title<'a>(s: &'a SessionSummary, note: Option<&'a Note>) -> &'a str {
+    note.map(|n| n.alias.trim())
+        .filter(|alias| !alias.is_empty())
+        .unwrap_or(&s.title)
+}
+
+fn status(ui: &mut egui::Ui, s: &SessionSummary) {
+    let (bg, fg) = if s.activity.attention() {
+        (Color32::from_rgb(77, 40, 26), Color32::from_rgb(255, 194, 150))
+    } else {
+        match s.status {
+            SessionStatus::Running => (Color32::from_rgb(28, 68, 48), Color32::from_rgb(125, 232, 170)),
+            SessionStatus::Idle => (Color32::from_rgb(66, 56, 26), Color32::from_rgb(245, 205, 100)),
+            SessionStatus::Finished => (Color32::from_rgb(38, 43, 54), Color32::from_rgb(190, 201, 221)),
+        }
+    };
+    badge(ui, s.activity.label(s.status), bg, fg);
+}
+
+impl App {
+    fn reset_sessions(&mut self) {
+        self.session_workspace.filters = Filters::default();
+        self.session_workspace.reveal_selected = None;
+        self.session_workspace.checked.clear();
+        self.session_workspace.preview = None;
+        self.session_workspace.resume = None;
+        self.session_query.clear();
+        self.session_tool_filter = None;
+        self.session_status_filter = None;
+    }
+
+    pub(super) fn open_sessions(
+        &mut self,
+        tool: Option<ProviderId>,
+        profile: Option<Uuid>,
+        project: Option<String>,
+    ) {
+        self.reset_sessions();
+        self.session_tool_filter = tool;
+        self.session_workspace.filters.profile = profile;
+        self.session_workspace.filters.project = project;
+        self.go(ActivePage::Sessions);
+    }
+
+    pub(super) fn open_session(&mut self, key: Key) {
+        self.open_sessions(None, None, None);
+        self.session_workspace.reveal_selected = Some(key.clone());
+        if self.session_workspace.notes.is_none() {
+            let path = self
+                .core
+                .lock()
+                .unwrap()
+                .vault_root
+                .join("session_workspace.json");
+            self.session_workspace.notes = Notes::load(&path).ok();
+        }
+        if self
+            .session_workspace
+            .notes
+            .as_ref()
+            .and_then(|notes| notes.0.get(&key.0)?.get(&key.1))
+            .is_some_and(|n| n.archived)
+        {
+            self.session_workspace.filters.view = View::Archive;
+        }
+        let _ = self.sessions_tx.send(SessionWorkerCmd::Select(Some(key)));
+    }
+
+    pub(super) fn open_session_paths(&mut self, paths: HashSet<PathBuf>) {
+        self.open_sessions(None, None, None);
+        let selected = {
+            let state = self.sessions_state.lock().unwrap();
+            state
+                .sessions
+                .iter()
+                .find(|s| s.log_path.as_ref().is_some_and(|p| paths.contains(p)))
+                .map(SessionSummary::key)
+        };
+        self.session_workspace.filters.paths = Some(paths);
+        if let Some(key) = selected {
+            self.session_workspace.reveal_selected = Some(key.clone());
+            let _ = self.sessions_tx.send(SessionWorkerCmd::Select(Some(key)));
+        }
+    }
+
+    pub(super) fn render_notification_options(&self, ui: &mut egui::Ui, settings: &mut AppSettings) {
+        let prefs = &mut settings.session_alerts;
+        ui.add_enabled_ui(settings.session_notifications_enabled, |ui| {
+            ui.collapsing(t("sx.notify"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut prefs.completed, t("sessions.complete"));
+                    ui.checkbox(&mut prefs.stalled, t("sx.inactive"));
+                    ui.checkbox(&mut prefs.errors, t("sx.error"));
+                    ui.checkbox(&mut prefs.waiting, t("sx.waiting"));
+                });
+                ui.checkbox(&mut prefs.background_only, t("sx.background"));
+                ui.checkbox(&mut prefs.hide_titles, t("sx.hide"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("sx.minutes"));
+                    ui.add(egui::DragValue::new(&mut prefs.min_minutes).range(0..=1440));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("sx.quiet"));
+                    ui.add(
+                        egui::DragValue::new(&mut prefs.quiet_start)
+                            .range(0..=23)
+                            .suffix(":00"),
+                    );
+                    ui.label("–");
+                    ui.add(
+                        egui::DragValue::new(&mut prefs.quiet_end)
+                            .range(0..=23)
+                            .suffix(":00"),
+                    );
+                });
+            });
+        });
+    }
+
+    pub(super) fn render_sessions_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (all, selected, events, truncated, last, error, running, idle, total) = {
+            let st = self.sessions_state.lock().unwrap();
+            (
+                st.sessions.clone(),
+                st.selected_key.clone(),
+                st.selected_events.clone(),
+                st.selected_truncated,
+                st.last_refreshed,
+                st.event_error.clone(),
+                st.stats.running_sessions,
+                st.stats.idle_sessions,
+                st.stats.total_tokens.effective_total(),
+            )
+        };
+        let (private, path) = {
+            let core = self.core.lock().unwrap();
+            (
+                core.settings.privacy,
+                core.vault_root.join("session_workspace.json"),
+            )
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(t("ui.session_title"));
+            ui.strong(tr!("ui.running_sessions", count = running));
+            ui.label(tr!("ui.idle_sessions", count = idle));
+            ui.label(tr!("ui.total_sessions", count = all.len()));
+            ui.small(tr!("ui.tokens_total", count = format_token_count(total)))
+                .on_hover_text(t("sx.sampled"));
+            if ui.button(t("ui.refresh_now")).clicked() {
+                let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
+            }
+            ui.small(
+                last.map(format_local_short)
+                    .unwrap_or_else(|| t("ui.scanning").into()),
+            )
+            .on_hover_text(t("sx.inferred"));
+        });
+        let ws = &mut self.session_workspace;
+        if ws.notes.is_none() {
+            ws.notes = Notes::load(&path).ok();
+        }
+        let empty = Notes::default();
+        if ws.notes.is_none() {
+            ui.colored_label(ui.visuals().error_fg_color, t("sx.notes_error"));
+        }
+        let notes = ws.notes.as_ref().unwrap_or(&empty);
+        if private {
+            self.session_query.clear();
+            ws.preview = None;
+            ws.resume = None;
+            ws.draft = None;
+            ws.checked.clear();
+            ws.search.clear();
+            if ws.filters.view == View::Projects {
+                ws.filters.view = View::All;
+            }
+        }
+        let today = Local::now().date_naive();
+        let f = &mut ws.filters;
+        let mut clear = false;
+        ui.horizontal_wrapped(|ui| {
+            for (view, label) in [
+                (View::All, t("sx.all")),
+                (View::Live, t("sx.live")),
+                (View::Projects, t("sx.projects")),
+                (View::History, t("sx.history")),
+                (View::Favorites, t("sx.favorites")),
+                (View::Archive, t("sx.archive")),
+            ] {
+                if private && view == View::Projects {
+                    continue;
+                }
+                if ui.selectable_value(&mut f.view, view, label).changed() {
+                    f.project = None;
+                    f.period = 0;
+                }
+            }
+            if let Some(paths) = &f.paths {
+                ui.strong(t("sx.from_stats"));
+                if all
+                    .iter()
+                    .filter(|s| s.log_path.as_ref().is_some_and(|p| paths.contains(p)))
+                    .count()
+                    < paths.len()
+                {
+                    ui.small(t("sx.missing"));
+                }
+            }
+            if (f.view != View::Projects || f.project.is_some())
+                && !ws.checked.is_empty()
+                && ui
+                    .button(format!("{} ({})", t("sx.preview"), ws.checked.len()))
+                    .clicked()
+            {
+                ws.preview = Some(
+                    all.iter()
+                        .filter(|s| ws.checked.contains(&s.key()))
+                        .cloned()
+                        .collect(),
+                );
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if !private {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.session_query)
+                        .desired_width(150.)
+                        .hint_text(t("ui.search_sessions")),
+                );
+            }
+            egui::ComboBox::from_id_salt("sx.tool")
+                .width(95.)
+                .selected_text(
+                    self.session_tool_filter
+                        .map(|p| p.display_name())
+                        .unwrap_or(t("ui.all_tools")),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.session_tool_filter, None, t("ui.all_tools"));
+                    for p in ALL_PROVIDERS {
+                        ui.selectable_value(&mut self.session_tool_filter, Some(p), p.display_name());
+                    }
+                });
+            egui::ComboBox::from_id_salt("sx.status")
+                .width(78.)
+                .selected_text(
+                    self.session_status_filter
+                        .map(|st| st.label())
+                        .unwrap_or(t("ui.all_statuses")),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.session_status_filter, None, t("ui.all_statuses"));
+                    for st in [
+                        SessionStatus::Running,
+                        SessionStatus::Idle,
+                        SessionStatus::Finished,
+                    ] {
+                        ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
+                    }
+                });
+            if !private {
+                let account = f.profile.and_then(|id| {
+                    all.iter()
+                        .find(|s| s.profile_id == Some(id))?
+                        .account_label
+                        .as_deref()
+                });
+                egui::ComboBox::from_id_salt("sx.profile")
+                    .width(90.)
+                    .selected_text(account.unwrap_or(t("stats.profile")))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.profile, None, t("stats.profile"));
+                        let profiles: BTreeMap<_, _> = all
+                            .iter()
+                            .filter_map(|s| Some((s.profile_id?, s.account_label.as_deref()?)))
+                            .collect();
+                        for (id, name) in profiles {
+                            ui.selectable_value(
+                                &mut f.profile,
+                                Some(id),
+                                format!("{} · {}", name, &id.to_string()[..8]),
+                            );
+                        }
+                    });
+            }
+            if !private {
+                egui::ComboBox::from_id_salt("sx.model")
+                    .width(90.)
+                    .selected_text(f.model.as_deref().unwrap_or(t("stats.model")))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.model, None, t("stats.model"));
+                        for model in all
+                            .iter()
+                            .filter_map(|s| s.model.as_ref())
+                            .collect::<std::collections::BTreeSet<_>>()
+                        {
+                            ui.selectable_value(&mut f.model, Some(model.clone()), model);
+                        }
+                    });
+            }
+            if f.view == View::History {
+                let names = group_labels();
+                egui::ComboBox::from_id_salt("sx.period")
+                    .selected_text(names[f.period])
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in names.iter().enumerate() {
+                            ui.selectable_value(&mut f.period, idx, *name);
+                        }
+                    });
+            }
+            clear = ui.button(t("ui.clear_filters")).clicked();
+        });
+        if clear {
+            self.reset_sessions();
+            return;
+        }
+        let mut filtered = sessions::filter_sessions(
+            &all,
+            &self.session_query,
+            self.session_tool_filter,
+            self.session_status_filter,
+            |s, q| {
+                notes
+                    .get(s)
+                    .is_some_and(|n| n.alias.to_lowercase().contains(q) || n.tags.to_lowercase().contains(q))
+            },
+        );
+        filtered.retain(|s| {
+            let note = notes.get(s);
+            (f.paths.is_some() && f.view == View::All
+                || note.is_some_and(|n| n.archived) == (f.view == View::Archive))
+                && (f.view != View::Live
+                    || s.status != SessionStatus::Finished
+                    || (s.activity.attention()
+                        && s.last_activity
+                            .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= sessions::IDLE_WINDOW_SECS)))
+                && (f.view != View::Favorites || note.is_some_and(|n| n.favorite))
+                && (f.profile.is_none() || f.profile == s.profile_id)
+                && (f.model.is_none() || f.model == s.model)
+                && (f.period == 0 || f.period == age_bucket(s, today))
+                && f.paths
+                    .as_ref()
+                    .is_none_or(|paths| s.log_path.as_ref().is_some_and(|p| paths.contains(p)))
+        });
+        if f.view == View::Projects && f.project.is_none() {
+            let mut projects: BTreeMap<&str, (usize, usize, u64)> = BTreeMap::new();
+            for s in &filtered {
+                let group = projects
+                    .entry(s.project_dir.as_deref().unwrap_or(""))
+                    .or_default();
+                group.0 += 1;
+                group.1 += usize::from(s.status == SessionStatus::Running);
+                group.2 = group.2.saturating_add(s.tokens.effective_total());
+            }
+            if projects.is_empty() {
+                ui.label(t("ui.no_sessions"));
+            }
+            for (p, (count, running, tokens)) in projects {
+                let name = if p.is_empty() { t("ui.unknown_folder") } else { p };
+                let label = format!(
+                    "{} · {} · {}",
+                    tr!("ui.total_sessions", count = count),
+                    tr!("ui.running_sessions", count = running),
+                    tr!("ui.tokens_total", count = format_token_count(tokens))
+                );
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 52.],
+                        egui::Button::new(format!("{}\n{label}", sessions::truncate_text(name, 85))).wrap(),
+                    )
+                    .clicked()
+                {
+                    f.project = Some(p.into());
+                }
+            }
+            return;
+        }
+        if let Some(project) = &f.project {
+            filtered.retain(|s| s.project_dir.as_deref().unwrap_or("") == project);
+            if !private
+                && ui
+                    .button(format!(
+                        "{} ×",
+                        if project.is_empty() {
+                            t("ui.unknown_folder")
+                        } else {
+                            project
+                        }
+                    ))
+                    .clicked()
+            {
+                f.project = None;
+            }
+        }
+        if f.view == View::History {
+            filtered.sort_by_key(|s| std::cmp::Reverse(s.last_activity));
+        } else {
+            filtered.sort_by_key(|s| (!notes.get(s).is_some_and(|n| n.pinned), !s.activity.attention()));
+        }
+        if selected != ws.previous {
+            ws.previous = selected.clone();
+            ws.search.clear();
+            ws.errors_only = false;
+            ws.page = 0;
+            ws.draft = None;
+            ws.resume = None;
+        }
+        let detail = selected
+            .as_ref()
+            .and_then(|key| filtered.iter().copied().find(|s| is_key(s, key)));
+        let height = ui.available_height().max(280.);
+        let left = (ui.available_width() * 0.41).min(355.);
+        let mut select = None;
+        ui.separator();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left, height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    if filtered.is_empty() {
+                        ui.label(t("ui.no_sessions"));
+                        return;
+                    }
+                    let ws = &mut self.session_workspace;
+                    let notes = ws.notes.as_ref().unwrap_or(&empty);
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt(("sx.list", ws.filters.view as u8))
+                        .max_height(height)
+                        .auto_shrink([false, false]);
+                    if let Some(index) = ws
+                        .reveal_selected
+                        .as_ref()
+                        .and_then(|key| filtered.iter().position(|s| is_key(s, key)))
+                    {
+                        scroll =
+                            scroll.vertical_scroll_offset(index as f32 * (80. + ui.spacing().item_spacing.y));
+                        ws.reveal_selected = None;
+                    }
+                    scroll.show_rows(ui, 80., filtered.len(), |ui, range| {
+                        for i in range {
+                            let s = filtered[i];
+                            let key = s.key();
+                            let mut checked = ws.checked.contains(&key);
+                            let note = notes.get(s);
+                            let active = selected.as_ref() == Some(&key);
+                            let label = if private { t("ui.sessions") } else { title(s, note) };
+                            let prefix = if note.is_some_and(|n| n.pinned) {
+                                "↑ "
+                            } else if note.is_some_and(|n| n.favorite) {
+                                "★ "
+                            } else {
+                                ""
+                            };
+                            let when = if ws.filters.view == View::History {
+                                group_labels()[age_bucket(s, today)].into()
+                            } else {
+                                s.last_activity.map(format_local_short).unwrap_or_default()
+                            };
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 80.),
+                                egui::Sense::hover(),
+                            );
+                            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(&key));
+                            row.set_clip_rect(row.clip_rect().intersect(rect));
+                            row.horizontal_centered(|ui| {
+                                if !private
+                                    && ui
+                                        .checkbox(&mut checked, "")
+                                        .on_hover_text(t("sx.batch"))
+                                        .changed()
+                                {
+                                    if checked {
+                                        ws.checked.insert(key.clone());
+                                    } else {
+                                        ws.checked.remove(&key);
+                                    }
+                                }
+                                let subtitle = if private {
+                                    when
+                                } else {
+                                    format!(
+                                        "{} · {} · {}",
+                                        project_text(s),
+                                        when,
+                                        note.map(|n| n.tags.as_str()).unwrap_or("")
+                                    )
+                                };
+                                let mut info = String::new();
+                                if s.tokens.effective_total() > 0 {
+                                    info = format!(" · {}", format_token_count(s.tokens.effective_total()));
+                                }
+                                let heading = format!(
+                                    "{} · {}{}",
+                                    s.tool.display_name(),
+                                    s.activity.label(s.status),
+                                    info
+                                );
+                                let title = format!("{prefix}{}", label.replace(['\r', '\n'], " "));
+                                let (card, response) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 78.),
+                                    egui::Sense::click(),
+                                );
+                                let visuals = ui.style().interact_selectable(&response, active);
+                                ui.painter().rect_filled(card, 7., visuals.weak_bg_fill);
+                                ui.painter().rect_stroke(
+                                    card,
+                                    7.,
+                                    visuals.bg_stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                let mut inner = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(card.shrink2(egui::vec2(9., 10.)))
+                                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                );
+                                inner.spacing_mut().item_spacing.y = 3.;
+                                let mut line = RichText::new(&heading).small();
+                                if s.activity.attention() {
+                                    line = line.strong().color(inner.visuals().warn_fg_color);
+                                } else if s.status == SessionStatus::Running {
+                                    line = line.strong().color(inner.visuals().hyperlink_color);
+                                }
+                                for text in [
+                                    line,
+                                    RichText::new(&title).strong(),
+                                    RichText::new(&subtitle).small(),
+                                ] {
+                                    inner.add(
+                                        egui::Label::new(text)
+                                            .truncate()
+                                            .selectable(false)
+                                            .sense(egui::Sense::hover()),
+                                    );
+                                }
+                                if response.clicked() {
+                                    select = Some(key);
+                                }
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        active,
+                                        &title,
+                                    )
+                                });
+                                response.on_hover_text(format!("{heading}\n{title}\n{subtitle}"));
+                            });
+                        }
+                    });
+                },
+            );
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    let Some(s) = detail else {
+                        ui.label(t("ui.select_session"));
+                        ui.small(t("sx.inferred"));
+                        return;
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(s.tool.display_name());
+                        status(ui, s);
+                        if !private && let Some(model) = &s.model {
+                            ui.small(model);
+                        }
+                    });
+                    if private {
+                        ui.label(t("sx.private"));
+                        egui::ScrollArea::vertical()
+                            .id_salt("sx.private")
+                            .show(ui, |ui| self.session_usage(ui, s, &events));
+                        return;
+                    }
+                    let note = self.session_workspace.notes.as_ref().and_then(|n| n.get(s));
+                    ui.add(egui::Label::new(RichText::new(title(s, note)).strong()).truncate())
+                        .on_hover_text(title(s, note));
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, name) in [
+                            t("sx.conversation"),
+                            t("sx.timeline"),
+                            t("sx.usage"),
+                            t("sx.details"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            ui.selectable_value(&mut self.session_workspace.tab, idx, name);
+                        }
+                        if let Some(p) = s.log_path.as_deref() {
+                            if ui.button(t("main.stats")).clicked() {
+                                self.stats.filter_session(p);
+                                self.go(ActivePage::Stats);
+                            }
+                        }
+                    });
+                    if s.partial_only {
+                        ui.small(t("ui.agy_transcript"));
+                    }
+                    if truncated {
+                        ui.small(t("ui.large_log"));
+                    }
+                    if let Some(err) = error {
+                        ui.colored_label(ui.visuals().error_fg_color, tr!("ui.log_error", err = err));
+                    }
+                    if self.session_workspace.tab < 2 {
+                        self.session_conversation(ui, s, &events);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("sx.info", s.key(), self.session_workspace.tab))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.session_workspace.tab == 2 {
+                                    self.session_usage(ui, s, &events);
+                                } else {
+                                    self.session_details(ui, s, &path);
+                                }
+                            });
+                    }
+                },
+            );
+        });
+        if let Some(key) = select {
+            let _ = self.sessions_tx.send(SessionWorkerCmd::Select(Some(key)));
+        }
+        if !private {
+            self.export_preview(ctx);
+        }
+    }
+
+    fn session_usage(&self, ui: &mut egui::Ui, s: &SessionSummary, events: &[SessionEvent]) {
+        let tokens = s.tokens;
+        let total = tokens.effective_total();
+        ui.heading(format!(
+            "{} · {}",
+            t("sessions.tokens"),
+            if total == 0 {
+                t("stats.unknown").into()
+            } else {
+                format_token_count(total)
+            }
+        ));
+        if s.file_size > sessions::SUMMARY_HEAD_BYTES as u64 + sessions::SUMMARY_TAIL_BYTES {
+            ui.small(t("sx.sampled"));
+        }
+        let counts = [
+            (t("stats.input"), tokens.input_tokens),
+            (t("stats.output"), tokens.output_tokens),
+            (t("stats.cache_read"), tokens.cache_read_tokens),
+            (t("stats.cache_write"), tokens.cache_write_tokens),
+        ];
+        let max = counts.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
+        for (name, n) in counts {
+            ui.label(format!("{name} · {n}"));
+            ui.add(egui::ProgressBar::new(n as f32 / max as f32).desired_height(7.));
+        }
+        ui.small(t("sx.overlap"));
+        if let (Some(start), Some(end)) = (s.started, s.last_activity) {
+            let seconds = (end - start).num_seconds().max(0);
+            ui.label(format!(
+                "{} · {}:{:02}:{:02}",
+                t("sx.elapsed"),
+                seconds / 3600,
+                (seconds / 60) % 60,
+                seconds % 60
+            ));
+        }
+        let cost = s.log_path.as_ref().and_then(|p| {
+            self.stats
+                .session_cost(p, &self.core.lock().unwrap().settings.prices)
+        });
+        ui.label(format!(
+            "{} · {}",
+            t("sx.cost"),
+            cost.map(|c| format!("USD {c:.4}"))
+                .unwrap_or_else(|| t("stats.unknown").into())
+        ))
+        .on_hover_text(t("stats.estimate"));
+        ui.separator();
+        ui.label(t("sx.visible"));
+        for (kind, label) in [
+            (EventKind::User, t("stats.turns")),
+            (EventKind::ToolCall, t("stats.calls")),
+        ] {
+            ui.label(format!(
+                "{label} · {}",
+                events.iter().filter(|ev| ev.kind == kind).count()
+            ));
+        }
+        let mut times = events.iter().filter_map(|ev| ev.time.map(|ts| ts.timestamp()));
+        if let Some(first) = times.next() {
+            let (min, max) = times.fold((first, first), |(a, b), v| (a.min(v), b.max(v)));
+            let mut buckets = [0_u32; 16];
+            for ts in events.iter().filter_map(|ev| ev.time.map(|ts| ts.timestamp())) {
+                buckets[((ts - min) * 16 / (max - min + 1)) as usize] += 1;
+            }
+            let peak = *buckets.iter().max().unwrap() as f32;
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.), egui::Sense::hover());
+            let dx = rect.width() / 16.;
+            for (idx, n) in buckets.into_iter().enumerate() {
+                let x = rect.left() + idx as f32 * dx;
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(x, rect.bottom() - n as f32 * 55. / peak),
+                    Vec2::new((dx - 2.).max(1.), n as f32 * 55. / peak),
+                );
+                ui.painter().rect_filled(bar, 2., ui.visuals().hyperlink_color);
+                let time = DateTime::from_timestamp(min + (max - min) * idx as i64 / 16, 0)
+                    .map(format_local_short)
+                    .unwrap_or_default();
+                ui.interact(
+                    egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(dx, rect.height())),
+                    ui.id().with(idx),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(format!("{time} · {n}"));
+            }
+            ui.small(t("sx.events"));
+        }
+    }
+
+    fn session_details(&mut self, ui: &mut egui::Ui, s: &SessionSummary, path: &Path) {
+        let key = s.key();
+        ui.horizontal_wrapped(|ui| {
+            if let Some(id) = s.profile_id {
+                let exists = self
+                    .core
+                    .lock()
+                    .unwrap()
+                    .vault
+                    .profiles()
+                    .iter()
+                    .any(|p| p.id == id && p.provider == s.tool);
+                if ui
+                    .add_enabled(
+                        exists,
+                        egui::Button::new(format!(
+                            "{} · {}",
+                            s.account_label.as_deref().unwrap_or(t("ui.unlinked")),
+                            if s.instance.is_some() {
+                                t("sx.launch_profile")
+                            } else {
+                                t("sx.estimated")
+                            }
+                        )),
+                    )
+                    .clicked()
+                {
+                    self.open_profile(s.tool, id);
+                }
+            } else {
+                ui.small(t("ui.unlinked"));
+            }
+            if ui.button(t("ui.export_markdown")).clicked() {
+                self.session_workspace.preview = Some(vec![s.clone()]);
+            }
+        });
+        ui.small(t("sx.inferred"));
+        for (name, value) in [
+            (t("sessions.start"), s.started),
+            (t("sessions.last"), s.last_activity),
+        ] {
+            if let Some(ts) = value {
+                ui.label(format!("{} · {}", name, format_local_dt(ts)));
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button(t("sx.copy_id")).clicked() {
+                ui.ctx().copy_text(s.id.clone());
+            }
+            ui.label(&s.id);
+        });
+        let resumable = if s.instance.is_none() {
+            sessions::resume_command(s.tool, &s.id)
+        } else {
+            ui.small(t("sx.isolated"));
+            None
+        };
+        if let Some(cmd) = &resumable {
+            if ui.button(t("ui.copy_resume")).clicked() {
+                ui.ctx().copy_text(cmd.clone());
+            }
+        } else if s.tool == ProviderId::Agy {
+            ui.small(t("ui.no_resume"));
+        }
+        if let Some(dir) = s.project_dir.as_deref() {
+            ui.add(egui::Label::new(dir).wrap());
+            let local = matches!(Path::new(dir).components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+                && Path::new(dir).is_absolute();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t("sx.copy_path")).clicked() {
+                    ui.ctx().copy_text(dir.to_owned());
+                }
+                if ui
+                    .add_enabled(local, egui::Button::new(t("ui.open_folder")))
+                    .clicked()
+                {
+                    if let Err(err) = open_project(dir) {
+                        self.core
+                            .lock()
+                            .unwrap()
+                            .set_notice(NoticeKind::Error, tr!("ui.open_failed", err = err));
+                    }
+                }
+                if local && resumable.is_some() && ui.button(t("sx.resume")).clicked() {
+                    self.session_workspace.resume = Some(key.clone());
+                }
+            });
+            if self.session_workspace.resume.as_ref() == Some(&key) {
+                ui.label(t("sx.confirm_resume"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t("sx.resume_now")).clicked() {
+                        self.session_workspace.resume = None;
+                        if let Err(e) = resume(s, dir) {
+                            self.core
+                                .lock()
+                                .unwrap()
+                                .set_notice(NoticeKind::Error, format!("{}: {e}", t("sx.resume")));
+                        }
+                    }
+                    if ui.button(t("ui.cancel")).clicked() {
+                        self.session_workspace.resume = None;
+                    }
+                });
+            }
+            if local {
+                self.launch_project(ui, s.tool, dir);
+            }
+        }
+        ui.separator();
+        let ws = &mut self.session_workspace;
+        let Some(notes) = ws.notes.as_mut() else {
+            return;
+        };
+        let (_, note) = ws
+            .draft
+            .get_or_insert_with(|| (key, notes.get(s).cloned().unwrap_or_default()));
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut note.pinned, t("sx.pin"));
+            ui.checkbox(&mut note.favorite, t("sx.favorite"));
+            ui.checkbox(&mut note.archived, t("sx.archive"));
+        });
+        ui.label(t("sx.alias"));
+        ui.add(
+            egui::TextEdit::singleline(&mut note.alias)
+                .char_limit(140)
+                .desired_width(ui.available_width()),
+        );
+        ui.label(t("sx.tags"));
+        ui.add(
+            egui::TextEdit::singleline(&mut note.tags)
+                .char_limit(160)
+                .desired_width(ui.available_width()),
+        );
+        ui.small(t("sx.local"));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(t("ui.save")).clicked() {
+                note.alias = sessions::redact(note.alias.trim());
+                note.tags = sessions::redact(note.tags.trim());
+                match notes.save(path, s, note.clone()) {
+                    Ok(()) => self
+                        .core
+                        .lock()
+                        .unwrap()
+                        .set_notice(NoticeKind::Success, t("sx.saved")),
+                    Err(_) => self
+                        .core
+                        .lock()
+                        .unwrap()
+                        .set_notice(NoticeKind::Error, t("sx.write_error")),
+                }
+            }
+            if ui.button(t("ui.cancel")).clicked() {
+                *note = notes.get(s).cloned().unwrap_or_default();
+            }
+        });
+    }
+
+    fn session_conversation(&mut self, ui: &mut egui::Ui, s: &SessionSummary, events: &[SessionEvent]) {
+        let ws = &mut self.session_workspace;
+        let mut jump = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut ws.search)
+                        .desired_width(150.)
+                        .hint_text(t("sx.find")),
+                )
+                .changed()
+            {
+                ws.page = 0;
+                jump = true;
+            }
+            if ui.selectable_label(ws.errors_only, t("sx.errors")).clicked() {
+                ws.errors_only = !ws.errors_only;
+                ws.page = 0;
+                jump = true;
+            }
+            if ui.button(t("sx.latest")).clicked() {
+                ws.page = 0;
+                ws.search.clear();
+                ws.errors_only = false;
+                jump = true;
+            }
+            if ui
+                .button(if self.session_auto_scroll {
+                    t("ui.pause_scroll")
+                } else {
+                    t("ui.resume_scroll")
+                })
+                .clicked()
+            {
+                self.session_auto_scroll = !self.session_auto_scroll;
+            }
+        });
+        let query = ws.search.trim().to_lowercase();
+        let matching: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, ev)| {
+                (!ws.errors_only || is_error(ev))
+                    && (query.is_empty()
+                        || ev.text.to_lowercase().contains(&query)
+                        || ev
+                            .tool_name
+                            .as_deref()
+                            .is_some_and(|n| n.to_lowercase().contains(&query)))
+            })
+            .collect();
+        const PAGE: usize = 50;
+        let last_page = matching.len().saturating_sub(1) / PAGE;
+        ws.page = ws.page.min(last_page);
+        if last_page > 0 {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(ws.page < last_page, egui::Button::new(t("sx.previous")))
+                    .clicked()
+                {
+                    ws.page += 1;
+                }
+                ui.small(format!("{} / {}", last_page + 1 - ws.page, last_page + 1));
+                if ui
+                    .add_enabled(ws.page > 0, egui::Button::new(t("sx.next")))
+                    .clicked()
+                {
+                    ws.page -= 1;
+                }
+            });
+        }
+        let end = matching.len().saturating_sub(ws.page * PAGE);
+        let page = &matching[end.saturating_sub(PAGE)..end];
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("sx.read", s.key(), ws.tab, ws.page))
+            .auto_shrink([false, false])
+            .stick_to_bottom(self.session_auto_scroll && ws.page == 0 && s.status == SessionStatus::Running);
+        if jump {
+            scroll = scroll.vertical_scroll_offset(if query.is_empty() && !ws.errors_only {
+                1e8
+            } else {
+                0.
+            });
+        }
+        scroll.show(ui, |ui| {
+            if page.is_empty() {
+                ui.label(t("ui.no_events"));
+                return;
+            }
+            let mut rest = page;
+            while let Some(&(idx, ev)) = rest.first() {
+                if ws.tab == 0 && !ws.errors_only && query.is_empty() && !is_message(ev) && !is_error(ev) {
+                    let count = rest
+                        .iter()
+                        .take_while(|(_, e)| !is_message(e) && !is_error(e))
+                        .count();
+                    let calls = rest[..count]
+                        .iter()
+                        .filter(|(_, e)| e.kind == EventKind::ToolCall)
+                        .count();
+                    egui::CollapsingHeader::new(format!(
+                        "{} · {count} · {}: {calls}",
+                        t("sx.steps"),
+                        t("stats.calls")
+                    ))
+                    .id_salt((s.tool, &s.id, idx))
+                    .show(ui, |ui| {
+                        for (_, e) in &rest[..count] {
+                            render_event(ui, e);
+                        }
+                    });
+                    rest = &rest[count..];
+                } else {
+                    render_event(ui, ev);
+                    rest = &rest[1..];
+                }
+            }
+        });
+    }
+
+    fn export_preview(&mut self, ctx: &egui::Context) {
+        let Some(list) = self.session_workspace.preview.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new(t("sx.preview"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(450.)
+            .show(ctx, |ui| {
+                ui.label(t("sx.export_info"));
+                egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+                    list.retain(|s| {
+                        let mut yes = true;
+                        ui.checkbox(&mut yes, format!("{} · {}", s.tool.display_name(), s.title));
+                        yes
+                    });
+                });
+                save = ui
+                    .add_enabled(
+                        !list.is_empty(),
+                        egui::Button::new(format!("{} ({})", t("ui.export_markdown"), list.len())),
+                    )
+                    .clicked();
+            });
+        if save {
+            let owner = self.main_hwnd.load(Ordering::SeqCst);
+            if let Some(path) = sessions::pick_markdown_export_path(owner, "sessions.md") {
+                let sessions = std::mem::take(list);
+                let core = self.core.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let outcome = write_export(&path, &sessions);
+                    let mut core = core.lock().unwrap();
+                    if core.settings.privacy {
+                        core.set_notice(
+                            if outcome.is_ok() {
+                                NoticeKind::Success
+                            } else {
+                                NoticeKind::Error
+                            },
+                            t("sx.private"),
+                        );
+                    } else {
+                        match outcome {
+                            Ok(()) => core.set_notice(
+                                NoticeKind::Success,
+                                tr!("ui.exported_markdown", path = path.display()),
+                            ),
+                            Err(err) => core.set_notice(
+                                NoticeKind::Error,
+                                tr!("ui.export_failed", err = format!("{err:#}")),
+                            ),
+                        }
+                    }
+                    drop(core);
+                    ctx.request_repaint();
+                });
+                self.session_workspace.checked.clear();
+                open = false;
+            }
+        }
+        if !open {
+            self.session_workspace.preview = None;
+        }
+    }
+}
+
+fn is_message(ev: &SessionEvent) -> bool {
+    matches!(ev.kind, EventKind::Assistant | EventKind::User)
+}
+fn is_error(ev: &SessionEvent) -> bool {
+    matches!(ev.kind, EventKind::System | EventKind::ToolResult)
+        && ev.text.starts_with(&tr!("sessions.error", message = ""))
+}
+
+fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let text = RichText::new(ev.kind.label()).strong();
+                let text = if is_error(ev) {
+                    text.color(ui.visuals().error_fg_color)
+                } else if ev.kind == EventKind::User {
+                    text.color(ui.visuals().hyperlink_color)
+                } else {
+                    text
+                };
+                ui.label(text);
+                if let Some(tool) = ev.tool_name.as_deref() {
+                    ui.small(tool);
+                }
+                if let Some(ts) = ev.time {
+                    ui.small(ts.with_timezone(&Local).format("%H:%M:%S").to_string());
+                }
+                if ui.small_button(t("ui.copy")).clicked() {
+                    ui.ctx().copy_text(ev.text.clone());
+                }
+            });
+            if ev.text.chars().nth(1200).is_some() {
+                ui.add(egui::Label::new(sessions::truncate_text(&ev.text, 600)).wrap());
+                egui::CollapsingHeader::new(t("sx.full"))
+                    .id_salt(ui.next_auto_id())
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(&ev.text).wrap());
+                    });
+            } else {
+                ui.add(egui::Label::new(&ev.text).wrap());
+            }
+        });
+}
+
+fn write_export(path: &Path, sessions: &[SessionSummary]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
+        t("sx.extension")
+    );
+    let mut md = String::new();
+    for summary in sessions {
+        let (events, truncated) = sessions::load_session_events(summary)?;
+        if !md.is_empty() {
+            md.push_str("\n\n---\n\n");
+        }
+        if truncated {
+            md.push_str(t("ui.large_log"));
+            md.push_str("\n\n");
+        }
+        md.push_str(&sessions::export_session_markdown(summary, &events));
+        anyhow::ensure!(md.len() <= 64 * 1024 * 1024, t("sx.export_limit"));
+    }
+    fsutil::atomic_write(path, md.as_bytes())
+}
+
+fn open_project(dir: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(Path::new(dir).is_dir(), t("ui.unknown_folder"));
+    let system = env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!(t("ui.unknown_folder")))?;
+    Command::new(PathBuf::from(system).join("explorer.exe"))
+        .arg(dir)
+        .spawn()?;
+    Ok(())
+}
+
+fn resume(s: &SessionSummary, dir: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        s.instance.is_none() && sessions::resume_command(s.tool, &s.id).is_some() && Path::new(dir).is_dir(),
+        t("sx.resume_unavailable")
+    );
+    let env = login::CliSearchEnv::from_system();
+    let (cli, option) = match s.tool {
+        ProviderId::Codex => (login::find_codex_cli(&env), "resume"),
+        ProviderId::Claude => (login::find_claude_cli(&env), "--resume"),
+        ProviderId::Agy => anyhow::bail!(t("ui.no_resume")),
+    };
+    let cli = cli
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| anyhow::anyhow!(t("sx.resume_unavailable")))?;
+    Command::new(cli)
+        .args([option, s.id.trim()])
+        .current_dir(dir)
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_and_exports_never_change_the_original_transcript() {
+        let temp = fsutil::TestDir::new();
+        let log = temp
+            .0
+            .join("rollout-2026-12-14T10-00-00-00000000-0000-7000-8000-000000000001.jsonl");
+        let fixture = include_bytes!(
+            "../tests/fixtures/sessions/codex/rollout-2026-12-14T10-00-00-00000000-0000-7000-8000-000000000001.jsonl"
+        );
+        std::fs::write(&log, fixture).unwrap();
+        let mut records = sessions::codex::scan_sessions(&mut Default::default(), &temp.0, false, Utc::now());
+        let s = records.pop().unwrap();
+        let path = temp.0.join("notes.json");
+        let mut notes = Notes::load(&path).unwrap();
+        let note = Note {
+            archived: true,
+            pinned: true,
+            favorite: true,
+            alias: "Local only".into(),
+            tags: "x,y".into(),
+        };
+        notes.save(&path, &s, note.clone()).unwrap();
+        assert!(Notes::load(&path).unwrap().get(&s) == Some(&note));
+        assert!(notes.save(&temp.0, &s, Note::default()).is_err());
+        assert!(notes.get(&s) == Some(&note));
+        let selected = [s.clone(), s.clone()];
+        assert!(write_export(&log, &selected).is_err());
+        let export = temp.0.join("sessions.md");
+        write_export(&export, &selected).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(export)
+                .unwrap()
+                .matches(&format!("# {}", s.title))
+                .count(),
+            2
+        );
+        assert_eq!(std::fs::read(log).unwrap(), fixture);
+    }
+}

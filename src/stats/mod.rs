@@ -7,12 +7,14 @@ use chrono::{DateTime, Datelike, Duration, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, HashMap},
     fs, io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
 mod ui;
-pub use ui::{Dashboard, editor};
+mod pricing;
+pub use ui::Dashboard;
 #[cfg(test)]
 mod tests;
 
@@ -20,10 +22,15 @@ mod tests;
 pub struct Rate {
     prefix: String,
     usd: [f64; 4],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual: bool,
+    // Catalog copies match one model, and absent prices are not free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_missing: Option<[bool; 4]>,
 }
 
-pub fn defaults() -> Vec<Rate> {
-    [("gpt-4o", [2.5, 10., 1.25, 0.]),
+const DEFAULT_RATES: [(&str, [f64; 4]); 12] = [
+    ("gpt-4o", [2.5, 10., 1.25, 0.]),
     ("gpt-4o-mini", [0.15, 0.6, 0.075, 0.]),
     ("gpt-4.1", [2., 8., 0.5, 0.]),
     ("gpt-4.1-mini", [0.4, 1.6, 0.1, 0.]),
@@ -34,21 +41,18 @@ pub fn defaults() -> Vec<Rate> {
     ("claude-sonnet-4", [3., 15., 0.3, 3.75]),
     ("claude-opus-4-5", [5., 25., 0.5, 6.25]),
     ("claude-haiku-4-5", [1., 5., 0.1, 1.25]),
-    ("claude-3-5-haiku",
-    [0.8, 4., 0.08,
-    1.])].into_iter().map(|(prefix, usd)|
-        Rate { prefix: prefix.into(), usd }).collect()
+    ("claude-3-5-haiku", [0.8, 4., 0.08, 1.]),
+];
+
+pub fn defaults() -> Vec<Rate> {
+    DEFAULT_RATES.into_iter().map(|(prefix, usd)| Rate { prefix: prefix.into(), usd, manual: false, catalog_missing: None }).collect()
 }
 
-fn price(rates: &[Rate], model: &str, n: Counts) -> Option<f64> {
-    let r =
-        rates.iter().filter(|r|
-        !r.prefix.trim().is_empty() &&
-        model.starts_with(r.prefix.trim())).max_by_key(|r|
-        r.prefix.trim().len())?;
-    Some([n.input, n.output, n.read,
-    n.write].into_iter().zip(r.usd).map(|(v, p)|
-        v as f64 * p).sum::<f64>() / 1e6)
+impl Rate {
+    fn is_manual(&self) -> bool {
+        // Pre-catalog settings stored the bundled rates alongside any user edits.
+        self.manual || !DEFAULT_RATES.contains(&(self.prefix.as_str(), self.usd))
+    }
 }
 
 #[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -130,6 +134,8 @@ struct Entry {
     size: u64,
     mtime: u128,
     offset: u64,
+    #[serde(default)]
+    checkpoint: Option<u64>,
     tool: Option<ProviderId>,
     model: String,
     project: String,
@@ -146,8 +152,21 @@ struct Entry {
 }
 
 fn fingerprint(s: &str) -> u64 {
+    digest(s.as_bytes())
+}
+
+fn digest(bytes: &[u8]) -> u64 {
     use sha2::{Digest, Sha256};
-    u64::from_le_bytes(Sha256::digest(s.as_bytes())[..8].try_into().unwrap())
+    u64::from_le_bytes(Sha256::digest(bytes)[..8].try_into().unwrap())
+}
+
+// Detect a log replaced or truncated and regrown between scans, without caching its text.
+fn checkpoint(file: &mut fs::File, offset: u64) -> std::io::Result<u64> {
+    let mut buf = [0; 512];
+    let n = offset.min(buf.len() as u64);
+    file.seek(SeekFrom::Start(offset - n))?;
+    file.read_exact(&mut buf[..n as usize])?;
+    Ok(digest(&buf[..n as usize]))
 }
 
 impl Entry {
@@ -341,30 +360,33 @@ impl Entry {
     }
 }
 
-fn read_file(path: &Path, tool: ProviderId, mut e: Entry)
-    -> std::io::Result<Entry> {
+fn read_file(path: &Path, tool: ProviderId, mut e: Entry) -> std::io::Result<Entry> {
     let mut file = sessions::open_shared_readonly(path)?;
     let meta = file.metadata()?;
     let size = meta.len();
-    let mtime =
-        meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     if e.tool != Some(tool) || e.offset > e.size {
         e = Entry::default();
     }
     if e.size == size && e.mtime == mtime && e.offset <= size {
         return Ok(e);
     }
-    if size <= e.size || mtime < e.mtime {
+    if size <= e.size
+        || mtime < e.mtime
+        || (e.offset > 0 && Some(checkpoint(&mut file, e.offset)?) != e.checkpoint)
+    {
         e = Entry::default();
     }
     file.seek(SeekFrom::Start(e.offset))?;
-    let mut reader = BufReader::new(file.take(size - e.offset));
+    let mut reader = BufReader::new((&mut file).take(size - e.offset));
     let history = path.ends_with("history.jsonl");
     let mut buf = Vec::new();
     loop {
         buf.clear();
         let len = reader.read_until(b'\n', &mut buf)?;
-        if len == 0 { break; }
+        if len == 0 {
+            break;
+        }
         match serde_json::from_slice::<Value>(&buf) {
             Ok(v) => e.line(tool, &v, history),
             Err(_) if !buf.ends_with(b"\n") => break,
@@ -372,6 +394,7 @@ fn read_file(path: &Path, tool: ProviderId, mut e: Entry)
         }
         e.offset += len as u64;
     }
+    e.checkpoint = Some(checkpoint(&mut file, e.offset)?);
     e.size = size;
     e.mtime = mtime;
     e.tool = Some(tool);
@@ -379,75 +402,164 @@ fn read_file(path: &Path, tool: ProviderId, mut e: Entry)
 }
 
 type Index = BTreeMap<PathBuf, Entry>;
-fn index(cache: &Path, files: Vec<(PathBuf, ProviderId)>,
-    mut progress: impl FnMut(usize, usize)) -> anyhow::Result<Index> {
+fn index(
+    cache: &Path,
+    files: Vec<(PathBuf, ProviderId)>,
+    mut progress: impl FnMut(usize, usize),
+) -> anyhow::Result<Index> {
     let mut old: Index =
-        fs::read(cache).ok().and_then(|s|
-        serde_json::from_slice(&s).ok()).unwrap_or_default();
+        fs::read(cache).ok().and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
+    let mut changed = old.len() != files.len();
     let mut next = Index::new();
     let count = files.len();
     progress(0, count);
     for (i, (path, tool)) in files.into_iter().enumerate() {
-        if let Ok(e) =
-            read_file(&path, tool, old.remove(&path).unwrap_or_default())
-        {
+        let previous = old.remove(&path).unwrap_or_default();
+        let stamp = (previous.size, previous.mtime, previous.tool);
+        if let Ok(e) = read_file(&path, tool, previous) {
+            changed |= stamp != (e.size, e.mtime, e.tool);
             next.insert(path, e);
+        } else {
+            changed = true;
         }
-        progress(i + 1, count);
+        if (i + 1) % 32 == 0 || i + 1 == count {
+            progress(i + 1, count);
+        }
     }
-    fsutil::atomic_write(cache, &serde_json::to_vec(&next)?)?;
+    if changed || !cache.exists() {
+        fsutil::atomic_write(cache, &serde_json::to_vec(&next)?)?;
+    }
     Ok(next)
 }
 
-fn discover(paths: &SessionScanPaths) -> Vec<(PathBuf, ProviderId)> {
-    fn walk(dir: &Path, depth: u8, tool: ProviderId,
-        out: &mut Vec<(PathBuf, ProviderId)>) {
-        if depth == 0 { return; }
+fn local_meta(path: &Path) -> Option<fs::Metadata> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        .then_some(meta)
+}
+
+pub fn instances(root: &Path) -> Vec<(PathBuf, ProviderId, Uuid)> {
+    #[derive(Deserialize)]
+    struct Marker {
+        profile_id: Uuid,
+        provider: ProviderId,
+    }
+    let dir = root.join("instances");
+    if !local_meta(&dir).is_some_and(|m| m.is_dir()) {
+        return vec![];
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return vec![] };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            Uuid::parse_str(entry.file_name().to_str()?).ok()?;
+            let home = entry.path();
+            if !local_meta(&home)?.is_dir() {
+                return None;
+            }
+            let marker = home.join("aiswitching.json");
+            let meta = local_meta(&marker)?;
+            if !meta.is_file() || meta.len() > 4096 {
+                return None;
+            }
+            let Marker { provider, profile_id } = serde_json::from_slice(&fs::read(marker).ok()?).ok()?;
+            if provider == ProviderId::Agy {
+                return None;
+            }
+            let subdirs = if provider == ProviderId::Codex {
+                &["sessions", "archived_sessions"][..]
+            } else {
+                &["projects"][..]
+            };
+            for sub in subdirs {
+                let path = home.join(sub);
+                if path.exists() && !local_meta(&path)?.is_dir() {
+                    return None;
+                }
+            }
+            Some((home, provider, profile_id))
+        })
+        .collect()
+}
+
+fn discover(paths: &SessionScanPaths) -> (Vec<(PathBuf, ProviderId)>, HashMap<PathBuf, Uuid>) {
+    fn walk(dir: &Path, depth: u8, tool: ProviderId, out: &mut Vec<(PathBuf, ProviderId)>) {
+        if depth == 0 || !local_meta(dir).is_some_and(|m| m.is_dir()) {
+            return;
+        }
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
+            use std::os::windows::fs::MetadataExt;
+            let Ok(ft) = entry.metadata() else { continue };
+            if ft.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            {
+                continue;
+            }
             let path = entry.path();
             if ft.is_dir() {
                 walk(&path, depth - 1, tool, out);
-            } else if ft.is_file() &&
-                path.extension().is_some_and(|x| x == "jsonl") &&
-                (tool == ProviderId::Claude ||
-                entry.file_name().to_string_lossy().starts_with("transcript"))
+            } else if ft.is_file()
+                && path.extension().is_some_and(|x| x == "jsonl")
+                && match tool {
+                    ProviderId::Claude => true,
+                    ProviderId::Codex => entry.file_name().to_string_lossy().starts_with("rollout-"),
+                    ProviderId::Agy => entry.file_name().to_string_lossy().starts_with("transcript"),
+                }
             {
                 out.push((path, tool));
             }
         }
     }
-    let mut files = Vec::new();
-    let mut rolls = Vec::new();
-    for sub in ["sessions", "archived_sessions"] {
-        sessions::codex::collect_rollout_files(&paths.codex_home.join(sub), 5,
-        &mut rolls);
+    fn cli(home: &Path, tool: ProviderId, files: &mut Vec<(PathBuf, ProviderId)>) {
+        if tool == ProviderId::Codex {
+            if home.join("sessions").is_dir() || home.join("archived_sessions").is_dir() {
+                for sub in ["sessions", "archived_sessions"] {
+                    walk(&home.join(sub), 5, tool, files);
+                }
+            } else {
+                walk(home, 2, tool, files);
+            }
+        } else {
+            walk(&home.join("projects"), 6, tool, files);
+        }
     }
-    files.extend(rolls.into_iter().map(|p| (p, ProviderId::Codex)));
-    walk(&paths.claude_config.join("projects"), 6, ProviderId::Claude,
-    &mut files);
+    let mut files = Vec::new();
+    cli(&paths.codex_home, ProviderId::Codex, &mut files);
+    cli(&paths.claude_config, ProviderId::Claude, &mut files);
     for sub in ["antigravity-cli", "antigravity"] {
         let root = paths.gemini_dir.join(sub);
         let h = root.join("history.jsonl");
-        if h.is_file() { files.push((h, ProviderId::Agy)); }
+        if h.is_file() {
+            files.push((h, ProviderId::Agy));
+        }
         walk(&root.join("brain"), 5, ProviderId::Agy, &mut files);
     }
-    files
+    let mut isolated = HashMap::new();
+    for (home, tool, id) in instances(&paths.vault_root) {
+        let offset = files.len();
+        cli(&home, tool, &mut files);
+        isolated.extend(files[offset..].iter().map(|(p, _)| (p.clone(), id)));
+    }
+    (files, isolated)
 }
 
-fn period<T: chrono::TimeZone>(t: DateTime<T>, i: usize) -> String where
-T::Offset: std::fmt::Display {
+fn period<T: chrono::TimeZone>(t: DateTime<T>, i: usize) -> String
+where
+    T::Offset: std::fmt::Display,
+{
+    local_period(t.naive_local(), i)
+}
+
+fn local_period(t: chrono::NaiveDateTime, i: usize) -> String {
     if i == 2 {
-        return (t.date_naive() - Duration::days(t.weekday().num_days_from_monday() as i64)).to_string();
+        return (t.date() - Duration::days(t.weekday().num_days_from_monday() as i64)).to_string();
     }
     t.format(["%Y-%m-%d %H", "%Y-%m-%d", "", "%Y-%m", "%Y"][i]).to_string()
 }
 
 fn quote(s: &str) -> String {
-    let prefix =
-        if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        "'"
-    } else { "" };
-    format!("\"{prefix}{}\"",s.replace('"',"\"\""))
+    let prefix = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { "'" } else { "" };
+    format!("\"{prefix}{}\"", s.replace('"', "\"\""))
 }

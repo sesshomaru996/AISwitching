@@ -2,7 +2,12 @@
 
 The v1–v3 headings describe development milestones, not published package versions.
 
-## Unreleased
+## 0.1.0 — 2026-12-16
+
+- Redesigned the account overview, session views and statistics dashboard, including endpoint reachability checks.
+- Read the active Antigravity subscription from the CLI and correct stale Claude login-expiry display.
+- Added manual overrides based on the automatically fetched API price catalog and quick endpoint model selection.
+- Improved encrypted vault migration controls, quota checks and account-switching feedback.
 
 - Added English and Vietnamese UI catalogs and a Windows-based automatic language option.
 - Added usage statistics, configurable API pricing and filtered CSV/JSON exports.

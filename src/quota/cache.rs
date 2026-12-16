@@ -14,9 +14,13 @@ pub struct QuotaCache(HashMap<ProviderId, HashMap<Uuid, Entry>>);
 pub struct Entry {
     pub report: QuotaReport,
     pub error: Option<QuotaReport>,
+    #[serde(default)]
+    pub history: super::history::History,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cli_plan: bool,
 }
 
-// HTTP 401/403 and locally expired credentials both signal an expired token.
+// A permission error is not evidence of an expired login.
 // An inactive agy profile also cannot be refreshed until it is selected.
 fn failed(state: &QuotaState) -> bool {
     match state {
@@ -55,7 +59,15 @@ pub fn message(state: &QuotaState, pid: ProviderId, active: bool) -> String {
 impl QuotaCache {
     pub fn load(root: &Path) -> anyhow::Result<Self> {
         match fsutil::read(&root.join(FILE))? {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Some(bytes) => {
+                let mut cache: Self = serde_json::from_slice(&bytes)?;
+                for entry in cache.0.get_mut(&ProviderId::Agy).into_iter().flat_map(|m| m.values_mut()) {
+                    if !entry.cli_plan && let QuotaState::Ok { plan, .. } = &mut entry.report.state {
+                        *plan = None;
+                    }
+                }
+                Ok(cache)
+            }
             None => Ok(Self::default()),
         }
     }
@@ -72,6 +84,13 @@ impl QuotaCache {
         if let Some(rows) = self.0.get_mut(&pid) {
             rows.remove(&id);
         }
+    }
+
+    pub fn pause_until(&self, pid: ProviderId) -> Option<DateTime<Utc>> {
+        self.0.get(&pid)?.values().filter_map(|entry| {
+            let latest = entry.error.as_ref().unwrap_or(&entry.report);
+            matches!(latest.state, QuotaState::RateLimited(_)).then(|| latest.pause_until())
+        }).max()
     }
 
     pub fn record(&mut self, pid: ProviderId, id: Uuid, mut report: QuotaReport) {
@@ -96,7 +115,9 @@ impl QuotaCache {
                 return;
             }
         }
-        rows.insert(id, Entry { report, error: None });
+        let mut history = rows.remove(&id).map(|e| e.history).unwrap_or_default();
+        history.record(&report);
+        rows.insert(id, Entry { report, error: None, history, cli_plan: pid == ProviderId::Agy });
     }
 }
 
@@ -179,6 +200,25 @@ mod tests {
     }
 
     #[test]
+    fn migration_discards_only_unverified_antigravity_plans() {
+        let dir = fsutil::TestDir::new();
+        let mut cache = QuotaCache::default();
+        let id = Uuid::new_v4();
+        let mut report = sample();
+        if let QuotaState::Ok { plan, .. } = &mut report.state { *plan = Some("FREE".into()); }
+        for verified in [false, true] {
+            cache.record(ProviderId::Agy, id, report.clone());
+            cache.0.get_mut(&ProviderId::Agy).unwrap().get_mut(&id).unwrap().cli_plan = verified;
+            cache.save(&dir.0).unwrap();
+            let loaded = QuotaCache::load(&dir.0).unwrap();
+            let QuotaState::Ok { plan, windows, .. } = &loaded.get(ProviderId::Agy, id).unwrap().report.state
+                else { panic!() };
+            assert_eq!(plan.is_some(), verified);
+            assert_eq!(windows.len(), 1);
+        }
+    }
+
+    #[test]
     fn cache_round_trip_and_delete() {
         let mut cache = QuotaCache::default();
         let id = Uuid::new_v4();
@@ -193,6 +233,19 @@ mod tests {
         assert!(loaded.get(Codex, id).is_none());
         assert!(loaded.get(Claude, id).is_some());
         assert_eq!(loaded.get(Codex, other).unwrap().summary(Codex), expired_message());
+    }
+
+    #[test]
+    fn previous_cache_without_history_or_retry_fields_still_loads() {
+        let mut cache = QuotaCache::default();
+        let id = Uuid::new_v4();
+        cache.record(Codex, id, sample());
+        let mut value = serde_json::to_value(&cache).unwrap();
+        value["codex"][id.to_string()].as_object_mut().unwrap().remove("history");
+        let loaded: QuotaCache = serde_json::from_value(value).unwrap();
+        let old = loaded.get(Codex, id).unwrap();
+        assert_eq!(old.history, super::super::history::History::default());
+        assert!(old.report.retry_after.is_none());
     }
 
     #[test]

@@ -3,6 +3,10 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod process;
+mod monitor;
+pub use monitor::{Activity, AlertPreferences, SessionMonitor, format_session_alert};
+#[cfg(test)]
+use monitor::SessionAlert;
 
 use crate::{
     logs::mask_secrets,
@@ -135,6 +139,12 @@ pub struct SessionSummary {
     pub started: Option<DateTime<Utc>>,
     pub last_activity: Option<DateTime<Utc>>,
     pub status: SessionStatus,
+    #[serde(default)]
+    pub activity: Activity,
+    #[serde(default)]
+    pub instance: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub profile_id: Option<uuid::Uuid>,
     pub account_label: Option<String>,
     pub title: String,
     pub model: Option<String>,
@@ -145,9 +155,23 @@ pub struct SessionSummary {
     pub note: Option<String>,
 }
 
+impl SessionSummary {
+    pub fn scoped_id(&self) -> std::borrow::Cow<'_, str> {
+        match self.instance {
+            Some(id) => format!("@{id}:{}", self.id).into(),
+            None => self.id.as_str().into(),
+        }
+    }
+
+    pub fn key(&self) -> (ProviderId, String) {
+        (self.tool, self.scoped_id().into_owned())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ParsedSession {
     pub turn_active: bool,
+    pub activity: Activity,
     pub events: Vec<SessionEvent>,
     pub id: Option<String>,
     pub project_dir: Option<String>,
@@ -160,6 +184,7 @@ pub struct ParsedSession {
 
 #[derive(Clone, Debug)]
 pub struct SessionScanPaths {
+    pub vault_root: PathBuf,
     pub codex_home: PathBuf,
     pub claude_config: PathBuf,
     pub gemini_dir: PathBuf,
@@ -174,104 +199,6 @@ pub struct SessionStats {
     pub total_tokens: TokenUsage,
     pub tokens_by_tool: BTreeMap<ProviderId, TokenUsage>,
     pub tokens_by_account: BTreeMap<String, TokenUsage>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionAlert {
-    Finished {
-        tool: ProviderId,
-        session_id: String,
-        title: String,
-    },
-    Stalled {
-        tool: ProviderId,
-        session_id: String,
-        title: String,
-        stale_minutes: i64,
-    },
-}
-
-#[derive(Default)]
-pub struct SessionMonitor {
-    initialized: bool,
-    prev_statuses: HashMap<(ProviderId, String), SessionStatus>,
-    alerted_stalls: HashMap<(ProviderId, String), Option<DateTime<Utc>>>,
-}
-
-impl SessionMonitor {
-    pub fn update(&mut self, sessions: &[SessionSummary], now: DateTime<Utc>) -> Vec<SessionAlert> {
-        let mut alerts = Vec::new();
-        let mut next_statuses = HashMap::with_capacity(sessions.len());
-
-        for s in sessions {
-            let key = (s.tool, s.id.clone());
-            next_statuses.insert(key.clone(), s.status);
-
-            if !self.initialized {
-                continue;
-            }
-
-            if let Some(prev) = self.prev_statuses.get(&key) {
-                if *prev == SessionStatus::Running && s.status == SessionStatus::Finished {
-                    self.alerted_stalls.remove(&key);
-                    alerts.push(SessionAlert::Finished {
-                        tool: s.tool,
-                        session_id: s.id.clone(),
-                        title: s.title.clone(),
-                    });
-                }
-            }
-
-            if s.status == SessionStatus::Running {
-                if let Some(last) = s.last_activity {
-                    let age_secs = now.signed_duration_since(last).num_seconds();
-                    if age_secs >= STALLED_WINDOW_SECS {
-                        let already_alerted = self
-                            .alerted_stalls
-                            .get(&key)
-                            .is_some_and(|prev_ts| *prev_ts == Some(last));
-                        if !already_alerted {
-                            self.alerted_stalls.insert(key, Some(last));
-                            alerts.push(SessionAlert::Stalled {
-                                tool: s.tool,
-                                session_id: s.id.clone(),
-                                title: s.title.clone(),
-                                stale_minutes: age_secs / 60,
-                            });
-                        }
-                    } else {
-                        self.alerted_stalls.remove(&key);
-                    }
-                }
-            } else {
-                self.alerted_stalls.remove(&key);
-            }
-        }
-
-        self.prev_statuses = next_statuses;
-        self.initialized = true;
-        alerts
-    }
-}
-
-pub fn format_session_alert(alert: &SessionAlert) -> (String, String, bool) {
-    match alert {
-        SessionAlert::Finished { tool, title, .. } => (
-            tr!("sessions.ended", tool = tool.display_name()),
-            tr!("sessions.ended_body", title = truncate_text(title, 80)),
-            false,
-        ),
-        SessionAlert::Stalled {
-            tool,
-            title,
-            stale_minutes,
-            ..
-        } => (
-            tr!("sessions.stalled", tool = tool.display_name()),
-            tr!("sessions.stalled_body", title = truncate_text(title, 70), minutes = stale_minutes),
-            true,
-        ),
-    }
 }
 
 /// Redacts tokens, API keys, Bearer headers, `sk-...` strings, and JWTs before display or export.
@@ -381,7 +308,8 @@ pub fn determine_status(
 
 pub fn resume_command(tool: ProviderId, id: &str) -> Option<String> {
     let clean_id = id.trim();
-    if clean_id.is_empty() {
+    if clean_id.is_empty() || clean_id.starts_with('-') || clean_id.len() > 128
+        || !clean_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
         return None;
     }
     match tool {
@@ -451,7 +379,8 @@ pub fn export_session_markdown(summary: &SessionSummary, events: &[SessionEvent]
         out.push_str(&format!("- **{}:** `{}`\n", t("sessions.project"), redact(dir)));
     }
     if let Some(account) = summary.account_label.as_deref() {
-        out.push_str(&format!("- **{}:** {}\n", t("sessions.profile"), redact(account)));
+        let attribution = if summary.instance.is_some(){ t("sx.launch_profile") } else { t("sx.estimated") };
+        out.push_str(&format!("- **{}:** {} ({attribution})\n", t("sessions.profile"), redact(account)));
     }
     if let Some(model) = summary.model.as_deref() {
         out.push_str(&format!("- **{}:** `{}`\n", t("sessions.model"), redact(model)));
@@ -512,7 +441,41 @@ pub fn export_session_markdown(summary: &SessionSummary, events: &[SessionEvent]
     out
 }
 
+#[derive(Default)]
+pub struct SummaryCache(HashMap<PathBuf, CachedSummary>);
+
+struct CachedSummary {
+    seen: bool,
+    modified: std::time::SystemTime,
+    bytes: u64,
+    parsed: ParsedSession,
+}
+
+impl SummaryCache {
+    // Only retain parsed metadata. Recompute locks, account attribution and status every poll.
+    fn read(&mut self, path: &Path, parse: fn(&[u8]) -> ParsedSession) -> io::Result<(ParsedSession, u64)> {
+        let meta = path.metadata()?;
+        let modified = meta.modified()?;
+        if let Some(entry) = self.0.get_mut(path) {
+            if entry.modified == modified && entry.bytes == meta.len() {
+                entry.seen = true;
+                return Ok((entry.parsed.clone(), entry.bytes));
+            }
+        }
+        let (mut head, tail, bytes) = read_head_and_tail(path)?;
+        if !tail.is_empty() {
+            head.push(b'\n');
+            head.extend_from_slice(&tail);
+        }
+        let mut parsed = parse(&head);
+        parsed.events = Vec::new();
+        self.0.insert(path.to_owned(), CachedSummary { seen: true, modified, bytes, parsed: parsed.clone() });
+        Ok((parsed, bytes))
+    }
+}
+
 pub fn scan_all_sessions(
+    cache: &mut SummaryCache,
     paths: &SessionScanPaths,
     procs: &process::ProcessSnapshot,
     history: &[SwitchHistoryEntry],
@@ -523,26 +486,52 @@ pub fn scan_all_sessions(
     let pid_map = procs.pid_creation_map();
 
     all.extend(codex::scan_sessions(
+        cache,
         &paths.codex_home,
         procs.has_tool(ProviderId::Codex),
         now,
     ));
     all.extend(claude::scan_sessions(
+        cache,
         &paths.claude_config,
         &pid_map,
         procs.has_tool(ProviderId::Claude),
         now,
     ));
     all.extend(agy::scan_sessions(
+        cache,
         &paths.gemini_dir,
         procs.has_tool(ProviderId::Agy),
         now,
     ));
 
+    for (home, tool, profile_id) in crate::stats::instances(&paths.vault_root) {
+        let Some(instance) = home.file_name().and_then(|s| s.to_str()).
+            and_then(|s| uuid::Uuid::parse_str(s).ok()) else {continue;};
+        let mut scoped = match tool {
+            ProviderId::Codex => codex::scan_sessions(cache,&home,false,now),
+            ProviderId::Claude => claude::scan_sessions(cache,&home,&pid_map,false,now),
+            ProviderId::Agy => continue,
+        };
+        for s in &mut scoped {
+            s.instance = Some(instance);
+            s.profile_id = Some(profile_id);
+            s.account_label = profiles.iter().find(|p| p.provider == tool && p.id == profile_id).map(|p| p.name.clone());
+        }
+        all.append(&mut scoped);
+    }
+    cache.0.retain(|_, entry| std::mem::take(&mut entry.seen));
     for s in &mut all {
-        let ref_time = s.started.or(s.last_activity);
-        s.account_label = store::resolve_account_for_time(s.tool, ref_time, history, profiles);
+        if s.instance.is_none() {
+            let ref_time = s.started.or(s.last_activity);
+            s.profile_id = store::resolve_entry_for_time(s.tool, ref_time, history).map(|entry| entry.profile_id);
+            s.account_label = store::resolve_account_for_time(s.tool, ref_time, history, profiles);
+        }
+        if s.status == SessionStatus::Finished && s.activity.live_only() {
+            s.activity = Activity::default();
+        }
         s.title = redact(&s.title);
+        s.model = s.model.as_deref().map(redact);
     }
 
     all.sort_by(|a, b| {
@@ -611,6 +600,7 @@ pub fn filter_sessions<'a>(
     query: &str,
     tool: Option<ProviderId>,
     status: Option<SessionStatus>,
+    extra_match: impl Fn(&SessionSummary, &str) -> bool,
 ) -> Vec<&'a SessionSummary> {
     let q = query.trim().to_lowercase();
     sessions
@@ -626,7 +616,7 @@ pub fn filter_sessions<'a>(
                     return false;
                 }
             }
-            if q.is_empty() {
+            if q.is_empty() || extra_match(s, &q) {
                 return true;
             }
             let haystacks = [
@@ -750,6 +740,60 @@ mod tests {
     use super::*;
     use crate::fsutil::TestDir;
 
+
+
+    #[test]
+    fn isolated_home_uses_launch_assignment_not_global_history() {
+        let temp=TestDir::new();
+        let instance=uuid::Uuid::new_v4();
+        let profile=uuid::Uuid::new_v4();
+        let paths=SessionScanPaths{vault_root:temp.0.clone(),codex_home:temp.0.join("global"),
+            claude_config:temp.0.join("claude"),gemini_dir:temp.0.join("agy")};
+        let home=temp.0.join("instances").join(instance.to_string());
+        for dir in [home.join("sessions"),paths.codex_home.join("sessions")] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("rollout-2026-12-14T10-00-00-00000000-0000-7000-8000-000000000001.jsonl"),
+                br#"{"type":"session_meta","payload":{"id":"same"}}"#).unwrap();
+        }
+        fs::write(home.join("aiswitching.json"),serde_json::json!({"provider":"codex","profile_id":profile}).to_string()).unwrap();
+        let scanned=scan_all_sessions(&mut Default::default(),&paths,&process::ProcessSnapshot::default(),&[],&[],Utc::now());
+        assert_eq!(scanned.len(),2);
+        let scoped = scanned.iter().find(|s|s.instance==Some(instance)).unwrap();
+        assert_eq!(scoped.profile_id,Some(profile));
+        assert_ne!(scanned[0].key(),scanned[1].key());
+        assert_eq!(scanned[0].id,scanned[1].id);
+    }
+
+    #[test]
+    fn active_signals_are_explicit_and_completion_clears_requests() {
+        let request = br#"{"type":"event_msg","payload":{"type":"exec_approval_request"}}"#;
+        assert_eq!(codex::parse_bytes(request).activity, Activity::Approval);
+        let end = br#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
+        let log = [request.as_slice(), end.as_slice()].join(&b'\n');
+        assert_eq!(codex::parse_bytes(&log).activity, Activity::Completed);
+        let question = br#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion"}]}}"#;
+        assert_eq!(claude::parse_bytes(question).activity, Activity::Input);
+        let transcript = br#"{"source":"MODEL","type":"ERROR_MESSAGE","status":"ERROR"}"#;
+        assert_eq!(agy::parse_transcript_bytes(transcript).activity, Activity::Error);
+        for id in ["", "-h", "../test", "x & echo hi", "abc\ndef", "echo.exe"] {
+            assert!(resume_command(ProviderId::Codex, id).is_none());
+        }
+    }
+
+    #[test]
+    fn summary_cache_skips_unchanged_logs_and_does_not_retain_chat_events() {
+        let dir = TestDir::new();
+        let log = dir.0.join("summary.jsonl");
+        let mut cache = SummaryCache::default();
+        fs::write(&log, br#"{"type":"event_msg","payload":{"type":"task_complete"}}"#).unwrap();
+        let (summary, _) = cache.read(&log, codex::parse_bytes).unwrap();
+        assert!(summary.events.is_empty());
+        assert_eq!(summary.activity, Activity::Completed);
+        cache.read(&log, |_| panic!("unchanged log parsed twice")).unwrap();
+        fs::write(&log, br#"{"type":"event_msg","payload":{"type":"error"}}"#).unwrap();
+        assert_eq!(cache.read(&log, codex::parse_bytes).unwrap().0.activity, Activity::Error);
+    }
+
     #[test]
     fn redacts_secrets_tokens_bearer_sk_and_jwts() {
         let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NSIsImVtYWlsIjoiZGV2QGV4YW1wbGUuY29tIn0.sigXYZ123";
@@ -826,6 +870,9 @@ mod tests {
             started: Some(t0 - chrono::Duration::minutes(20)),
             last_activity: Some(last),
             status,
+            activity: Activity::default(),
+            instance: None,
+            profile_id: None,
             account_label: None,
             title: format!("Task {id}"),
             model: None,
@@ -850,7 +897,8 @@ mod tests {
 
         // 11 minutes later with unchanged log -> Stalled alert once
         let t2 = t0 + chrono::Duration::minutes(11);
-        let alerts = monitor.update(&[make_summary("s1", SessionStatus::Running, t0)], t2);
+        let current = [make_summary("s1", SessionStatus::Running, t0)];
+        let alerts = monitor.update(&current, t2);
         assert_eq!(alerts.len(), 1);
         assert!(matches!(alerts[0], SessionAlert::Stalled { stale_minutes: 11, .. }));
 
@@ -860,9 +908,30 @@ mod tests {
             .is_empty());
 
         // Transition Running -> Finished emits Finished alert
-        let alerts_done = monitor.update(&[make_summary("s1", SessionStatus::Finished, t2)], t2 + chrono::Duration::seconds(6));
+        let finished = [make_summary("s1", SessionStatus::Finished, t2)];
+        let alerts_done = monitor.update(&finished, t2 + chrono::Duration::seconds(6));
         assert_eq!(alerts_done.len(), 1);
         assert!(matches!(alerts_done[0], SessionAlert::Finished { .. }));
+        let mut waiting = make_summary("s1", SessionStatus::Running, t2);
+        waiting.activity = Activity::Approval;
+        let current = [waiting];
+        let alerts = monitor.update(&current, t2);
+        assert!(matches!(alerts.as_slice(), [SessionAlert::Attention { .. }]));
+        assert!(monitor.update(&current, t2).is_empty());
+        let (_, text, warn) = format_session_alert(&alerts[0], true);
+        assert!(warn && !text.contains("Task s1"));
+        let p = AlertPreferences { quiet_start: 22, quiet_end: 6, background_only: true, ..Default::default() };
+        assert!(!p.allows(&alerts[0], false, 23));
+        assert!(!p.allows(&alerts[0], false, 5));
+        assert!(p.allows(&alerts[0], false, 6));
+        assert!(!p.allows(&alerts[0], true, 12));
+        let mut error = make_summary("s1", SessionStatus::Finished, t2);
+        error.activity = Activity::Error;
+        assert!(matches!(monitor.update(&[error], t2).as_slice(), [SessionAlert::Attention { .. }]));
+        let mut done = make_summary("s1", SessionStatus::Idle, t2);
+        done.activity = Activity::Completed;
+        assert!(matches!(monitor.update(&[done], t2).as_slice(), [SessionAlert::Finished { .. }]));
+
     }
 
     #[test]
@@ -886,6 +955,9 @@ mod tests {
             started: Some(now),
             last_activity: Some(now),
             status: SessionStatus::Running,
+            activity: Activity::default(),
+            instance: None,
+            profile_id: None,
             account_label: Some("Demo profile".into()),
             title: "Check key sk-1234567890abcdef".into(),
             model: Some("gpt-6.2".into()),
@@ -909,6 +981,9 @@ mod tests {
             started: Some(now),
             last_activity: Some(now),
             status: SessionStatus::Finished,
+            activity: Activity::default(),
+            instance: None,
+            profile_id: None,
             account_label: None,
             title: "Normal task".into(),
             model: None,

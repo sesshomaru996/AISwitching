@@ -1,0 +1,848 @@
+use super::*;
+
+enum Action {
+    Sessions(HashSet<u64>),
+    Account(Uuid),
+    Filter(usize, String),
+}
+
+impl Dashboard {
+    pub fn show(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(translate("stats.title"));
+            if !self.back.is_empty() && ui.button(translate("stats.back")).clicked() {
+                (self.filter, self.page) = self.back.pop().unwrap();
+            }
+            if ui.add_enabled(self.rx.is_none(), egui::Button::new(translate("stats.refresh"))).clicked() {
+                self.start(core);
+            }
+            if self.rx.is_some() {
+                ui.spinner();
+            }
+            if !self.privacy {
+                ui.small(&self.status);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in [
+                translate("stats.overview"),
+                translate("stats.model"),
+                translate("stats.project"),
+                translate("stats.profile"),
+                translate("stats.tool"),
+                translate("stats.activity"),
+                translate("stats.sessions"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.selectable_value(&mut self.page, i, name);
+            }
+        });
+        let mut f = self.filter.clone();
+        filter_bar(ui, &mut f, &self.data, self.privacy);
+        if self.filter.dates != f.dates && self.filter.span == 5 {
+            self.filter = f;
+        } else {
+            self.navigate(f);
+        }
+        let today = Local::now().date_naive();
+        let Some(range) = self.filter.range(today) else {
+            ui.colored_label(ui.visuals().error_fg_color, translate("stats.date_error"));
+            return;
+        };
+        let key = (self.filter.clone(), today, core.lock().unwrap().settings.prices.clone());
+        if self.cached.as_ref() != Some(&key) {
+            self.report =
+                Report::build(&self.data, &self.filter, |model, n| self.pricing.price(&key.2, model, n), range);
+            self.cached = Some(key);
+        }
+        let r = &self.report;
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.small(tr!("stats.range", start = range.0, end = range.1));
+            if self.privacy {
+                ui.small(translate("stats.private"));
+            } else {
+                for ext in ["CSV", "JSON"] {
+                    if ui.button(tr!("stats.export", ext = ext)).clicked() {
+                        let path = self.root.join(format!(
+                            "stats-{}.{}",
+                            Local::now().format("%Y%m%d-%H%M%S-%f"),
+                            ext.to_lowercase()
+                        ));
+                        self.status =
+                            match r.bytes(ext == "JSON").and_then(|b| fsutil::atomic_write(&path, &b)) {
+                                Ok(()) => tr!("stats.saved", path = path.display()),
+                                Err(e) => tr!("stats.export_error", error = e),
+                            };
+                    }
+                }
+            }
+        });
+        if r.total.sessions.is_empty() {
+            ui.label(if self.rx.is_some() { translate("stats.search") } else { translate("stats.empty") });
+            return;
+        }
+        let mut metric = self.metric;
+        let mut by = self.filter.by;
+        let mut desc = self.desc;
+        egui::ScrollArea::vertical().id_salt(("analytics", self.page)).auto_shrink([false, false]).show(
+            ui,
+            |ui| {
+                ui.separator();
+                kpis(ui, r, &mut metric, &mut action);
+                ui.horizontal_wrapped(|ui| {
+                    select(ui, translate("stats.chart"), &mut metric, &metrics());
+                    select(
+                        ui,
+                        translate("stats.group"),
+                        &mut by,
+                        &[
+                            translate("stats.hour"),
+                            translate("stats.day"),
+                            translate("stats.week"),
+                            translate("stats.month"),
+                            translate("stats.year"),
+                        ],
+                    );
+                    if self.page != 5 {
+                        ui.selectable_value(&mut desc, true, translate("stats.desc"));
+                        ui.selectable_value(&mut desc, false, translate("stats.asc"));
+                    }
+                });
+                match self.page {
+                    0 => {
+                        panel(ui, |ui| trend(ui, r, metric, &mut action));
+                        if ui.available_width() >= 770. {
+                            ui.columns(2, |cols| {
+                                panel(&mut cols[0], |ui| composition(ui, &r.total.n));
+                                panel(&mut cols[1], |ui| insights(ui, r, self.privacy, &mut action));
+                            });
+                        } else {
+                            panel(ui, |ui| composition(ui, &r.total.n));
+                            panel(ui, |ui| insights(ui, r, self.privacy, &mut action));
+                        }
+                        let count = if ui.available_width() >= 1020. { 3 } else { 1 };
+                        for group in [2, 3, 0].chunks(count) {
+                            ui.columns(group.len(), |cols| {
+                                for (col, dim) in cols.iter_mut().zip(group) {
+                                    panel(col, |ui| self.ranking(ui, *dim, core, &mut action));
+                                }
+                            });
+                        }
+                    }
+                    5 => activity(ui, r, self.metric, range, &mut action),
+                    6 => self.session_list(ui, &mut action),
+                    _ => {
+                        self.ranking(ui, [2, 3, 1, 0][self.page - 1], core, &mut action);
+                        trend(ui, r, self.metric, &mut action);
+                    }
+                }
+                if !self.privacy {
+                    ui.collapsing(tr!("stats.marks", count = r.marks.len()), |ui| {
+                        for (_, s) in &r.marks {
+                            ui.label(s);
+                        }
+                    });
+                }
+                ui.small(tr!(
+                    "stats.avg",
+                    seconds = r.total.n.seconds / r.total.sessions.len().max(1) as u64
+                ));
+                ui.small(translate("stats.agy_note"));
+                ui.small(translate("stats.estimate"));
+            },
+        );
+        self.metric = metric;
+        self.filter.by = by;
+        self.desc = desc;
+        match action {
+            Some(Action::Sessions(ids)) => {
+                self.open_sessions =
+                    Some(ids.iter().filter_map(|id| self.data.paths.get(id).cloned()).collect());
+            }
+            Some(Action::Account(id)) => self.open_account = Some(id),
+            Some(Action::Filter(i, name)) => {
+                let mut f = self.filter.clone();
+                f.selected[i] = name;
+                if i == 1 {
+                    f.profile = None;
+                }
+                self.navigate(f);
+                self.page = 0;
+            }
+            None => {}
+        }
+    }
+
+    fn ranking(&self, ui: &mut Ui, dim: usize, core: &Arc<Mutex<AppCore>>, action: &mut Option<Action>) {
+        let r = &self.report;
+        let m = self.metric;
+        let mut rows: Vec<_> = r.details[dim].iter().collect();
+        sort(&mut rows, m, self.desc);
+        if self.page == 0 {
+            rows.truncate(5);
+        }
+        ui.strong(format!("{}  ·  {}", dimensions()[dim], metrics()[m]));
+        let max = rows.iter().filter_map(|(_, s)| s.value(m)).fold(0., f64::max);
+        let count = rows.len();
+        for (name, s) in &rows[paginate(ui, ("rank", dim), count, 15)] {
+            let label = display(name, self.privacy && dim != 0);
+            ui.push_id((dim, *name), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(egui::Label::new(egui::RichText::new(&label).color(ui.visuals().hyperlink_color)).truncate().sense(egui::Sense::click())).on_hover_text(&label).clicked() {
+                        *action = Some(Action::Filter(dim, (*name).clone()));
+                    }
+                    sessions_link(ui, s, action);
+                    if dim == 1 {
+                        if let Some(&id) = self.data.ids.get(*name) {
+                            ui.small(translate("stats.estimated"));
+                            ui.small(r.last[*name].format("%d/%m %H:%M").to_string());
+                            let c = core.lock().unwrap();
+                            if let Some(p) = c.vault.profiles().iter().find(|p| p.id == id) {
+                                if let Some(entry) = c.quotas.get(p.provider, id)
+                                    && let Some(w) = entry.window()
+                                {
+                                    ui.small(format!(
+                                        "{} {:.0}% · {}",
+                                        crate::i18n::relocalize(&w.label),
+                                        w.remaining_percent,
+                                        entry.age(Utc::now())
+                                    ));
+                                }
+                                if ui.small_button(translate("stats.open_account")).clicked() {
+                                    *action = Some(Action::Account(id));
+                                }
+                            }
+                        }
+                    }
+                });
+                let share = match (s.value(m), r.total.value(m)) {
+                    (Some(n), Some(t)) if t > 0. => format!("  ·  {:.1}%", n / t * 100.),
+                    _ => String::new(),
+                };
+                let fraction = s.value(m).unwrap_or(0.) / max.max(f64::EPSILON);
+                ui.horizontal(|ui| {
+                    ui.strong(s.short(m)).on_hover_text(s.label(m));
+                    ui.small(share);
+                });
+                ui.add(egui::ProgressBar::new(fraction as f32).desired_height(6.).fill(crate::branding::VIOLET));
+                if self.page != 0 {
+                    ui.collapsing(translate("stats.detail"), |ui| details(ui, s));
+                }
+                ui.add_space(5.);
+            });
+        }
+    }
+
+    fn session_list(&self, ui: &mut Ui, action: &mut Option<Action>) {
+        let mut rows: Vec<_> = self.report.sessions.iter().collect();
+        sort(&mut rows, self.metric, self.desc);
+        for (id, sum) in &rows[paginate(ui, "session_rows", rows.len(), 15)] {
+            let Some(path) = self.data.paths.get(*id) else { continue };
+            let project =
+                self.data.rows_by_session.get(*id).and_then(|rows| self.data.rows[rows.clone()].last());
+            let name = if self.privacy {
+                format!("#{:06x}", **id & 0xffffff)
+            } else {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                format!("{} · {}", project.map_or("—", |row| row.key[3].as_str()), stem)
+            };
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.link(name).clicked() {
+                    *action = Some(Action::Sessions(sum.sessions.clone()));
+                }
+                ui.strong(sum.short(self.metric)).on_hover_text(sum.label(self.metric));
+                if self.report.mixed.contains(*id) {
+                    ui.small(translate("stats.mixed"));
+                } else if let Some(row) = project {
+                    if self.data.ids.contains_key(&row.key[1]) {
+                        ui.small(format!(
+                            "{} · {}",
+                            display(&row.key[1], self.privacy),
+                            translate("stats.estimated")
+                        ));
+                    } else {
+                        ui.small(translate("stats.unknown"));
+                    }
+                }
+            });
+            ui.push_id(id, |ui| ui.collapsing(translate("stats.detail"), |ui| details(ui, sum)));
+        }
+    }
+}
+
+fn sort<K: Ord>(rows: &mut [(&K, &Sum)], metric: usize, desc: bool) {
+    rows.sort_by(|(a, x), (b, y)| match (x.value(metric), y.value(metric)) {
+        (Some(m), Some(n)) => {
+            if desc {
+                n.total_cmp(&m)
+            } else {
+                m.total_cmp(&n)
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    });
+}
+
+fn display(name: &str, masked: bool) -> String {
+    if masked { format!("#{:06x}", fingerprint(name) & 0xffffff) } else { name.to_owned() }
+}
+
+fn paginate(ui: &mut Ui, id: impl std::hash::Hash, count: usize, size: usize) -> std::ops::Range<usize> {
+    if count <= size {
+        return 0..count;
+    }
+    let id = ui.id().with(id);
+    let pages = count.div_ceil(size);
+    let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages - 1);
+    ui.horizontal(|ui| {
+        if ui.add_enabled(page > 0, egui::Button::new("←")).clicked() {
+            page -= 1;
+        }
+        ui.label(format!("{} / {pages}", page + 1));
+        if ui.add_enabled(page + 1 < pages, egui::Button::new("→")).clicked() {
+            page += 1;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, page));
+    page * size..((page + 1) * size).min(count)
+}
+
+fn filter_bar(ui: &mut Ui, f: &mut Filter, d: &Data, privacy: bool) {
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in [
+            (0, translate("stats.today")),
+            (1, translate("stats.days7")),
+            (2, translate("stats.days30")),
+            (6, translate("stats.this_month")),
+            (3, translate("stats.days90")),
+            (4, translate("stats.this_year")),
+            (5, translate("stats.custom")),
+        ] {
+            if ui.selectable_value(&mut f.span, i, name).clicked() {
+                f.by = usize::from(i != 0);
+            }
+        }
+        if f.span == 5 {
+            for s in &mut f.dates {
+                ui.add(
+                    egui::TextEdit::singleline(s)
+                        .desired_width(92.)
+                        .hint_text(translate("stats.date_hint")),
+                );
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (i, s) in f.selected.iter_mut().enumerate() {
+            let profile = f.profile.filter(|_| i == 1);
+            let selected = profile
+                .and_then(|id| d.ids.iter().find(|(_, v)| **v == id).map(|(k, _)| k.as_str()))
+                .unwrap_or(s);
+            let text = if selected.is_empty() {
+                dimensions()[i].to_string()
+            } else {
+                display(selected, privacy && i != 0)
+            };
+            egui::ComboBox::from_id_salt(("filters", i))
+                .selected_text(text)
+                .width(126.)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            s.is_empty() && profile.is_none(),
+                            tr!("stats.all", dimension = dimensions()[i]),
+                        )
+                        .clicked()
+                    {
+                        s.clear();
+                        if i == 1 {
+                            f.profile = None;
+                        }
+                    }
+                    for v in &d.choices[i] {
+                        if ui
+                            .selectable_label(
+                                s == v || profile.is_some_and(|id| d.ids.get(v) == Some(&id)),
+                                display(v, privacy && i != 0),
+                            )
+                            .clicked()
+                        {
+                            s.clone_from(v);
+                            if i == 1 {
+                                f.profile = None;
+                            }
+                        }
+                    }
+                });
+        }
+        if f.session.is_some() && ui.button(translate("stats.one_session")).clicked() {
+            f.session = None;
+        }
+        if ui.small_button(translate("ui.clear_filters")).clicked() {
+            *f = default_filter();
+        }
+    });
+}
+
+fn sessions_link(ui: &mut Ui, sum: &Sum, action: &mut Option<Action>) {
+    if ui.small_button(format!("{} {} ↗", sum.sessions.len(), translate("stats.sessions"))).clicked() {
+        *action = Some(Action::Sessions(sum.sessions.clone()));
+    }
+}
+
+fn details(ui: &mut Ui, sum: &Sum) {
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in metrics().iter().enumerate() {
+            ui.label(format!("{label}: {}", sum.label(i)));
+        }
+    });
+}
+
+fn delta(current: Option<f64>, previous: Option<f64>) -> String {
+    match (current, previous) {
+        (Some(a), Some(b)) if b > 0. => format!("{:+.1}%", (a / b - 1.) * 100.),
+        _ => "—".into(),
+    }
+}
+
+fn panel(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color)
+        .corner_radius(9).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
+fn kpis(ui: &mut Ui, r: &Report, metric: &mut usize, action: &mut Option<Action>) {
+    let columns = if ui.available_width() >= 780. { 4 } else if ui.available_width() >= 370. { 2 } else { 1 };
+    for row in [TOKENS, 0, 8, COST].chunks(columns) {
+        ui.columns(columns, |cols| {
+            for (col, &i) in cols.iter_mut().zip(row) {
+                let selected = *metric == i;
+                let accent = if col.visuals().dark_mode { crate::branding::CYAN } else { crate::branding::PRIMARY };
+                let mut frame = egui::Frame::group(col.style()).fill(col.visuals().faint_bg_color)
+                    .corner_radius(9).inner_margin(12);
+                if selected {
+                    frame = frame.stroke((1., accent)).fill(accent.linear_multiply(0.08));
+                }
+                let rect = frame.show(col, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    ui.add(egui::Label::new(metrics()[i]).truncate());
+                    let value = r.total.short(i);
+                    let text = egui::RichText::new(value).size(22.).strong();
+                    ui.add(egui::Label::new(if selected { text.color(accent) } else { text }).truncate());
+                    let comparison = if r.total.value(i).is_none() {
+                        translate("stats.missing_rates").to_owned()
+                    } else if r.prior.value(i).is_none() {
+                        translate("stats.no_prior").to_owned()
+                    } else {
+                        format!("{}   ·   {}", delta(r.total.value(i), r.prior.value(i)), r.prior.short(i))
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(comparison).small().weak()).truncate());
+                }).response.rect;
+                let response = col.interact(rect, col.id().with(("metric", i)), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}: {}\n{}: {}\n{}", metrics()[i], r.total.label(i),
+                        translate("stats.previous"), r.prior.short(i), translate("stats.card_hint")));
+                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, metrics()[i]));
+                if response.clicked() { *metric = i; }
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        sessions_link(ui, &r.total, action);
+        ui.small(translate("stats.comparison"));
+        if r.total.n.tokens() > 0 {
+            ui.small(tr!(
+                "stats.coverage",
+                value = format!("{:.1}", r.total.priced as f64 / r.total.n.tokens() as f64 * 100.)
+            ));
+        }
+        ui.small(translate("stats.not_bill"));
+    });
+    ui.collapsing(translate("stats.detail"), |ui| details(ui, &r.total));
+}
+
+fn composition(ui: &mut Ui, n: &Counts) {
+    ui.strong(translate("stats.composition"));
+    if n.tokens() == 0 {
+        ui.small(translate("stats.no_tokens"));
+        return;
+    }
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.), egui::Sense::hover());
+    let mut x = bar.left();
+    for (m, value, color) in [
+        (3, n.input, crate::branding::VIOLET),
+        (4, n.output, Color32::from_rgb(63, 144, 231)),
+        (5, n.read, Color32::from_rgb(39, 177, 146)),
+        (6, n.write, Color32::from_rgb(225, 153, 50)),
+    ] {
+        let share = value as f32 / n.tokens() as f32;
+        let width = bar.width() * share;
+        if width > 0. {
+            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, bar.top()),
+                egui::vec2(width, bar.height())), 2., color);
+        }
+        x += width;
+        ui.horizontal(|ui| {
+            ui.colored_label(color, "●");
+            ui.label(metrics()[m]);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.strong(format!("{:.1}%", share * 100.));
+                ui.small(compact(value)).on_hover_text(value.to_string());
+            });
+        });
+    }
+}
+
+fn insights(ui: &mut Ui, r: &Report, privacy: bool, action: &mut Option<Action>) {
+    ui.strong(translate("stats.insights"));
+    if let Some((h, _)) =
+        r.active_hours.iter().enumerate().max_by_key(|(_, n)| **n).filter(|(_, n)| **n > 0)
+    {
+        ui.label(tr!("stats.active_hour", hour = format!("{h:02}")));
+    }
+    let total = r.total.n.tokens();
+    if total == 0 {
+        ui.small(translate("stats.no_tokens"));
+        return;
+    }
+    if !r.prior.sessions.is_empty() && total > r.prior.n.tokens() {
+        if let Some((name, change)) = r.details[3]
+            .iter()
+            .map(|(k, v)| (k, v.n.tokens().saturating_sub(*r.previous_projects.get(k).unwrap_or(&0))))
+            .max_by_key(|(_, change)| *change)
+            .filter(|(_, change)| *change > 0)
+        {
+            if ui
+                .link(tr!("stats.growth", name = display(name, privacy), tokens = compact(change)))
+                .clicked()
+            {
+                *action = Some(Action::Filter(3, name.clone()));
+            }
+        }
+    }
+    if let Some(sum) = r.sessions.values().max_by_key(|s| s.n.tokens()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!(
+                "stats.largest",
+                share = format!("{:.1}", sum.n.tokens() as f64 * 100. / total as f64)
+            ));
+            sessions_link(ui, sum, action);
+        });
+    }
+    if let Some(unknown) = r.details[1].get(translate("stats.unknown")) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!(
+                "stats.unassigned",
+                share = format!("{:.1}", unknown.n.tokens() as f64 * 100. / total as f64)
+            ));
+            sessions_link(ui, unknown, action);
+        });
+    }
+    if !r.mixed.is_empty() && ui.link(tr!("stats.mixed_count", count = r.mixed.len())).clicked() {
+        *action = Some(Action::Sessions(r.mixed.clone()));
+    }
+    if r.prior.n.tokens() > 0 {
+        ui.small(tr!(
+            "stats.cache_ratio",
+            now = format!("{:.1}", 100. * r.total.n.read as f64 / total as f64),
+            previous = format!("{:.1}", 100. * r.prior.n.read as f64 / r.prior.n.tokens() as f64)
+        ));
+    }
+}
+
+fn trend(ui: &mut Ui, r: &Report, m: usize, action: &mut Option<Action>) {
+    let keys: BTreeSet<_> = r.series.keys().chain(r.prior_series.keys()).collect();
+    let keys: Vec<_> = keys.into_iter().collect();
+    let limit = (ui.available_width() / 14.).clamp(10., 60.) as usize;
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("{}  ·  {}", translate("stats.trend"), metrics()[m]));
+        ui.colored_label(ui.visuals().weak_text_color(), "●");
+        ui.small(translate("stats.previous"));
+        ui.colored_label(crate::branding::VIOLET, "●");
+        ui.small(translate("stats.current"));
+    });
+    ui.small(translate("stats.trend_help"));
+    let window = paginate(ui, "periods", keys.len(), limit);
+    // Page one shows the most recent periods.
+    let keys = &keys[keys.len() - window.end..keys.len() - window.start];
+    let max = keys
+        .iter()
+        .flat_map(|key| [r.series.get(*key), r.prior_series.get(*key)])
+        .flatten()
+        .filter_map(|s| s.value(m))
+        .fold(0., f64::max);
+    if max <= 0. {
+        ui.small(translate("stats.no_metric"));
+        return;
+    }
+    ui.small(tr!(
+        "stats.peak",
+        peak = if m == COST {
+            format!("USD {max:.3}")
+        } else if m == 8 {
+            format!("{}s", max as u64)
+        } else {
+            compact(max as u64)
+        }
+    ));
+    let marks: HashSet<_> = r.marks.iter().map(|m| &m.0).collect();
+    let (area, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 190.), egui::Sense::click());
+    let rect = area.shrink2(egui::vec2(0., 12.));
+    for tick in 0..=4 {
+        ui.painter().hline(rect.x_range(), rect.bottom() - rect.height() * tick as f32 / 4.,
+            (1., ui.visuals().widgets.noninteractive.bg_stroke.color));
+    }
+    let step = rect.width() / keys.len() as f32;
+    for (j, &key) in keys.iter().enumerate() {
+        let x = rect.left() + step * (j as f32 + 0.5);
+        let hover = resp.hover_pos().is_some_and(|pos| (pos.x - x).abs() <= step / 2.);
+        let now = r.series.get(key);
+        let prior = r.prior_series.get(key);
+        let width = (step * 0.42).min(32.);
+        for (value, left, color) in
+            [(prior, x - width, ui.visuals().weak_text_color()), (now, x, crate::branding::VIOLET)]
+        {
+            if let Some(n) = value.and_then(|s| s.value(m)) {
+                let h = rect.height() * (n / max) as f32;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(left, rect.bottom() - h), egui::vec2(width, h)),
+                    2.,
+                    color,
+                );
+            }
+        }
+        if marks.contains(key) {
+            ui.painter().vline(x, rect.y_range(), (1., Color32::GOLD));
+        }
+        if hover {
+            ui.painter().vline(x, rect.y_range(), (1., ui.visuals().text_color()));
+            let label = |s: Option<&Sum>| s.map_or("—".into(), |s| s.label(m));
+            resp.clone().on_hover_text(format!(
+                "{key} · {}: {} / {}",
+                metrics()[m],
+                label(prior),
+                label(now)
+            ));
+            if resp.clicked()
+                && let Some(s) = if resp.hover_pos().is_some_and(|pos| pos.x < x) { prior } else { now }
+            {
+                *action = Some(Action::Sessions(s.sessions.clone()));
+            }
+        }
+    }
+    let ticks = keys.len().min((rect.width() / 112.) as usize).max(1);
+    for i in 0..ticks {
+        let j = i * (keys.len() - 1) / (ticks - 1).max(1);
+        let key = keys[j];
+        let pad = 50_f32.min(rect.width() / 2.);
+        let x = (rect.left() + step * (j as f32 + 0.5)).clamp(rect.left() + pad, rect.right() - pad);
+        ui.painter().text(egui::pos2(x, area.bottom()), egui::Align2::CENTER_CENTER,
+            key, egui::FontId::proportional(11.), ui.visuals().weak_text_color());
+    }
+    ui.add_space(6.);
+    ui.collapsing(translate("stats.period_table"), |ui| {
+        for &key in keys {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(key);
+                if let Some(s) = r.series.get(key) {
+                    ui.strong(s.label(m));
+                    sessions_link(ui, s, action);
+                }
+                if let Some(s) = r.prior_series.get(key) {
+                    ui.small(format!("{}: {}", translate("stats.previous"), s.label(m)));
+                    sessions_link(ui, s, action);
+                }
+            });
+        }
+    });
+}
+
+fn cell(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    tag: String,
+    s: Option<&Sum>,
+    m: usize,
+    max: f64,
+    action: &mut Option<Action>,
+) {
+    let fraction = s.and_then(|s| s.value(m)).unwrap_or(0.) / max.max(f64::EPSILON);
+    ui.painter().rect_filled(rect.shrink(1.), 2., ui.visuals().faint_bg_color);
+    ui.painter().rect_filled(
+        rect.shrink(1.),
+        2.,
+        crate::branding::VIOLET.gamma_multiply(0.10 + 0.90 * (fraction as f32).sqrt()),
+    );
+    if let Some(s) = s {
+        let resp = ui.interact(rect, ui.id().with(&tag), egui::Sense::click()).on_hover_text(format!(
+            "{tag} · {}: {}",
+            metrics()[m],
+            s.label(m)
+        ));
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_stroke(rect, 2., (1., ui.visuals().text_color()), egui::StrokeKind::Inside);
+        }
+        if resp.clicked() {
+            *action = Some(Action::Sessions(s.sessions.clone()));
+        }
+    }
+}
+
+fn activity(ui: &mut Ui, r: &Report, m: usize, range: (NaiveDate, NaiveDate), action: &mut Option<Action>) {
+    let days = [
+        translate("stats.mon"),
+        translate("stats.tue"),
+        translate("stats.wed"),
+        translate("stats.thu"),
+        translate("stats.fri"),
+        translate("stats.sat"),
+        translate("stats.sun"),
+    ];
+    ui.separator();
+    ui.strong(translate("stats.by_hour"));
+    ui.small(translate("stats.heat_help"));
+    let max = r.heat.values().filter_map(|s| s.value(m)).fold(0., f64::max);
+    let width = ((ui.available_width() - 48.) / 24.).clamp(4., 42.);
+    for (weekday, day) in days.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_sized([36., 20.], egui::Label::new(*day));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width * 24., 20.), egui::Sense::hover());
+            for h in 0..24 {
+                let pos = rect.left_top() + egui::vec2(width * h as f32, 0.);
+                cell(
+                    ui,
+                    egui::Rect::from_min_size(pos, egui::vec2(width, 20.)),
+                    format!("{day} {h:02}:00"),
+                    r.heat.get(&(weekday, h)),
+                    m,
+                    max,
+                    action,
+                );
+            }
+        });
+    }
+    ui.separator();
+    ui.strong(translate("stats.calendar"));
+    let span = (range.1 - range.0).num_days() as usize + 1;
+    let page = paginate(ui, "calendar", span, 366);
+    let start = range.1 - Duration::days((page.end - 1) as i64);
+    let end = range.1 - Duration::days(page.start as i64);
+    ui.small(tr!("stats.range", start = start, end = end));
+    let offset = start.weekday().num_days_from_monday() as usize;
+    let cols = (offset + page.len()).div_ceil(7);
+    let max = r.days.range(start..=end).filter_map(|(_, s)| s.value(m)).fold(0., f64::max);
+    let width = ((ui.available_width() - 48.) / cols as f32).clamp(4., 34.);
+    for (i, day) in days.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_sized([36., 18.], egui::Label::new(*day));
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width * cols as f32, 18.), egui::Sense::hover());
+            for j in 0..cols {
+                let Some(n) = (j * 7 + i).checked_sub(offset).filter(|&n| n < page.len()) else { continue };
+                let date = start + Duration::days(n as i64);
+                let pos = rect.left_top() + egui::vec2(width * j as f32, 0.);
+                cell(
+                    ui,
+                    egui::Rect::from_min_size(pos, egui::vec2(width, 18.)),
+                    date.to_string(),
+                    r.days.get(&date),
+                    m,
+                    max,
+                    action,
+                );
+            }
+        });
+    }
+    ui.collapsing(translate("stats.period_table"), |ui| {
+        for (date, s) in r.days.range(start..=end) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{date} · {}", s.label(m)));
+                sessions_link(ui, s, action);
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn metric_cards_align_and_switch_the_chart() {
+    let ctx = egui::Context::default();
+    let mut r = Report::default();
+    r.total.sessions.insert(1);
+    r.total.n.input = 802_840_000;
+    r.total.n.seconds = 118345;
+    r.total.unknown = true;
+    let mut metric = TOKENS;
+    for width in [600., 1260.] {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 650.))),
+            ..Default::default()
+        };
+        for phase in 0..2 {
+            let out = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| kpis(ui, &r, &mut metric, &mut None));
+            });
+            let find = |label: &str| out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None
+            }).unwrap();
+            let first = find(metrics()[TOKENS]);
+            let second = find(metrics()[0]);
+            assert!((first.top() - second.top()).abs() < 3.);
+            assert_eq!(find(metrics()[8]).top() > first.top() + 30., width < 780.);
+            assert!(find(metrics()[COST]).right() < width);
+            if phase == 0 {
+                let pos = second.center();
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+                    });
+                }
+            }
+        }
+        assert_eq!(metric, 0);
+        metric = TOKENS;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn heatmap_click_carries_the_exact_session_set() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(50., 50.), egui::vec2(20., 20.));
+    let sum = Sum { sessions: HashSet::from([1, 7]), ..Default::default() };
+    let mut action = None;
+    for phase in [None, Some(true), Some(false)] {
+        let mut input = egui::RawInput::default();
+        input.events.push(Event::PointerMoved(rect.center()));
+        if let Some(pressed) = phase {
+            input.events.push(Event::PointerButton {
+                pos: rect.center(),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                cell(ui, rect, "Mon 13:00".into(), Some(&sum), 0, 2., &mut action);
+            });
+        });
+    }
+    assert!(matches!(action,Some(Action::Sessions(ids)) if ids==sum.sessions));
+    assert!(!display("private/path", true).contains("private"));
+    assert_eq!(delta(Some(3.), Some(2.)), "+50.0%");
+    assert_eq!(delta(Some(3.), Some(0.)), "—");
+}

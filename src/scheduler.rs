@@ -1,15 +1,96 @@
 use crate::{
+    i18n::t,
     providers::ProviderId,
-    quota::{QuotaReport, QuotaState},
+    quota::{
+        QuotaReport, QuotaState,
+        cache::{self, QuotaCache},
+    },
     settings::{AppSettings, QuotaCheckScope},
     store::Profile,
 };
 use chrono::{DateTime, Duration, Local, Utc};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 pub const RATE_LIMIT_PAUSE_SECS: i64 = 30 * 60;
 pub const MAX_BACKOFF_SECS: i64 = 120 * 60;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchMode {
+    Manual,
+    #[default]
+    Suggest,
+    Confirm,
+    Automatic,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub adaptive: bool,
+    pub mode: SwitchMode,
+    pub allowed: HashSet<Uuid>,
+    same_group: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self { adaptive: true, mode: SwitchMode::Suggest, allowed: HashSet::new(), same_group: true }
+    }
+}
+
+pub fn settings_ui(ui: &mut eframe::egui::Ui, policy: &mut Policy, profiles: &[Profile], privacy: bool) {
+    ui.checkbox(&mut policy.adaptive, t("scheduler.adaptive"));
+    if policy.adaptive {
+        ui.small(t("scheduler.adaptive_help"));
+    }
+    ui.strong(t("scheduler.switch"));
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label) in [
+            (SwitchMode::Manual, t("scheduler.manual")),
+            (SwitchMode::Suggest, t("scheduler.suggest")),
+            (SwitchMode::Confirm, t("scheduler.confirm")),
+            (SwitchMode::Automatic, t("scheduler.automatic")),
+        ] {
+            ui.radio_value(&mut policy.mode, mode, label);
+        }
+    });
+    if policy.mode == SwitchMode::Manual {
+        return;
+    }
+    ui.small(t("scheduler.threshold_help"));
+    ui.checkbox(&mut policy.same_group, t("scheduler.same_group"));
+    if policy.mode != SwitchMode::Automatic {
+        return;
+    }
+    ui.label(t("scheduler.optin"));
+    if privacy {
+        ui.small(t("scheduler.private"));
+        return;
+    }
+    for profile in profiles.iter().filter(|p| p.info.auth_kind == "oauth" && p.provider != ProviderId::Agy)
+    {
+        let mut selected = policy.allowed.contains(&profile.id);
+        if ui
+            .push_id(profile.id, |ui| {
+                ui.checkbox(
+                    &mut selected,
+                    format!("{} · {}", profile.provider.display_name(), profile.display_name()),
+                )
+            })
+            .inner
+            .changed()
+        {
+            if selected {
+                policy.allowed.insert(profile.id);
+            } else {
+                policy.allowed.remove(&profile.id);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ProviderScheduleState {
@@ -29,84 +110,219 @@ pub struct LowQuotaAlert {
     pub reset_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Suggestion {
+    pub from: Uuid,
+    pub to: Uuid,
+    pub remaining: f32,
+    pub minimum: f32,
+}
+
+fn usable_windows(
+    entry: &cache::Entry,
+    now: DateTime<Utc>,
+) -> Option<(&[crate::quota::QuotaWindow], bool)> {
+    if entry.error.is_some() || entry.report.fetched_at > now || cache::stale(&entry.report, now) {
+        return None;
+    }
+    let QuotaState::Ok { windows, limit_reached, .. } = &entry.report.state else { return None };
+    if !windows.iter().any(|w| !w.disabled)
+        || windows.iter().any(|w| !w.disabled && !(0.0..=100.0).contains(&w.remaining_percent))
+    {
+        return None;
+    }
+    Some((windows, *limit_reached))
+}
+
+pub fn recommend(
+    profiles: &[Profile],
+    quotas: &QuotaCache,
+    active: Uuid,
+    settings: &AppSettings,
+    now: DateTime<Utc>,
+) -> Option<Suggestion> {
+    let policy = &settings.quota_policy;
+    let automatic = policy.mode == SwitchMode::Automatic;
+    if policy.mode == SwitchMode::Manual
+        || settings.archived.contains(&active)
+        || (automatic && !policy.allowed.contains(&active))
+    {
+        return None;
+    }
+    let current = profiles.iter().find(|p| p.id == active && p.info.auth_kind == "oauth")?;
+    if crate::discovery::expiry(&current.info).is_some_and(|at| at <= now) {
+        return None;
+    }
+    let pid = current.provider;
+    if automatic && pid == ProviderId::Agy {
+        return None;
+    }
+    let (source, reached) = usable_windows(quotas.get(pid, active)?, now)?;
+    let threshold = f32::from(settings.low_quota_threshold_percent);
+    let remaining = source.iter().filter(|w| !w.disabled).map(|w| w.remaining_percent).reduce(f32::min)?;
+    if !reached && remaining >= threshold {
+        return None;
+    }
+    let (minimum, _, to) = profiles
+        .iter()
+        .filter_map(|p| {
+            if p.provider != pid
+                || p.id == active
+                || p.info.auth_kind != "oauth"
+                || crate::discovery::expiry(&p.info).is_some_and(|at| at <= now)
+                || settings.archived.contains(&p.id)
+                || (automatic && !policy.allowed.contains(&p.id))
+                || (policy.same_group && settings.groups.get(&p.id) != settings.groups.get(&active))
+            {
+                return None;
+            }
+            let (windows, exhausted) = usable_windows(quotas.get(pid, p.id)?, now)?;
+            if exhausted
+                || source.iter().filter(|w| !w.disabled).any(|w| {
+                    !windows.iter().any(|other| {
+                        !other.disabled
+                            && (w.label == other.label
+                                || crate::i18n::relocalize(&other.label)
+                                    == crate::i18n::relocalize(&w.label))
+                    })
+                })
+            {
+                return None;
+            }
+            let mut minimum = 100_f32;
+            let mut total = 0.;
+            let mut n = 0;
+            for window in windows.iter().filter(|w| !w.disabled) {
+                minimum = minimum.min(window.remaining_percent);
+                total += window.remaining_percent;
+                n += 1;
+            }
+            (minimum > threshold).then_some((minimum, total / n as f32, p.id))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))?;
+    Some(Suggestion { from: active, to, remaining, minimum })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SchedulerState {
     pub providers: HashMap<ProviderId, ProviderScheduleState>,
     pub alerted_low_windows: HashMap<(Uuid, String), Option<DateTime<Utc>>>,
+    profiles: HashMap<Uuid, ProviderScheduleState>,
+    queues: HashMap<ProviderId, VecDeque<(Uuid, bool)>>,
+    pub pending: HashSet<ProviderId>,
+    pub last_action: HashMap<ProviderId, DateTime<Utc>>,
 }
 
 impl SchedulerState {
-    pub fn is_provider_due(
+    // A present queue owns a worker even while that worker has popped its last job.
+    pub fn enqueue(&mut self, pid: ProviderId, id: Uuid, scheduled: bool, priority: bool) -> bool {
+        let start = !self.queues.contains_key(&pid);
+        let queue = self.queues.entry(pid).or_default();
+        if priority {
+            queue.push_front((id, scheduled));
+        } else {
+            queue.push_back((id, scheduled));
+        }
+        start
+    }
+
+    pub fn next_job(&mut self, pid: ProviderId) -> Option<(Uuid, bool)> {
+        let job = self.queues.get_mut(&pid)?.pop_front();
+        if job.is_none() {
+            self.queues.remove(&pid);
+        }
+        job
+    }
+
+    pub fn busy(&self, pid: ProviderId) -> bool {
+        self.queues.contains_key(&pid)
+    }
+
+    pub fn blocked_until(
         &self,
-        provider: ProviderId,
+        pid: ProviderId,
+        cache: &QuotaCache,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        self.providers
+            .get(&pid)
+            .and_then(|st| st.rate_limited_until)
+            .max(cache.pause_until(pid))
+            .filter(|until| *until > now)
+    }
+
+    pub fn due(
+        &self,
+        profile: &Profile,
+        entry: Option<&cache::Entry>,
         settings: &AppSettings,
+        active: bool,
+        running: bool,
         now: DateTime<Utc>,
     ) -> bool {
-        if !settings.auto_check_quota {
+        if !settings.auto_check_quota || settings.archived.contains(&profile.id) {
             return false;
         }
-        let Some(state) = self.providers.get(&provider) else {
+        let state = self.profiles.get(&profile.id);
+        if state.and_then(|st| st.next_allowed_at).is_some_and(|until| until > now) {
+            return false;
+        }
+        let Some(entry) = entry else { return true };
+        let latest = entry.error.as_ref().unwrap_or(&entry.report);
+        let last = latest.fetched_at;
+        if last > now {
             return true;
-        };
-        if state.rate_limited_until.is_some_and(|until| until > now) {
-            return false;
         }
-        if state.next_allowed_at.is_some_and(|until| until > now) {
-            return false;
+        if matches!(&latest.state, QuotaState::Message(s) if crate::i18n::matches("quota.mod.expired", s)) {
+            return profile.updated_at > last;
         }
-        match state.last_attempt_at {
-            None => true,
-            Some(last) => now >= last + Duration::minutes(i64::from(settings.quota_interval_minutes)),
-        }
-    }
-
-    pub fn mark_skipped_cycle(
-        &mut self,
-        provider: ProviderId,
-        settings: &AppSettings,
-        now: DateTime<Utc>,
-    ) {
-        let entry = self.providers.entry(provider).or_default();
-        entry.last_attempt_at = Some(now);
-        entry.next_allowed_at =
-            Some(now + Duration::minutes(i64::from(settings.quota_interval_minutes)));
-    }
-
-    pub fn record_outcome(
-        &mut self,
-        provider: ProviderId,
-        state: &QuotaState,
-        settings: &AppSettings,
-        now: DateTime<Utc>,
-    ) {
-        let entry = self.providers.entry(provider).or_default();
-        entry.last_attempt_at = Some(now);
-        let interval = Duration::minutes(i64::from(settings.quota_interval_minutes));
-
-        match state {
-            QuotaState::Ok { .. } | QuotaState::Message(_) | QuotaState::Warning(_) => {
-                entry.consecutive_errors = 0;
-                if entry.rate_limited_until.is_some_and(|until| until <= now) {
-                    entry.rate_limited_until = None;
+        let mut minutes = i64::from(settings.quota_interval_minutes);
+        if settings.quota_policy.adaptive {
+            if let QuotaState::Ok { windows, .. } = &latest.state {
+                if windows
+                    .iter()
+                    .any(|w| !w.disabled && w.reset_at.is_some_and(|at| at > last && at <= now))
+                {
+                    return true;
                 }
-                entry.next_allowed_at = Some(now + interval);
-            }
-            QuotaState::RateLimited(_) => {
-                entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
-                let until = now + Duration::seconds(RATE_LIMIT_PAUSE_SECS);
-                entry.rate_limited_until = Some(until);
-                entry.next_allowed_at = Some(until);
-            }
-            QuotaState::Error(_) => {
-                entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
-                let base_secs = i64::from(settings.quota_interval_minutes) * 60;
-                let shift = entry.consecutive_errors.min(4);
-                let backoff_secs = base_secs
-                    .saturating_mul(1_i64 << shift)
-                    .min(MAX_BACKOFF_SECS);
-                entry.next_allowed_at = Some(now + Duration::seconds(backoff_secs));
+                let low = windows.iter().any(|w| {
+                    !w.disabled && w.remaining_percent < f32::from(settings.low_quota_threshold_percent)
+                });
+                minutes = if !active {
+                    minutes.max(60)
+                } else if !running {
+                    minutes.max(30)
+                } else if low {
+                    5
+                } else {
+                    minutes
+                };
             }
         }
+        now - last >= Duration::minutes(minutes)
+    }
+
+    pub fn record_outcome(&mut self, profile: &Profile, report: &QuotaReport, settings: &AppSettings) {
+        let now = report.fetched_at;
+        let provider = self.providers.entry(profile.provider).or_default();
+        provider.last_attempt_at = Some(now);
+        let entry = self.profiles.entry(profile.id).or_default();
+        entry.last_attempt_at = Some(now);
+        if let QuotaState::RateLimited(_) = &report.state {
+            provider.rate_limited_until = provider.rate_limited_until.max(Some(report.pause_until()));
+        }
+        if matches!(report.state, QuotaState::Error(_) | QuotaState::Warning(_)) {
+            entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+            let base_secs = i64::from(settings.quota_interval_minutes) * 60;
+            let backoff = (base_secs * (1_i64 << entry.consecutive_errors.min(4))).min(MAX_BACKOFF_SECS);
+            entry.next_allowed_at = Some(now + Duration::seconds(backoff));
+        } else {
+            entry.consecutive_errors = 0;
+            entry.next_allowed_at = None;
+        }
+        // Provider summary is informational only. Per-account backoff never pauses siblings.
+        provider.next_allowed_at = entry.next_allowed_at;
+        provider.consecutive_errors = entry.consecutive_errors;
     }
 
     pub fn evaluate_low_quota_alerts(
@@ -139,7 +355,11 @@ impl SchedulerState {
                     alerts.push(LowQuotaAlert {
                         provider: profile.provider,
                         profile_id: profile.id,
-                        profile_name: profile.name.clone(),
+                        profile_name: if settings.privacy {
+                            profile.provider.display_name().into()
+                        } else {
+                            profile.name.clone()
+                        },
                         window_label: window.label.clone(),
                         remaining_percent: window.remaining_percent,
                         reset_at: window.reset_at,
@@ -174,23 +394,25 @@ pub fn select_profiles_for_scheduled_check(
             .filter(|id| profiles.iter().any(|p| p.id == *id && is_eligible_oauth(p)))
             .into_iter()
             .collect(),
-        QuotaCheckScope::AllOAuth => profiles
-            .iter()
-            .filter(|p| is_eligible_oauth(p))
-            .map(|p| p.id)
-            .collect(),
+        QuotaCheckScope::AllOAuth => {
+            profiles.iter().filter(|p| is_eligible_oauth(p)).map(|p| p.id).collect()
+        }
     }
 }
 
 pub fn format_low_quota_alert(alert: &LowQuotaAlert) -> (String, String) {
-    let title = tr!("scheduler.alert", tool=alert.provider.display_name());
+    let title = tr!("scheduler.alert", tool = alert.provider.display_name());
     let reset_part = alert
         .reset_at
-        .map(|dt| {
-            tr!("scheduler.reset", time=dt.with_timezone(&Local).format("%H:%M"))
-        })
+        .map(|dt| tr!("scheduler.reset", time = dt.with_timezone(&Local).format("%H:%M")))
         .unwrap_or_default();
-    let body = tr!("scheduler.remaining", name=&alert.profile_name, window=crate::i18n::relocalize(&alert.window_label), percent=format!("{:.0}",alert.remaining_percent), reset=reset_part);
+    let body = tr!(
+        "scheduler.remaining",
+        name = &alert.profile_name,
+        window = crate::i18n::relocalize(&alert.window_label),
+        percent = format!("{:.0}", alert.remaining_percent),
+        reset = reset_part
+    );
     (title, body)
 }
 
@@ -207,10 +429,7 @@ mod tests {
             name: name.to_owned(),
             label: Some(name.to_owned()),
             plan: None,
-            info: ProfileInfo {
-                auth_kind: auth_kind.to_owned(),
-                ..Default::default()
-            },
+            info: ProfileInfo { auth_kind: auth_kind.to_owned(), ..Default::default() },
             note: None,
             color_tag: crate::store::ColorTag::None,
             created_at: now,
@@ -219,83 +438,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn respects_auto_toggle_and_interval() {
-        let mut sched = SchedulerState::default();
-        let mut settings = AppSettings::default();
-        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-
-        assert!(!sched.is_provider_due(ProviderId::Codex, &settings, t0));
-
-        settings.auto_check_quota = true;
-        settings.quota_interval_minutes = 15;
-        assert!(sched.is_provider_due(ProviderId::Codex, &settings, t0));
-
-        sched.record_outcome(
-            ProviderId::Codex,
-            &QuotaState::Message("ok".into()),
-            &settings,
-            t0,
-        );
-        assert!(!sched.is_provider_due(
-            ProviderId::Codex,
-            &settings,
-            t0 + Duration::minutes(14)
-        ));
-        assert!(sched.is_provider_due(
-            ProviderId::Codex,
-            &settings,
-            t0 + Duration::minutes(15)
-        ));
+    fn report(at: DateTime<Utc>, values: &[f32]) -> QuotaReport {
+        QuotaReport {
+            fetched_at: at,
+            ..QuotaReport::now(QuotaState::Ok {
+                plan: None,
+                windows: values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &remaining_percent)| QuotaWindow {
+                        label: i.to_string(),
+                        remaining_percent,
+                        reset_at: Some(at + Duration::hours(5)),
+                        disabled: false,
+                    })
+                    .collect(),
+                limit_reached: false,
+            })
+        }
     }
 
     #[test]
-    fn applies_exponential_backoff_and_30min_pause_on_429() {
+    fn respects_toggle_interval_and_adaptive_context() {
+        let profile = make_profile(ProviderId::Codex, "A", "oauth");
+        let sched = SchedulerState::default();
+        let mut settings = AppSettings::default();
+        let now = Utc::now();
+        assert!(!sched.due(&profile, None, &settings, true, true, now));
+        settings.auto_check_quota = true;
+        let mut cache = QuotaCache::default();
+        cache.record(profile.provider, profile.id, report(now, &[8.]));
+        let entry = cache.get(profile.provider, profile.id);
+        assert!(!sched.due(&profile, entry, &settings, true, true, now + Duration::minutes(4)));
+        assert!(sched.due(&profile, entry, &settings, true, true, now + Duration::minutes(5)));
+        assert!(!sched.due(&profile, entry, &settings, true, false, now + Duration::minutes(15)));
+        assert!(!sched.due(&profile, entry, &settings, false, true, now + Duration::minutes(30)));
+        settings.quota_policy.adaptive = false;
+        assert!(!sched.due(&profile, entry, &settings, true, true, now + Duration::minutes(14)));
+        assert!(sched.due(&profile, entry, &settings, true, true, now + Duration::minutes(15)));
+    }
+
+    #[test]
+    fn reset_expiry_archive_and_profile_updates_override_adaptive_interval() {
+        let mut profile = make_profile(ProviderId::Codex, "A", "oauth");
+        let sched = SchedulerState::default();
+        let mut settings = AppSettings { auto_check_quota: true, ..Default::default() };
+        let now = Utc::now();
+        let mut cache = QuotaCache::default();
+        let mut sample = report(now, &[5.]);
+        if let QuotaState::Ok { windows, .. } = &mut sample.state {
+            windows[0].reset_at = Some(now + Duration::minutes(2));
+        }
+        cache.record(profile.provider, profile.id, sample);
+        let entry = cache.get(profile.provider, profile.id);
+        let later = now + Duration::minutes(3);
+        assert!(sched.due(&profile, entry, &settings, false, false, later));
+        settings.archived.insert(profile.id);
+        assert!(!sched.due(&profile, entry, &settings, false, false, later));
+        settings.archived.clear();
+        cache.record(
+            profile.provider,
+            profile.id,
+            QuotaReport::now(QuotaState::Message(crate::quota::expired_message().into())),
+        );
+        let entry = cache.get(profile.provider, profile.id);
+        assert!(!sched.due(&profile, entry, &settings, true, true, now + Duration::days(1)));
+        profile.updated_at = now + Duration::minutes(1);
+        assert!(sched.due(&profile, entry, &settings, true, true, later));
+    }
+
+    #[test]
+    fn independent_backoff_and_shared_pause_even_after_restart() {
         let mut sched = SchedulerState::default();
-        let settings = AppSettings {
-            auto_check_quota: true,
-            quota_interval_minutes: 5,
-            ..AppSettings::default()
-        };
-        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let settings =
+            AppSettings { auto_check_quota: true, quota_interval_minutes: 5, ..Default::default() };
+        let pid = ProviderId::Claude;
+        let a = make_profile(pid, "A", "oauth");
+        let b = make_profile(pid, "B", "oauth");
+        let now = Utc::now();
+        let mut error = QuotaReport::now(QuotaState::Error("net".into()));
+        error.fetched_at = now;
+        sched.record_outcome(&a, &error, &settings);
+        sched.record_outcome(&b, &report(now, &[80.]), &settings);
+        assert!(!sched.due(&a, None, &settings, true, true, now + Duration::minutes(9)));
+        assert!(sched.due(&a, None, &settings, true, true, now + Duration::minutes(10)));
+        assert!(sched.due(&b, None, &settings, true, true, now));
+        let mut cache = QuotaCache::default();
+        error.state = QuotaState::RateLimited("429".into());
+        sched.record_outcome(&a, &error, &settings);
+        assert_eq!(sched.blocked_until(pid, &cache, now), Some(now + Duration::minutes(30)));
+        error.retry_after = Some(now + Duration::hours(2));
+        sched.record_outcome(&a, &error, &settings);
+        sched.record_outcome(&b, &report(now, &[70.]), &settings);
+        assert_eq!(sched.blocked_until(pid, &cache, now), error.retry_after);
+        cache.record(pid, a.id, error);
+        let sched = SchedulerState::default();
+        assert_eq!(sched.blocked_until(pid, &cache, now), Some(now + Duration::hours(2)));
+        assert_eq!(sched.blocked_until(pid, &cache, now + Duration::hours(2)), None);
+        assert_eq!(sched.blocked_until(ProviderId::Codex, &cache, now), None);
+    }
 
-        // First error: 5m * 2^1 = 10m
-        sched.record_outcome(
-            ProviderId::Claude,
-            &QuotaState::Error("net".into()),
-            &settings,
-            t0,
-        );
-        assert!(!sched.is_provider_due(
-            ProviderId::Claude,
-            &settings,
-            t0 + Duration::minutes(9)
-        ));
-        assert!(sched.is_provider_due(
-            ProviderId::Claude,
-            &settings,
-            t0 + Duration::minutes(10)
-        ));
+    #[test]
+    fn provider_workers_prioritize_active_and_drain_once() {
+        let mut sched = SchedulerState::default();
+        let pid = ProviderId::Codex;
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(sched.enqueue(pid, a, true, false));
+        assert!(!sched.enqueue(pid, b, false, true));
+        assert_eq!(sched.next_job(pid), Some((b, false)));
+        assert_eq!(sched.next_job(pid), Some((a, true)));
+        assert!(sched.busy(pid));
+        assert_eq!(sched.next_job(pid), None);
+        assert!(!sched.busy(pid));
+    }
 
-        // 429 rate limit: pause 30 minutes for that provider only
-        let t1 = t0 + Duration::minutes(10);
-        sched.record_outcome(
-            ProviderId::Claude,
-            &QuotaState::RateLimited("429".into()),
-            &settings,
-            t1,
-        );
-        assert!(!sched.is_provider_due(
-            ProviderId::Claude,
-            &settings,
-            t1 + Duration::minutes(29)
-        ));
-        assert!(sched.is_provider_due(
-            ProviderId::Claude,
-            &settings,
-            t1 + Duration::minutes(30)
-        ));
-        assert!(sched.is_provider_due(ProviderId::Codex, &settings, t1));
+    #[test]
+    fn ranking_uses_weakest_window_freshness_groups_and_auto_allowlist() {
+        let pid = ProviderId::Codex;
+        let profiles = ["A", "B", "C", "D"].map(|name| make_profile(pid, name, "oauth"));
+        let mut settings = AppSettings::default();
+        let mut cache = QuotaCache::default();
+        let now = Utc::now();
+        for (profile, values) in profiles.iter().zip([&[8., 82.][..], &[95., 4.], &[74., 68.], &[99.]]) {
+            cache.record(pid, profile.id, report(now, values));
+        }
+        let a = profiles[0].id;
+        let c = profiles[2].id;
+        assert_eq!(recommend(&profiles, &cache, a, &settings, now).unwrap().to, c);
+        let mut expired = profiles.clone();
+        expired[2].info.expires_at = Some(now.timestamp().to_string());
+        assert!(recommend(&expired, &cache, a, &settings, now).is_none());
+        assert!(recommend(&profiles, &cache, a, &settings, now + Duration::hours(2)).is_none());
+        settings.groups.insert(a, "team".into());
+        assert!(recommend(&profiles, &cache, a, &settings, now).is_none());
+        settings.groups.insert(c, "team".into());
+        settings.quota_policy.mode = SwitchMode::Automatic;
+        settings.quota_policy.allowed.insert(c);
+        assert!(recommend(&profiles, &cache, a, &settings, now).is_none());
+        settings.quota_policy.allowed.insert(a);
+        assert_eq!(recommend(&profiles, &cache, a, &settings, now).unwrap().to, c);
+        cache.record(pid, c, QuotaReport::now(QuotaState::Error("offline".into())));
+        assert!(recommend(&profiles, &cache, a, &settings, now).is_none());
     }
 
     #[test]
@@ -395,9 +678,7 @@ mod tests {
             }],
             limit_reached: false,
         });
-        assert!(sched
-            .evaluate_low_quota_alerts(&profile, &ok_report, &settings)
-            .is_empty());
+        assert!(sched.evaluate_low_quota_alerts(&profile, &ok_report, &settings).is_empty());
 
         // Dropping again fires a new alert
         let third = sched.evaluate_low_quota_alerts(&profile, &low_report, &settings);

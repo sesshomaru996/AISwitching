@@ -25,7 +25,7 @@ impl ProviderId {
     }
 
     pub fn display_name(self) -> &'static str {
-        match self { Self::Codex => "Codex", Self::Claude => "Claude Code", Self::Agy => "agy" }
+        match self { Self::Codex => "Codex", Self::Claude => "Claude Code", Self::Agy => "Antigravity" }
     }
 }
 
@@ -142,6 +142,7 @@ pub(crate) fn decode_base64(input: &str, url: bool) -> Result<Vec<u8>> {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ProfileInfo {
+    #[serde(default)] pub origin: Option<String>,
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub organization: Option<String>,
@@ -152,6 +153,15 @@ pub struct ProfileInfo {
     #[serde(default)] pub model: Option<String>,
 }
 
+pub(crate) fn codex_endpoint_base(doc: &toml_edit::DocumentMut) -> Option<&str> {
+    let id = doc.get("model_provider").map_or(Some("openai"), |v| v.as_str())?;
+    if id == "openai" {
+        doc.get("openai_base_url").map_or(Some("https://api.openai.com/v1"), |v| v.as_str())
+    } else {
+        doc.get("model_providers")?.get(id)?.get("base_url")?.as_str()
+    }
+}
+
 pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
     let string = |value: &Value| token(value).map(str::to_owned);
     match snapshot {
@@ -159,8 +169,7 @@ pub fn profile_info(snapshot: &Snapshot) -> ProfileInfo {
             let (url, model) = match provider {
                 ProviderId::Claude => { let v: Value = serde_json::from_str(config).unwrap_or_default(); (string(&v["ANTHROPIC_BASE_URL"]), string(&v["ANTHROPIC_MODEL"])) }
                 ProviderId::Codex => { let doc = config.parse::<toml_edit::DocumentMut>().unwrap_or_default();
-                    let id = doc.get("model_provider").and_then(|v| v.as_str()).unwrap_or("");
-                    (doc.get("openai_base_url").and_then(|v| v.as_str()).or_else(|| doc.get("model_providers").and_then(|v| v.get(id)).and_then(|v| v.get("base_url")).and_then(|v| v.as_str())).map(str::to_owned), doc.get("model").and_then(|v| v.as_str()).map(str::to_owned)) }
+                    (codex_endpoint_base(&doc).map(str::to_owned), doc.get("model").and_then(|v| v.as_str()).map(str::to_owned)) }
                 _ => (None, None),
             };
             ProfileInfo { auth_kind: "endpoint".into(), base_url: url.filter(|s| !s.contains('@') && !s.contains('?') && !s.contains('#')), model, ..Default::default() }

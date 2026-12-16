@@ -2,7 +2,7 @@ use crate::i18n::t;
 use super::{
     EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
     file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
-    read_head_and_tail, truncate_text, update_time_bounds,
+    Activity, truncate_text, update_time_bounds,
 };
 use crate::providers::ProviderId;
 use chrono::{DateTime, Utc};
@@ -69,6 +69,19 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         };
         let payload = &v["payload"];
 
+        parsed.activity = match (kind, payload["type"].as_str().unwrap_or("")) {
+            ("event_msg", "task_complete") if !payload["error"].is_null() => Activity::Error,
+            ("event_msg", "error") => Activity::Error,
+            ("event_msg", "task_complete") => Activity::Completed,
+            ("event_msg", "exec_approval_request" | "apply_patch_approval_request") => Activity::Approval,
+            ("event_msg", "request_user_input") => Activity::Input,
+            ("response_item", "function_call" | "custom_tool_call") if payload["name"] == "request_user_input" => Activity::Input,
+            ("response_item", "function_call" | "custom_tool_call") => Activity::Tool,
+            ("event_msg", "task_started" | "user_message" | "turn_aborted" | "shutdown" | "shutdown_complete") |
+            ("response_item", "function_call_output" | "custom_tool_call_output") => Activity::default(),
+            ("response_item", "message") if payload["role"] == "user" => Activity::default(),
+            _ => parsed.activity,
+        };
         // Token accounting and other metadata must not reopen a completed turn.
         match (kind, payload["type"].as_str().unwrap_or("")) {
             ("event_msg", "task_complete" | "turn_aborted" | "shutdown" | "shutdown_complete") => {
@@ -230,6 +243,13 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             });
                         }
                     }
+                    "error" => {
+                        parsed.events.push(SessionEvent {
+                            time: ts, kind: EventKind::System,
+                            text: tr!("sessions.error", message = json_str(&payload["message"]).unwrap_or_else(|| t("sessions.unknown_error").into())),
+                            tool_name: None,
+                        });
+                    }
                     "turn_aborted" => {
                         let reason = json_str(&payload["reason"]).unwrap_or_else(|| t("sessions.cancelled").into());
                         parsed.events.push(SessionEvent {
@@ -261,6 +281,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 }
 
 pub fn scan_sessions(
+    cache: &mut super::SummaryCache,
     codex_home: &Path,
     codex_proc_running: bool,
     now: DateTime<Utc>,
@@ -274,21 +295,14 @@ pub fn scan_sessions(
     let sessions_root = codex_home.join("sessions");
     if sessions_root.is_dir() {
         collect_rollout_files(&sessions_root, 5, &mut rollout_files);
+        collect_rollout_files(&codex_home.join("archived_sessions"), 5, &mut rollout_files);
     } else {
         collect_rollout_files(codex_home, 2, &mut rollout_files);
     }
 
     let mut summaries = Vec::with_capacity(rollout_files.len());
     for path in rollout_files {
-        let Ok((head, tail, file_size)) = read_head_and_tail(&path) else {
-            continue;
-        };
-        let mut combined = head;
-        if !tail.is_empty() {
-            combined.push(b'\n');
-            combined.extend_from_slice(&tail);
-        }
-        let parsed = parse_bytes(&combined);
+        let Ok((parsed, file_size)) = cache.read(&path, parse_bytes) else { continue; };
 
         let id = parsed
             .id
@@ -326,6 +340,9 @@ pub fn scan_sessions(
             started: parsed.started.or(last_activity),
             last_activity,
             status,
+            instance: None,
+            profile_id: None,
+            activity: parsed.activity,
             account_label: None,
             title,
             model: parsed.model,
@@ -512,7 +529,7 @@ mod tests {
         let mut log = include_str!("../../tests/fixtures/sessions/codex/turn.jsonl").to_owned();
         std::fs::write(&path, &log).unwrap();
         let now = file_mtime_utc(&path).unwrap();
-        let status = |proc, time| scan_sessions(&tmp.0, proc, time)[0].status;
+        let status = |proc, time| scan_sessions(&mut Default::default(), &tmp.0, proc, time)[0].status;
         assert_eq!(status(false, now), SessionStatus::Running);
 
         let locks = tmp.0.join("thread-writer-locks");
@@ -574,7 +591,7 @@ mod tests {
         .unwrap();
 
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
-        let scanned = scan_sessions(&tmp.0, false, now);
+        let scanned = scan_sessions(&mut Default::default(), &tmp.0, false, now);
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].title, "Inspect workspace crates");
         assert_eq!(scanned[0].status, SessionStatus::Finished);

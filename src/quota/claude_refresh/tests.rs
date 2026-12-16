@@ -281,17 +281,18 @@ fn live_adapter_backs_up_and_verifies_fixture_files() {
     let mut vault = Vault::empty(root.0.join("vault"));
     let id = vault.save(&claude, None, "fixture", saved.clone()).unwrap();
     let mut logs = LogBuffer::default();
-    let mut store = LiveStore { vault: &vault, claude: &claude, logs: &mut logs, id };
+    let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
     let pending = begin(&mut store, saved.clone(), now(), Instant::now(), &mut None).unwrap().unwrap();
     assert!(store.last_backup().unwrap().is_some());
-    let backup = fs::read_dir(vault.backup_root().join(BACKUP_GROUP)).unwrap()
+    let backup = fs::read_dir(store.vault.backup_root().join(BACKUP_GROUP)).unwrap()
         .next().unwrap().unwrap().path().join("backup.dpapi");
     let originals: Value = serde_json::from_slice(&dpapi::open(&fs::read(backup).unwrap()).unwrap()).unwrap();
     assert_eq!(originals[0]["bytes"], json!(credentials));
     assert_eq!(originals[1]["bytes"], json!(serde_json::to_vec(account.as_ref().unwrap()).unwrap()));
     let fields = send(&success(), &pending).unwrap();
     let updated = finish(&mut store, pending, fields).unwrap();
-    assert_eq!(vault.snapshot(id).unwrap(), updated);
+    assert_eq!(store.vault.snapshot(id).unwrap(), updated);
+    assert_eq!(store.vault.profiles()[0].info.expires_at, crate::providers::profile_info(&updated).expires_at);
     assert_eq!(claude.capture().unwrap(), updated);
     assert!(!store.compare_write(&saved, &updated).unwrap());
     assert!(fs::read_to_string(claude.global().unwrap()).unwrap().contains("\"keep\":true"));

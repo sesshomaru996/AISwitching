@@ -23,6 +23,14 @@ impl AgySource {
             Self::File => "file",
         }
     }
+
+    pub(crate) fn plan_context(self, auth: &Value) -> &Value {
+        // Unified payloads retain unbound metadata across account switches; file mirrors can be stale.
+        match self {
+            Self::Legacy => auth,
+            Self::Unified | Self::File => &Value::Null,
+        }
+    }
 }
 
 pub fn unknown_label() -> &'static str {
@@ -156,7 +164,7 @@ impl<C: Credentials> Agy<C> {
 
 impl<C: Credentials> Provider for Agy<C> {
     fn id(&self) -> ProviderId { ProviderId::Agy }
-    fn display_name(&self) -> &'static str { "agy" }
+    fn display_name(&self) -> &'static str { ProviderId::Agy.display_name() }
 
     fn capture_optional(&self) -> Result<Option<Snapshot>> {
         let mut cred_present = false;
@@ -318,14 +326,15 @@ impl<C: Credentials> Provider for Agy<C> {
     }
 
     fn identity(&self, snapshot: &Snapshot) -> Identity {
-        let Snapshot::Agy { primary, .. } = snapshot else { return Identity::default() };
+        let Snapshot::Agy { primary, source, possibly_stale, .. } = snapshot else { return Identity::default() };
         let value = parse(primary).unwrap_or_default();
         let claims = claims(&value);
         // Display hints must never authorize deduplication or token write-back.
         let key = token(&claims["sub"]).or_else(|| token(&claims["email"])).map(str::to_lowercase);
         let email = resolve_email(&value, token(&value["email"]), None)
             .or_else(|| self.local_email(&value));
-        Identity { label: Some(email.unwrap_or_else(|| unknown_label().into())), key, plan: None }
+        let plan = if *possibly_stale { None } else { crate::quota::agy::tier(source.plan_context(&value)) };
+        Identity { label: Some(email.unwrap_or_else(|| unknown_label().into())), key, plan }
     }
 }
 
@@ -397,6 +406,25 @@ mod tests {
         assert_eq!(payload(b"go-keyring-base64:eyJ0b2tlbiI6e319").unwrap(), br#"{"token":{}}"#);
         assert_eq!(payload(FIXTURE).unwrap(), FIXTURE);
         assert!(payload(b"go-keyring-base64:%%%").is_err());
+    }
+
+    #[test]
+    fn only_unmerged_current_metadata_can_supply_a_local_plan() {
+        let agy = Agy { gemini: PathBuf::new(), credentials: FakeCredentials::default() };
+        for (source, possibly_stale, expected) in [
+            (AgySource::Legacy, false, Some("PRO")),
+            (AgySource::Legacy, true, None),
+            (AgySource::Unified, false, None),
+            (AgySource::File, true, None),
+        ] {
+            let snapshot = Snapshot::Agy {
+                primary: br#"{"paidTier":{"id":"g1-pro-tier"},"id_token_email":"example@example.test"}"#.to_vec(),
+                unified: None,
+                source,
+                possibly_stale,
+            };
+            assert_eq!(agy.identity(&snapshot).plan.as_deref(), expected);
+        }
     }
 
     #[test]

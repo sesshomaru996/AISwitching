@@ -2,7 +2,7 @@ use crate::i18n::t;
 use super::{
     EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
     file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
-    read_head_and_tail, truncate_text, update_time_bounds,
+    Activity, truncate_text, update_time_bounds,
 };
 use crate::providers::ProviderId;
 use chrono::{DateTime, Utc};
@@ -132,6 +132,15 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
         let step_type = v["type"].as_str().unwrap_or("");
         let source = v["source"].as_str().unwrap_or("");
 
+        parsed.activity = match (step_type, v["status"].as_str().unwrap_or("")) {
+            (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => Activity::Error,
+            (_, "WAITING_FOR_APPROVAL") => Activity::Approval,
+            (_, "WAITING_FOR_INPUT") => Activity::Input,
+            ("PLANNER_RESPONSE", "DONE") if v["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) => Activity::Tool,
+            ("PLANNER_RESPONSE", "DONE") => Activity::Completed,
+            (_, "RUNNING") | ("USER_INPUT" | "GENERIC", _) => Activity::default(),
+            _ => parsed.activity,
+        };
         match (step_type, v["status"].as_str().unwrap_or("")) {
             (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => parsed.turn_active = false,
             ("PLANNER_RESPONSE", "DONE") => {
@@ -253,6 +262,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
 }
 
 pub fn scan_sessions(
+    cache: &mut super::SummaryCache,
     gemini_dir: &Path,
     agy_proc_running: bool,
     now: DateTime<Utc>,
@@ -299,15 +309,7 @@ pub fn scan_sessions(
                     continue;
                 }
 
-                let Ok((head, tail, file_size)) = read_head_and_tail(&transcript_path) else {
-                    continue;
-                };
-                let mut combined = head;
-                if !tail.is_empty() {
-                    combined.push(b'\n');
-                    combined.extend_from_slice(&tail);
-                }
-                let parsed = parse_transcript_bytes(&combined);
+                let Ok((parsed, file_size)) = cache.read(&transcript_path, parse_transcript_bytes) else { continue; };
 
                 let hist = history.get(&id);
                 let mtime = file_mtime_utc(&transcript_path);
@@ -327,7 +329,7 @@ pub fn scan_sessions(
                 let title = hist
                     .and_then(|h| h.display.clone())
                     .or(parsed.title)
-                    .unwrap_or_else(|| tr!("sessions.fallback", tool = "agy", id = truncate_text(&id, 12)));
+                    .unwrap_or_else(|| tr!("sessions.fallback", tool = crate::providers::ProviderId::Agy.display_name(), id = truncate_text(&id, 12)));
                 let project_dir = hist.and_then(|h| h.workspace.clone());
 
                 summaries.push(SessionSummary {
@@ -338,6 +340,9 @@ pub fn scan_sessions(
                     started,
                     last_activity,
                     status,
+                    instance: None,
+                    profile_id: None,
+                    activity: parsed.activity,
                     account_label: None,
                     title,
                     model: parsed.model,
@@ -392,7 +397,7 @@ pub fn scan_sessions(
             let status = determine_status(false, has_lock || agy_proc_running, last_activity, now);
             let title = hist
                 .and_then(|h| h.display.clone())
-                .unwrap_or_else(|| tr!("sessions.fallback", tool = "agy", id = truncate_text(&id, 12)));
+                .unwrap_or_else(|| tr!("sessions.fallback", tool = crate::providers::ProviderId::Agy.display_name(), id = truncate_text(&id, 12)));
 
             summaries.push(SessionSummary {
                 pid: None,
@@ -402,6 +407,9 @@ pub fn scan_sessions(
                 started: hist.and_then(|h| h.timestamp).or(last_activity),
                 last_activity,
                 status,
+                instance: None,
+                profile_id: None,
+                activity: Activity::Unknown,
                 account_label: None,
                 title,
                 model: None,
@@ -489,7 +497,7 @@ mod tests {
         std::fs::copy(fixture_dir.join("history.jsonl"), cli_dir.join("history.jsonl")).unwrap();
 
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
-        let scanned = scan_sessions(&tmp.0, false, now);
+        let scanned = scan_sessions(&mut Default::default(), &tmp.0, false, now);
         assert_eq!(scanned.len(), 2);
 
         let full = scanned
@@ -498,7 +506,7 @@ mod tests {
             .unwrap();
         assert!(!full.partial_only);
         let recent = file_mtime_utc(full.log_path.as_ref().unwrap()).unwrap();
-        assert!(scan_sessions(&tmp.0, true, recent)
+        assert!(scan_sessions(&mut Default::default(), &tmp.0, true, recent)
             .iter()
             .all(|s| s.status != super::super::SessionStatus::Running));
         assert_eq!(full.note, None);

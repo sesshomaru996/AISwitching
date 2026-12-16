@@ -6,7 +6,7 @@ use serde_json::Value;
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const USER_AGENT: &str = "codex_cli_rs/0.0 (Windows)";
 
-pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
+pub fn fetch(auth_bytes: &[u8], retry_after: &mut Option<DateTime<Utc>>) -> QuotaState {
     let Ok(auth) = parse(auth_bytes) else {
         return QuotaState::Error(crate::i18n::t("quota.codex.invalid").into());
     };
@@ -56,6 +56,11 @@ pub fn fetch(auth_bytes: &[u8]) -> QuotaState {
 
     let status = resp.status().as_u16();
     if let Some(err_state) = classify_http_error(status) {
+        if status == 429 {
+            *retry_after = resp.headers().get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| super::retry_after(v, Utc::now()));
+        }
         return err_state;
     }
 
@@ -173,7 +178,7 @@ fn parse_window(
         .or_else(|| {
             obj.get("reset_after_seconds")
                 .and_then(Value::as_i64)
-                .map(|secs| now + Duration::seconds(secs))
+                .and_then(|secs| now.checked_add_signed(Duration::try_seconds(secs)?))
         });
 
     Some(QuotaWindow {
@@ -253,7 +258,7 @@ mod tests {
     #[test]
     fn handles_apikey_and_unknown_shape() {
         let apikey = br#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test1234"}"#;
-        assert!(matches!(fetch(apikey), QuotaState::Message(msg) if msg.contains("API key")));
+        assert!(matches!(fetch(apikey, &mut None), QuotaState::Message(msg) if msg.contains("API key")));
         assert!(matches!(parse_usage("{}", Utc::now()), QuotaState::Error(_)));
     }
 

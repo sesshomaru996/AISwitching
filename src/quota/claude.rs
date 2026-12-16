@@ -16,7 +16,7 @@ fn known_windows() -> [(&'static str, &'static str); 5] {
     ]
 }
 
-pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
+pub fn fetch(credentials_bytes: &[u8], retry_after: &mut Option<DateTime<Utc>>) -> QuotaState {
     let Ok(creds) = parse(credentials_bytes) else {
         return QuotaState::Error(crate::i18n::t("quota.claude.invalid").into());
     };
@@ -43,6 +43,11 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
 
     let status = resp.status().as_u16();
     if let Some(err_state) = classify_http_error(status) {
+        if status == 429 {
+            *retry_after = resp.headers().get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| super::retry_after(v, Utc::now()));
+        }
         return err_state;
     }
 
@@ -56,7 +61,8 @@ pub fn fetch(credentials_bytes: &[u8]) -> QuotaState {
 
 pub(crate) fn classify_http_error(status: u16) -> Option<QuotaState> {
     match status {
-        401 | 403 => Some(QuotaState::Message(expired_message().into())),
+        403 => Some(QuotaState::Warning(crate::i18n::t("quota.claude.forbidden").into())),
+        401 => Some(QuotaState::Message(expired_message().into())),
         429 => Some(QuotaState::RateLimited(
             crate::i18n::t("quota.claude.limited").into(),
         )),
@@ -175,7 +181,8 @@ mod tests {
     #[test]
     fn classifies_http_429_as_rate_limited() {
         assert!(matches!(classify_http_error(429), Some(QuotaState::RateLimited(_))));
-        assert!(matches!(classify_http_error(403), Some(QuotaState::Message(_))));
+        assert!(matches!(classify_http_error(401), Some(QuotaState::Message(_))));
+        assert!(matches!(classify_http_error(403), Some(QuotaState::Warning(_))));
         assert!(matches!(classify_http_error(502), Some(QuotaState::Error(_))));
         assert!(classify_http_error(200).is_none());
     }

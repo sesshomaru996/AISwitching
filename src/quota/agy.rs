@@ -1,9 +1,9 @@
-use super::{expired_message, QuotaState, QuotaWindow};
+use super::{QuotaState, QuotaWindow, expired_message};
 use crate::providers::{executable, parse, token};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -11,13 +11,9 @@ use std::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub fn fetch_live() -> QuotaState {
-    let Some(exe) = executable("agy") else {
-        return QuotaState::Error(crate::i18n::t("quota.agy.missing").into());
-    };
-
-    let Ok(mut child) = Command::new(exe)
-        .args(["usage", "--json"])
+fn agy_command() -> Option<Command> {
+    let mut command = Command::new(executable("agy")?);
+    command
         .env("AGY_CLI_NONINTERACTIVE_HEADLESS", "1")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
@@ -27,7 +23,15 @@ pub fn fetch_live() -> QuotaState {
         .env_remove("AGY_ADC_AUTH")
         .env_remove("GOOGLE_GEMINI_BASE_URL")
         .env_remove("CLOUD_CODE_URL")
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW);
+    Some(command)
+}
+
+pub fn fetch_live() -> QuotaState {
+    let Some(mut command) = agy_command() else {
+        return QuotaState::Error(crate::i18n::t("quota.agy.missing").into());
+    };
+    let Ok(mut child) = command.args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -79,12 +83,8 @@ pub fn fetch_live() -> QuotaState {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     classify_output(status.success(), &stdout, &stderr)
 }
@@ -97,9 +97,7 @@ fn classify_output(success: bool, stdout: &str, stderr: &str) -> QuotaState {
             || combined_lower.contains("too many requests")
             || combined_lower.contains("rate limit")
         {
-            return QuotaState::RateLimited(
-                crate::i18n::t("quota.agy.limited").into(),
-            );
+            return QuotaState::RateLimited(crate::i18n::t("quota.agy.limited").into());
         }
         if combined_lower.contains("401")
             || combined_lower.contains("403")
@@ -141,6 +139,113 @@ pub(crate) fn is_primary_expired(primary_bytes: &[u8], now: DateTime<Utc>) -> bo
     }
 }
 
+fn tier_label(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 96 || raw.eq_ignore_ascii_case("unknown") || raw.chars().any(char::is_control) {
+        return None;
+    }
+    // Match cockpit-tools' Antigravity badges, including the two distinct G1 Ultra plans.
+    let slug = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let name = slug.strip_suffix("-tier").unwrap_or(&slug);
+    let name = ["antigravity-", "google-one-ai-", "google-one-", "google-ai-"]
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+    let label = match name {
+        "g1-ultra" | "ultra-20x" => "ULTRA 20X",
+        "g1-ultra-lite" | "ultra-lite" | "ultra-5x" => "ULTRA 5X",
+        "gcp-ge-edu-pro" | "gcp-ge-edu-pro-emerging" | "edu-pro" => "EDU PRO",
+        "premium" | "gdp-premium" => "PREMIUM",
+        "enterprise" | "gcp-enterprise" | "enterprise-agent" => "ENTERPRISE",
+        "business" | "ge-business" => "BUSINESS",
+        "trial" | "ge-business-trial" => "TRIAL",
+        "paygo" | "agy-business-paygo" | "gcp-ge-paygo" => "PAYGO",
+        "edu" | "gcp-ge-edu" | "gcp-ge-edu-emerging" => "EDU",
+        "gcp-ge-frontline-worker" | "gcp-ge-frontline-starter" => "FRONTLINE",
+        "googler" | "googler-dogfood" => "GOOGLER",
+        "aida" => "AIDA",
+        _ => name.split('-').find_map(|word| match word {
+            "ultra" => Some("ULTRA"),
+            "pro" => Some("PRO"),
+            "plus" => Some("PLUS"),
+            "free" | "standard" | "legacy" | "unlicensed" => Some("FREE"),
+            _ => None,
+        }).unwrap_or(raw),
+    };
+    Some(label.to_owned())
+}
+
+pub(crate) fn tier(value: &Value) -> Option<String> {
+    // allowedTiers lists eligibility, not the current subscription.
+    [value, &value["userStatus"], &value["user_status"]].into_iter().find_map(|root| {
+        [
+            &root["paidTier"], &root["paid_tier"],
+            &root["currentTier"], &root["current_tier"],
+            &root["subscriptionTier"], &root["subscription_tier"],
+            &root["userTier"], &root["user_tier"],
+            &root["planStatus"]["planInfo"]["planName"],
+            &root["plan_status"]["plan_info"]["plan_name"],
+            &root["plan"],
+        ].into_iter().find_map(|item| {
+            [&item["id"], &item["clientExperienceTag"], &item["client_experience_tag"],
+             &item["name"], &item["description"], item]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find_map(tier_label)
+        })
+    })
+}
+
+fn acp_tier(response: &Value) -> Option<String> {
+    let tier = response.pointer("/result/_meta/antigravity/tier")?;
+    [&tier["id"], &tier["name"]].into_iter().filter_map(Value::as_str).find_map(tier_label)
+}
+
+// Cloud Code's health tier can be free even for a paid Antigravity subscription.
+pub(crate) fn fetch_tier() -> Option<String> {
+    let cwd = std::env::temp_dir();
+    let mut child = agy_command()?.args(["acp", "--disable-telemetry"]).current_dir(&cwd)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut input = child.stdin.take()?;
+    let output = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(output.take(2 * 1024 * 1024)).lines();
+        let mut request = |id: u8, method: &str, params: Value| -> Option<Value> {
+            let message = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+            writeln!(input, "{message}").ok()?;
+            for line in lines.by_ref() {
+                let response: Value = serde_json::from_str(&line.ok()?).ok()?;
+                if response["id"] == id && response.get("method").is_none() {
+                    return Some(response);
+                }
+            }
+            None
+        };
+        let plan = request(1, "initialize", serde_json::json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .filter(|v| v.pointer("/result/agentCapabilities/_meta/antigravity/tier") == Some(&Value::Bool(true)))
+            .and_then(|_| request(2, "session/new", serde_json::json!({"cwd":cwd,"mcpServers":[]})))
+            .and_then(|v| acp_tier(&v));
+        drop(input);
+        let _ = tx.send(plan);
+    });
+    let result = rx.recv_timeout(Duration::from_secs(10));
+    if result.is_ok() {
+        for _ in 0..20 {
+            if matches!(child.try_wait(), Ok(Some(_))) { return result.ok().flatten(); }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    result.ok().flatten()
+}
+
 pub fn parse_usage(raw: &str) -> QuotaState {
     let trimmed = raw.trim();
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
@@ -172,27 +277,14 @@ pub fn parse_usage(raw: &str) -> QuotaState {
                 .filter(|s| !s.is_empty())
                 .or_else(|| bucket.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()))
                 .unwrap_or(crate::i18n::t("quota.agy.bucket"));
-            let window = bucket
-                .get("window")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+            let window = bucket.get("window").and_then(Value::as_str).filter(|s| !s.is_empty());
             let label = match window {
                 Some(w) if !name.contains(w) => format!("{name} ({w})"),
                 _ => name.to_owned(),
             };
-            let reset_at = bucket
-                .get("reset_time")
-                .and_then(parse_reset_time);
-            let disabled = bucket
-                .get("disabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            windows.push(QuotaWindow {
-                label,
-                remaining_percent,
-                reset_at,
-                disabled,
-            });
+            let reset_at = bucket.get("reset_time").and_then(parse_reset_time);
+            let disabled = bucket.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            windows.push(QuotaWindow { label, remaining_percent, reset_at, disabled });
         }
     }
 
@@ -200,11 +292,13 @@ pub fn parse_usage(raw: &str) -> QuotaState {
         return QuotaState::Error(crate::i18n::t("quota.agy.read").into());
     }
 
-    let limit_reached = windows
-        .iter()
-        .any(|w| !w.disabled && w.remaining_percent <= 0.0);
+    let limit_reached = windows.iter().any(|w| !w.disabled && w.remaining_percent <= 0.0);
     QuotaState::Ok {
-        plan: None,
+        plan: value
+            .pointer("/command/data")
+            .and_then(tier)
+            .or_else(|| value.get("data").and_then(tier))
+            .or_else(|| tier(&value)),
         windows,
         limit_reached,
     }
@@ -212,9 +306,7 @@ pub fn parse_usage(raw: &str) -> QuotaState {
 
 fn parse_reset_time(val: &Value) -> Option<DateTime<Utc>> {
     if let Some(s) = val.as_str() {
-        return DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc));
+        return DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.with_timezone(&Utc));
     }
     if let Some(ts) = val.as_i64() {
         let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
@@ -226,11 +318,55 @@ fn parse_reset_time(val: &Value) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn acp_reports_antigravity_subscription_not_cloud_code_eligibility() {
+        let reply = json!({"result":{"_meta":{"antigravity":{
+            "tier":{"name":"Google AI Pro","id":"g1-pro-tier"}
+        }},"currentTier":{"id":"free-tier"}}});
+        assert_eq!(acp_tier(&reply).as_deref(), Some("PRO"));
+        assert_eq!(acp_tier(&json!({"result":{"currentTier":{"id":"free-tier"}}})), None);
+    }
+
+    #[test]
+    fn tier_only_uses_explicit_subscription() {
+        assert_eq!(tier(&json!({"allowedTiers":[{"name":"Pro"}]})), None);
+        assert_eq!(tier(&json!({"currentTier":{"id":"free-tier"},"allowedTiers":[{"name":"Pro"}]})).as_deref(), Some("FREE"));
+        assert_eq!(
+            tier(&json!({"currentTier":{"id":"free"},"paidTier":{"name":"Pro"}})).as_deref(),
+            Some("PRO")
+        );
+        assert_eq!(
+            tier(&json!({"paidTier":"unknown","current_tier":{"id":"standard"}})).as_deref(),
+            Some("FREE")
+        );
+        let raw = r#"{"command":{"data":{"plan":"Plus","groups":[{"buckets":[{"remaining_fraction":0.5}]}]}}}"#;
+        assert!(matches!(parse_usage(raw), QuotaState::Ok { plan: Some(p), .. } if p == "PLUS"));
+    }
+
+    #[test]
+    fn tier_resolves_cloud_code_and_composer_status() {
+        for (input, expected) in [
+            (json!({"paidTier":{"id":"G1_ULTRA_LITE_TIER","name":"Ultra"}}), "ULTRA 5X"),
+            (json!({"paidTier":{"clientExperienceTag":"g1-ultra-tier","name":"Ultra"}}), "ULTRA 20X"),
+            (json!({"currentTier":{"id":"unknown","description":"Google AI Pro"}}), "PRO"),
+            (json!({"userStatus":{"userTier":{"id":"gcp-ge-edu-pro-emerging-tier"}}}), "EDU PRO"),
+            (json!({"planStatus":{"planInfo":{"planName":"Google One AI Premium"}}}), "PREMIUM"),
+            (json!({"subscription_tier":"  New-Plan  "}), "New-Plan"),
+        ] {
+            assert_eq!(tier(&input).as_deref(), Some(expected), "{input}");
+        }
+        assert_eq!(tier(&json!({"plan":"bad\nname"})), None);
+    }
 
     #[test]
     fn agy_failure_kind() {
         assert!(matches!(classify_output(false, "", "not logged in"), QuotaState::Message(_)));
-        assert!(matches!(classify_output(true, r#"{"error":"unauthenticated"}"#, ""), QuotaState::Message(_)));
+        assert!(matches!(
+            classify_output(true, r#"{"error":"unauthenticated"}"#, ""),
+            QuotaState::Message(_)
+        ));
         assert!(matches!(classify_output(false, "", "429"), QuotaState::RateLimited(_)));
         assert!(matches!(classify_output(false, "", "certificate expired"), QuotaState::Error(_)));
     }

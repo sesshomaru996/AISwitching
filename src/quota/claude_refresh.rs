@@ -215,7 +215,7 @@ fn refresh_token(snapshot: &Snapshot) -> Option<String> {
     token(&credentials(snapshot)?["claudeAiOauth"]["refreshToken"]).map(str::to_owned)
 }
 
-fn same_account(a: &Snapshot, b: &Snapshot) -> bool {
+pub(crate) fn same_account(a: &Snapshot, b: &Snapshot) -> bool {
     let (Snapshot::Claude { account: a_account, .. }, Snapshot::Claude { account: b_account, .. }) = (a, b) else { return false };
     match (Claude::oauth_account_key(a_account.as_ref()), Claude::oauth_account_key(b_account.as_ref())) {
         (Some(a), Some(b)) => a == b,
@@ -295,7 +295,7 @@ fn parse_response(status: u16, body: &str, old_refresh: &str, now: DateTime<Utc>
 }
 
 pub struct LiveStore<'a> {
-    pub vault: &'a Vault,
+    pub vault: &'a mut Vault,
     pub claude: &'a Claude,
     pub logs: &'a mut LogBuffer,
     pub id: Uuid,

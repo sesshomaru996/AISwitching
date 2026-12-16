@@ -1,7 +1,10 @@
 use crate::{
     instance::WM_APP_ACTIVATE,
     providers::{ALL_PROVIDERS, ProviderId},
-    quota::{cache::{Entry, QuotaCache, stale}, is_five_hour_label},
+    quota::{
+        cache::{Entry, QuotaCache, stale},
+        is_five_hour_label,
+    },
     store::Profile,
 };
 use chrono::{DateTime, Utc};
@@ -14,26 +17,24 @@ use std::{
 use uuid::Uuid;
 use windows_sys::Win32::{
     Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM},
-    System::{
-        LibraryLoader::GetModuleHandleW,
-        Threading::GetCurrentThreadId,
-    },
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::GetDoubleClickTime,
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_USER, NIM_ADD,
-            NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-            DestroyIcon, DestroyMenu, DispatchMessageW, EnumThreadWindows, GW_OWNER, GetCursorPos,
-            GetMessageW, GetWindow, GWLP_USERDATA, HICON, HMENU, SM_CXSMICON, IsIconic,
-            IsWindowVisible, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-            MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE,
-            SW_SHOW, SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
-            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE,
-            WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_USER,
-            WNDCLASSW, GetWindowLongPtrW,
+            DestroyIcon, DestroyMenu, DispatchMessageW, EnumThreadWindows, GW_OWNER, GWLP_USERDATA,
+            GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, HICON, HMENU, IsIconic,
+            IsWindowVisible, KillTimer, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SW_SHOW,
+            SW_SHOWNA, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_CONTEXTMENU,
+            WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+            WM_USER, WNDCLASSW,
         },
     },
 };
@@ -46,10 +47,7 @@ const TRAY_ICON_ID: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayAction {
-    SwitchProfile {
-        provider: ProviderId,
-        profile_id: Uuid,
-    },
+    SwitchProfile { provider: ProviderId, profile_id: Uuid },
     RefreshProviderQuota(ProviderId),
     OpenWindow,
     CheckQuotaNow,
@@ -68,6 +66,10 @@ struct Tool {
 
 #[derive(Clone)]
 pub struct TrayModel {
+    pub running: usize,
+    pub attention: usize,
+    pub warning: bool,
+    summaries: HashMap<Uuid, String>,
     tooltip: String,
     tools: Vec<Tool>,
 }
@@ -83,12 +85,7 @@ struct MenuItem {
 
 impl MenuItem {
     fn plain(label: &str, action: Option<TrayAction>) -> Self {
-        Self {
-            label: shorten(label, ""),
-            enabled: action.is_some(),
-            action,
-            ..Default::default()
-        }
+        Self { label: shorten(label, ""), enabled: action.is_some(), action, ..Default::default() }
     }
 }
 
@@ -113,41 +110,108 @@ pub fn build_tray_model(
     let mut tooltip = String::from("AISwitching");
     let mut tools = Vec::new();
     for pid in ALL_PROVIDERS {
-        let profiles: Vec<_> = profiles.iter().filter(|p| p.provider == pid)
-            .map(|p| (p.id, p.display_name().to_owned())).collect();
+        let profiles: Vec<_> = profiles
+            .iter()
+            .filter(|p| p.provider == pid)
+            .map(|p| (p.id, p.display_name().to_owned()))
+            .collect();
         let current = profiles.iter().find(|(id, _)| Some(id) == active.get(&pid));
         let name = current.map_or(crate::i18n::t("tray.none"), |(_, name)| name.as_str());
         tooltip.push_str(&format!("\n{}: {name}", pid.display_name()));
         let active = current.map(|(id, _)| *id);
         tools.push(Tool {
-            pid, profiles, active,
+            pid,
+            profiles,
+            active,
             quota: active.and_then(|id| quotas.get(pid, id)).cloned(),
         });
     }
-    TrayModel { tooltip: truncate_utf16_str(&tooltip, 127), tools }
+    let summaries = profiles
+        .iter()
+        .filter_map(|p| {
+            quotas.get(p.provider, p.id).map(|e| {
+                let text = match &e.report.state {
+                    crate::quota::QuotaState::Ok { windows, .. } => windows
+                        .iter()
+                        .filter(|w| !w.disabled)
+                        .map(|w| format!("{:.0}%", w.remaining_percent))
+                        .collect::<Vec<_>>()
+                        .join(" / "),
+                    _ => "—".into(),
+                };
+                (
+                    p.id,
+                    format!(
+                        "  {text}{}",
+                        if e.error.is_some() || stale(&e.report, Utc::now()) { " *" } else { "" }
+                    ),
+                )
+            })
+        })
+        .collect();
+    TrayModel {
+        running: 0,
+        attention: 0,
+        warning: false,
+        summaries,
+        tooltip: truncate_utf16_str(&tooltip, 127),
+        tools,
+    }
 }
 
 impl TrayModel {
     // Evaluate age at popup time, even if the main window has been hidden for hours.
+    fn dashboard(&self) -> Vec<MenuItem> {
+        let mut rows = vec![MenuItem::plain(
+            &format!("AISwitching · {}: {}", crate::i18n::t("desk.running"), self.running),
+            Some(TrayAction::OpenWindow),
+        )];
+        if self.attention > 0 {
+            rows.push(MenuItem::plain(
+                &format!("{}: {}", crate::i18n::t("desk.pending"), self.attention),
+                Some(TrayAction::OpenWindow),
+            ));
+        }
+        for tool in &self.tools {
+            rows.push(MenuItem::plain(tool.pid.display_name(), None));
+            for (id, name) in &tool.profiles {
+                let mark = if Some(*id) == tool.active { "●" } else { "○" };
+                let text =
+                    shorten(&format!("{mark} {name}"), self.summaries.get(id).map_or("", String::as_str));
+                let action = if Some(*id) == tool.active {
+                    TrayAction::RefreshProviderQuota(tool.pid)
+                } else {
+                    TrayAction::SwitchProfile { provider: tool.pid, profile_id: *id }
+                };
+                rows.push(MenuItem::plain(&text, Some(action)));
+            }
+        }
+        rows.push(MenuItem::plain(crate::i18n::t("tray.check"), Some(TrayAction::CheckQuotaNow)));
+        rows
+    }
+
     fn menu(&self, now: DateTime<Utc>) -> Vec<MenuItem> {
         let mut rows = vec![MenuItem::plain("AISwitching", None)];
         for tool in &self.tools {
             let pid = tool.pid;
-            let name = tool.profiles.iter().find(|(id, _)| Some(*id) == tool.active)
+            let name = tool
+                .profiles
+                .iter()
+                .find(|(id, _)| Some(*id) == tool.active)
                 .map_or(crate::i18n::t("tray.none"), |(_, name)| name.as_str());
             let mut suffix = String::new();
             let mut line = crate::i18n::t("tray.unchecked").to_owned();
             if let Some(entry) = &tool.quota {
                 if let Some(w) = entry.window().filter(|w| is_five_hour_label(&w.label)) {
-                    suffix = tr!("tray.percent", percent=format!("{:.0}", w.remaining_percent));
+                    suffix = tr!("tray.percent", percent = format!("{:.0}", w.remaining_percent));
                     if entry.error.is_some() || stale(&entry.report, now) {
                         suffix.push_str(crate::i18n::t("tray.stale"));
                     }
                 }
                 line = shorten(&entry.summary(pid), &format!(" · {}", entry.age(now)));
             }
-            let mut children = vec![MenuItem::plain(&line,
-                tool.active.map(|_| TrayAction::RefreshProviderQuota(pid)))];
+            let mut children =
+                vec![MenuItem::plain(&line, tool.active.map(|_| TrayAction::RefreshProviderQuota(pid)))];
             if let Some(error) = tool.quota.as_ref().and_then(|entry| entry.error_label(pid, true)) {
                 children.push(MenuItem::plain(&error, None));
             }
@@ -156,12 +220,16 @@ impl TrayModel {
             }
             for &(id, ref name) in &tool.profiles {
                 let mark = if Some(id) == tool.active { "●" } else { "○" };
-                children.push(MenuItem::plain(&format!("{mark} {name}"),
-                    Some(TrayAction::SwitchProfile { provider: pid, profile_id: id })));
+                children.push(MenuItem::plain(
+                    &format!("{mark} {name}"),
+                    Some(TrayAction::SwitchProfile { provider: pid, profile_id: id }),
+                ));
             }
             rows.push(MenuItem {
                 label: shorten(&format!("{}: {name}", pid.display_name()), &suffix),
-                enabled: true, children, ..Default::default()
+                enabled: true,
+                children,
+                ..Default::default()
             });
         }
         rows.push(MenuItem { separator: true, ..Default::default() });
@@ -205,11 +273,7 @@ fn copy_wide_into<const N: usize>(dest: &mut [u16; N], text: &str) {
 
 enum TrayUpdate {
     Model(TrayModel),
-    Balloon {
-        title: String,
-        body: String,
-        is_warning: bool,
-    },
+    Balloon { title: String, body: String, is_warning: bool },
     Shutdown,
 }
 
@@ -233,11 +297,7 @@ impl TrayHandle {
             .ok()?;
 
         let hwnd = ready_rx.recv().ok().flatten()?;
-        Some(Self {
-            hwnd,
-            queue,
-            thread: Some(thread),
-        })
+        Some(Self { hwnd, queue, thread: Some(thread) })
     }
 
     pub fn update_model(&self, model: TrayModel) {
@@ -281,6 +341,7 @@ struct TrayWindowState {
     queue: Arc<Mutex<VecDeque<TrayUpdate>>>,
     hicon: HICON,
     taskbar_created_msg: u32,
+    skip_up: bool,
 }
 
 fn run_tray_thread(
@@ -321,7 +382,7 @@ fn run_tray_thread(
             return;
         }
 
-        let hicon = create_tray_icon();
+        let hicon = create_tray_icon(initial_model.warning);
         if hicon.is_null() {
             let _ = ready_tx.send(None);
             return;
@@ -335,6 +396,7 @@ fn run_tray_thread(
             queue,
             hicon,
             taskbar_created_msg,
+            skip_up: false,
         });
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -355,12 +417,7 @@ fn run_tray_thread(
     }
 }
 
-unsafe extern "system" fn tray_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowState;
 
     if !state_ptr.is_null() {
@@ -368,7 +425,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
         let recreated = state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg;
         if recreated || msg == WM_DPICHANGED {
-            let icon = create_tray_icon();
+            let icon = create_tray_icon(state.model.warning);
             if !icon.is_null() {
                 unsafe { DestroyIcon(std::mem::replace(&mut state.hicon, icon)) };
             }
@@ -381,32 +438,50 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         match msg {
+            WM_TIMER if wparam == 101 => {
+                unsafe {
+                    KillTimer(hwnd, 101);
+                    show_context_menu(hwnd, state, true);
+                }
+                return 0;
+            }
             WM_APP_TRAY_ICON => {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
                 if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
-                    unsafe { show_context_menu(hwnd, state) };
+                    unsafe { show_context_menu(hwnd, state, false) };
+                } else if mouse_msg == WM_LBUTTONUP {
+                    if !std::mem::take(&mut state.skip_up) {
+                        unsafe {
+                            SetTimer(hwnd, 101, GetDoubleClickTime(), None);
+                        }
+                    }
                 } else if mouse_msg == WM_LBUTTONDBLCLK {
+                    state.skip_up = true;
+                    unsafe {
+                        KillTimer(hwnd, 101);
+                    }
                     let _ = state.action_tx.send(TrayAction::OpenWindow);
                 }
                 return 0;
             }
             WM_APP_TRAY_UPDATE => {
-                let pending: Vec<TrayUpdate> = state
-                    .queue
-                    .lock()
-                    .map(|mut q| q.drain(..).collect())
-                    .unwrap_or_default();
+                let pending: Vec<TrayUpdate> =
+                    state.queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
                 for update in pending {
                     match update {
                         TrayUpdate::Model(model) => {
+                            if model.warning != state.model.warning {
+                                let icon = create_tray_icon(model.warning);
+                                if !icon.is_null() {
+                                    unsafe {
+                                        DestroyIcon(std::mem::replace(&mut state.hicon, icon));
+                                    }
+                                }
+                            }
                             state.model = model;
                             unsafe { update_tray_tooltip(hwnd, state.hicon, &state.model.tooltip) };
                         }
-                        TrayUpdate::Balloon {
-                            title,
-                            body,
-                            is_warning,
-                        } => {
+                        TrayUpdate::Balloon { title, body, is_warning } => {
                             unsafe { show_tray_balloon(hwnd, state.hicon, &title, &body, is_warning) };
                         }
                         TrayUpdate::Shutdown => {
@@ -466,13 +541,15 @@ unsafe fn append_items(menu: HMENU, items: &[MenuItem], actions: &mut Vec<TrayAc
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
+unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState, mini: bool) {
     let root_menu = unsafe { CreatePopupMenu() };
     if root_menu.is_null() {
         return;
     }
     let mut actions = Vec::new();
-    unsafe { append_items(root_menu, &state.model.menu(Utc::now()), &mut actions) };
+    let rows = if mini { state.model.dashboard() } else { state.model.menu(Utc::now()) };
+    let tx = state.action_tx.clone();
+    unsafe { append_items(root_menu, &rows, &mut actions) };
 
     let mut pt = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt) };
@@ -493,7 +570,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
     if selected > 0 {
         let idx = (selected as usize).saturating_sub(1);
         if let Some(action) = actions.get(idx) {
-            let _ = state.action_tx.send(action.clone());
+            let _ = tx.send(action.clone());
         }
     }
 
@@ -530,7 +607,7 @@ unsafe fn show_tray_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, is
     let mut nid = unsafe { base_nid(hwnd) };
     nid.uFlags = NIF_INFO;
     if is_warning {
-        copy_wide_into(&mut nid.szInfoTitle, &tr!("tray.warning", title=title));
+        copy_wide_into(&mut nid.szInfoTitle, &tr!("tray.warning", title = title));
     } else {
         copy_wide_into(&mut nid.szInfoTitle, title);
     }
@@ -546,10 +623,10 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-fn create_tray_icon() -> HICON {
+fn create_tray_icon(warning: bool) -> HICON {
     unsafe {
         let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
-        let png = crate::branding::tray_png(px);
+        let png = crate::branding::tray_png(px, warning);
         // Windows accepts a PNG directly as an RT_ICON payload.
         CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x30000, px, px, 0)
     }
@@ -608,7 +685,10 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{providers::ProfileInfo, quota::{QuotaWindow,QuotaReport,QuotaState}};
+    use crate::{
+        providers::ProfileInfo,
+        quota::{QuotaReport, QuotaState, QuotaWindow},
+    };
 
     fn make_profile(provider: ProviderId, name: &str) -> Profile {
         let now = Utc::now();
@@ -618,10 +698,7 @@ mod tests {
             name: name.to_owned(),
             label: Some(name.to_owned()),
             plan: None,
-            info: ProfileInfo {
-                auth_kind: "oauth".into(),
-                ..Default::default()
-            },
+            info: ProfileInfo { auth_kind: "oauth".into(), ..Default::default() },
             note: None,
             color_tag: crate::store::ColorTag::None,
             created_at: now,
@@ -632,9 +709,11 @@ mod tests {
 
     #[test]
     fn windows_accepts_tray_png() {
-        let icon = create_tray_icon();
-        assert!(!icon.is_null());
-        unsafe { DestroyIcon(icon) };
+        for warning in [false, true] {
+            let icon = create_tray_icon(warning);
+            assert!(!icon.is_null());
+            unsafe { DestroyIcon(icon) };
+        }
     }
 
     #[test]
@@ -645,20 +724,31 @@ mod tests {
         let active = HashMap::from([(pid, a.id)]);
         let mut cache = QuotaCache::default();
         let now = Utc::now();
-        cache.record(pid, a.id, QuotaReport {
-            fetched_at: now,
-            state: QuotaState::Ok {
-                plan: None,
-                limit_reached: false,
-                windows: vec![QuotaWindow {
-                    label: "5h".into(),
-                    remaining_percent: 90.,
-                    reset_at: Some(now),
-                    disabled: false,
-                }],
+        cache.record(
+            pid,
+            a.id,
+            QuotaReport {
+                fetched_at: now,
+                retry_after: None,
+                state: QuotaState::Ok {
+                    plan: None,
+                    limit_reached: false,
+                    windows: vec![QuotaWindow {
+                        label: "5h".into(),
+                        remaining_percent: 90.,
+                        reset_at: Some(now),
+                        disabled: false,
+                    }],
+                },
             },
-        });
+        );
         let model = build_tray_model(&[a, b], &active, &cache);
+        let dashboard = model.dashboard();
+        assert!(dashboard.iter().any(|r| r.label.contains("90%") && r.action==Some(TrayAction::RefreshProviderQuota(pid))));
+        assert!(
+            dashboard.iter().any(|r| r.label.contains("second")
+                && matches!(r.action, Some(TrayAction::SwitchProfile { .. })))
+        );
         let rows = model.menu(now);
         assert_eq!(rows.len(), 8);
         assert!(rows[4].separator);

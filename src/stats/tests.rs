@@ -77,10 +77,22 @@ fn tail_rebuild() {
 }
 
 #[test]
+fn replaced_log_is_not_mistaken_for_an_append() {
+    let dir = TestDir::new();
+    let path = dir.0.join("transcript.jsonl");
+    let line = "{\"created_at\":\"2026-01-01T00:00:00Z\",\"type\":\"USER_INPUT\"}\n";
+    fs::write(&path, line).unwrap();
+    let before = read_file(&path, ProviderId::Agy, Entry::default()).unwrap();
+    fs::write(&path, line.replace("USER_INPUT", "ASSISTANT_RESPONSE")).unwrap();
+    let after = read_file(&path, ProviderId::Agy, before).unwrap();
+    assert_eq!(totals(&after).turns, 0);
+}
+
+#[test]
 fn pricing_csv() {
     let n = Counts { input: 1_000_000, ..Default::default() };
-    assert_eq!(price(&defaults(),"gpt-4o-mini-2024",n),Some(0.15));
-    assert_eq!(price(&defaults(),"unknown",n),None);
+    assert_eq!(pricing::price(&defaults(), None, "gpt-4o-mini-2024", n), Some(0.15));
+    assert_eq!(pricing::price(&defaults(), None, "unknown", n), None);
     assert_eq!(quote("a,\"b"),"\"a,\"\"b\"");
 }
 

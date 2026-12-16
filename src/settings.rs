@@ -30,10 +30,21 @@ pub enum ClaudeRefreshMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub privacy: bool,
+    pub tray_alert_icon: bool,
+    pub compact: bool,
+    pub theme: Theme,
+    pub detection: Detection,
+    pub archived: std::collections::HashSet<uuid::Uuid>,
+    pub favorites: std::collections::HashSet<uuid::Uuid>,
+    pub groups: std::collections::HashMap<uuid::Uuid, String>,
+    pub project_profiles: std::collections::HashMap<String, uuid::Uuid>,
     pub language: crate::i18n::Language,
+    pub auto_refresh_prices: bool,
     pub prices: Vec<crate::stats::Rate>,
     pub switch_policy: crate::process::Policy,
     pub auto_check_quota: bool,
+    pub quota_policy: crate::scheduler::Policy,
     pub quota_interval_minutes: u32,
     pub claude_refresh_mode: ClaudeRefreshMode,
     pub quota_check_scope: QuotaCheckScope,
@@ -43,14 +54,41 @@ pub struct AppSettings {
     pub start_minimized_to_tray: bool,
     pub launch_on_startup: bool,
     pub session_notifications_enabled: bool,
+    pub session_alerts: crate::sessions::AlertPreferences,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Theme {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Detection {
+    Off,
+    #[default]
+    Ask,
+    Auto,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            privacy: false,
+            tray_alert_icon: false,
+            compact: false,
+            theme: Theme::default(),
+            detection: Detection::default(),
+            archived: Default::default(),
+            favorites: Default::default(),
+            groups: Default::default(),
+            project_profiles: Default::default(),
             language: Default::default(),
             switch_policy: Default::default(),
             auto_check_quota: false,
+            quota_policy: Default::default(),
             quota_interval_minutes: 15,
             claude_refresh_mode: ClaudeRefreshMode::default(),
             quota_check_scope: QuotaCheckScope::ActiveOnly,
@@ -60,6 +98,8 @@ impl Default for AppSettings {
             start_minimized_to_tray: false,
             launch_on_startup: false,
             session_notifications_enabled: true,
+            session_alerts: Default::default(),
+            auto_refresh_prices: false,
             prices: crate::stats::defaults(),
         }
     }
@@ -80,7 +120,9 @@ pub fn settings_path(vault_root: &Path) -> PathBuf {
 
 pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
     let mut settings = fsutil::read(&settings_path(vault_root))?
-        .map(|bytes| serde_json::from_slice::<AppSettings>(&bytes).context(crate::i18n::t("settings.invalid")))
+        .map(|bytes| {
+            serde_json::from_slice::<AppSettings>(&bytes).context(crate::i18n::t("settings.invalid"))
+        })
         .transpose()?
         .unwrap_or_default();
     settings.sanitize();
@@ -104,7 +146,8 @@ mod tests {
         let old: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.claude_refresh_mode, ClaudeRefreshMode::OfficialThenApp);
         for mode in ["official_only", "official_then_app", "off"] {
-            let settings: AppSettings = serde_json::from_value(serde_json::json!({"claude_refresh_mode":mode})).unwrap();
+            let settings: AppSettings =
+                serde_json::from_value(serde_json::json!({"claude_refresh_mode":mode})).unwrap();
             assert_eq!(serde_json::to_value(settings).unwrap()["claude_refresh_mode"], mode);
         }
     }
@@ -130,6 +173,7 @@ mod tests {
         let raw = AppSettings {
             language: crate::i18n::Language::Vi,
             switch_policy: crate::process::Policy::Close,
+            auto_refresh_prices: true,
             auto_check_quota: true,
             quota_interval_minutes: 99,
             claude_refresh_mode: ClaudeRefreshMode::OfficialThenApp,
@@ -140,13 +184,16 @@ mod tests {
             start_minimized_to_tray: true,
             launch_on_startup: true,
             session_notifications_enabled: false,
+            session_alerts: Default::default(),
             prices: crate::stats::defaults(),
+            ..Default::default()
         };
         save_settings(&dir.0, &raw).unwrap();
         let loaded = load_settings(&dir.0).unwrap();
         assert_eq!(loaded.claude_refresh_mode, raw.claude_refresh_mode);
         assert_eq!(loaded.language, raw.language);
         assert_eq!(loaded.switch_policy, crate::process::Policy::Close);
+        assert!(loaded.auto_refresh_prices);
         assert!(loaded.auto_check_quota);
         assert_eq!(loaded.quota_interval_minutes, 15);
         assert_eq!(loaded.quota_check_scope, QuotaCheckScope::AllOAuth);

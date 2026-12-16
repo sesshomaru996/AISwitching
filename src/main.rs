@@ -3,6 +3,13 @@
 #[macro_use]
 mod i18n;
 use i18n::{Language, t};
+mod accounts;
+mod endpoint;
+mod cockpit;
+mod discovery;
+#[cfg(test)]
+mod desktop_tests;
+mod launch;
 mod autostart;
 mod branding;
 mod diagnose;
@@ -14,8 +21,11 @@ mod logs;
 mod process;
 mod providers;
 mod quota;
+mod quota_worker;
+use quota_worker::{run_scheduled_tick, spawn_quota_fetch, trigger_all_quota_check};
 mod scheduler;
 mod sessions;
+mod session_ui;
 mod settings;
 mod stats;
 mod store;
@@ -137,6 +147,7 @@ impl AppPaths {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
+    Overview,
     Provider(ProviderId),
     Sessions,
     Stats,
@@ -196,10 +207,10 @@ enum SessionWorkerCmd {
 
 #[derive(Default)]
 struct SessionWorkerState {
-    sessions: Vec<SessionSummary>,
+    sessions: Arc<Vec<SessionSummary>>,
     stats: SessionStats,
     selected_key: Option<(ProviderId, String)>,
-    selected_events: Vec<SessionEvent>,
+    selected_events: Arc<Vec<SessionEvent>>,
     selected_truncated: bool,
     selected_loaded_sig: Option<(Option<PathBuf>, u64, Option<DateTime<Utc>>)>,
     last_refreshed: Option<DateTime<Utc>>,
@@ -277,18 +288,22 @@ enum Modal {
 }
 
 struct AppCore {
+    discovery: discovery::State,
     tray_switch: Option<(ProviderId, Uuid)>,
     vault_root: PathBuf,
     vault: Vault,
     codex: Codex,
     claude: Claude,
     agy: Agy<WindowsCredentials>,
-    live_agy_id: Option<Uuid>,
+    running_count: usize,
+    attention_count: usize,
+    terminals: HashSet<Uuid>,
     statuses: HashMap<ProviderId, Status>,
     codex_mode: Option<String>,
     running_procs: HashMap<ProviderId, Vec<String>>,
     quotas: QuotaCache,
     quota_loading: HashSet<Uuid>,
+    agy_tier: Option<(Uuid, Instant, String)>,
     claude_refresh_attempt: Option<Instant>,
     settings: AppSettings,
     scheduler: SchedulerState,
@@ -352,25 +367,29 @@ impl AppCore {
             QuotaCache::default()
         });
         let mut core = Self {
+            discovery: discovery::State::default(),
             tray_switch: None,
             vault_root: paths.vault_root,
             vault,
             codex,
             claude,
             agy,
-            live_agy_id: None,
+            running_count: 0,
+            attention_count: 0,
+            terminals: HashSet::new(),
             statuses: HashMap::new(),
             codex_mode: None,
             running_procs: HashMap::new(),
             quotas,
             quota_loading: HashSet::new(),
+            agy_tier: None,
             claude_refresh_attempt: None,
             settings,
             scheduler: SchedulerState::default(),
             logs,
             notice,
         };
-        core.refresh_all_statuses();
+        if !cfg!(test) {core.refresh_all_statuses();}
         core
     }
 
@@ -390,13 +409,14 @@ impl AppCore {
 
     fn refresh_provider_status(&mut self, pid: ProviderId) {
         let (mut status, snapshot) = self.provider(pid).detect();
+        self.observe(pid, snapshot.as_ref());
         if let Some(live @ Snapshot::Agy { source, possibly_stale, .. }) = snapshot {
             status.label = self.vault.agy_label(&live, status.label);
             if possibly_stale && status.warning.is_none() {
                 status.warning = Some(t("providers.agy.stale").into());
             }
-            self.live_agy_id = self.vault.match_live_agy(&self.agy, &live);
-            let redacted = status
+            if !self.discovery.stable.contains(&pid) {
+                let redacted = status
                 .label
                 .as_deref()
                 .and_then(providers::agy::email_in)
@@ -406,8 +426,7 @@ impl AppCore {
                 LogLevel::Info,
                 &tr!("providers.agy.source_log", source = source.as_str(), email = redacted),
             );
-        } else if pid == ProviderId::Agy {
-            self.live_agy_id = None;
+            }
         }
         self.statuses.insert(pid, status);
         if pid == ProviderId::Codex {
@@ -432,70 +451,13 @@ impl AppCore {
     }
 
     fn is_live_agy_profile(&self, id: Uuid) -> bool {
-        let Some(status) = self.statuses.get(&ProviderId::Agy) else {
-            return false;
-        };
-        if !status.logged_in {
-            return false;
-        }
-        if let Ok(Some(live)) = self.agy.capture_optional() {
-            if let Some(matched) = self.vault.match_live_agy(&self.agy, &live) {
-                return matched == id;
-            }
-            let live_id = self.agy.identity(&live);
-            if live_id.key.is_some()
-                || live_id.label.as_deref().and_then(providers::agy::email_in).is_some()
-            {
-                return false;
-            }
-        }
-        self.vault.active(ProviderId::Agy) == Some(id)
-    }
-
-    fn live_agy_profile_id(&self) -> Option<Uuid> {
-        if !self.statuses.get(&ProviderId::Agy).is_some_and(|s| s.logged_in) {
-            return None;
-        }
-        if let Ok(Some(live)) = self.agy.capture_optional() {
-            if let Some(matched) = self.vault.match_live_agy(&self.agy, &live) {
-                return Some(matched);
-            }
-            let live_id = self.agy.identity(&live);
-            if live_id.key.is_some()
-                || live_id.label.as_deref().and_then(providers::agy::email_in).is_some()
-            {
-                return None;
-            }
-        }
-        let active = self.vault.active(ProviderId::Agy);
-        active.filter(|id| self.is_live_agy_profile(*id))
+        self.agy.capture_optional().ok().flatten().is_some_and(|live|
+            !matches!(live, Snapshot::Agy{possibly_stale:true,..})
+            && self.vault.match_live_agy(&self.agy,&live)==Some(id))
     }
 
     fn displayed_active_id(&self, pid: ProviderId) -> Option<Uuid> {
-        if pid == ProviderId::Agy {
-            if let Some(status) = self.statuses.get(&ProviderId::Agy) {
-                if !status.logged_in {
-                    return None;
-                }
-                if self.live_agy_id.is_some() {
-                    return self.live_agy_id;
-                }
-                if let Some(live_email) = status.label.as_deref().and_then(providers::agy::email_in) {
-                    let active_matches = self.vault.active(ProviderId::Agy).is_some_and(|id| {
-                        self.vault
-                            .profiles()
-                            .iter()
-                            .find(|p| p.id == id && p.provider == ProviderId::Agy)
-                            .and_then(|p| p.info.email.as_deref().and_then(providers::agy::email_in))
-                            .is_some_and(|e| e.eq_ignore_ascii_case(live_email))
-                    });
-                    if !active_matches {
-                        return None;
-                    }
-                }
-            }
-        }
-        self.vault.active(pid)
+        self.discovery.live.get(&pid).copied()
     }
 
     fn active_map(&self) -> HashMap<ProviderId, Uuid> {
@@ -520,16 +482,20 @@ impl AppCore {
     }
 
     fn tray_model(&self) -> TrayModel {
-        tray::build_tray_model(self.vault.profiles(), &self.active_map(), &self.quotas)
-    }
-
-    fn active_profile_name(&self, pid: ProviderId) -> Option<String> {
-        let active_id = self.displayed_active_id(pid)?;
-        self.vault
-            .profiles()
-            .iter()
-            .find(|p| p.id == active_id && p.provider == pid)
-            .map(|p| p.display_name().to_owned())
+        let mut profiles = self.vault.profiles().to_vec();
+        profiles.retain(|p| !self.settings.archived.contains(&p.id));
+        if self.settings.privacy {
+            for p in &mut profiles { p.name = cockpit::alias(p.id); p.info.email = None; }
+        }
+        let active=self.active_map();
+        let mut model=tray::build_tray_model(&profiles,&active,&self.quotas);
+        model.running=self.running_count;
+        model.attention=self.attention_count;
+        model.warning=self.settings.tray_alert_icon && (self.attention_count>0 || active.into_iter().any(|(pid,id)|{
+            self.quotas.get(pid,id).is_some_and(|e|e.error.is_none() && !quota::cache::stale(&e.report,Utc::now())
+                && matches!(&e.report.state,QuotaState::Ok{windows,limit_reached,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<self.settings.low_quota_threshold_percent as f32)))
+        }));
+        model
     }
 
     fn switch_profile(&mut self, pid: ProviderId, id: Uuid) -> anyhow::Result<String> {
@@ -548,6 +514,10 @@ impl AppCore {
         };
         self.refresh_provider_status(pid);
         match result {
+            Ok(()) if self.displayed_active_id(pid) != Some(id) => {
+                self.set_notice(NoticeKind::Warning, t("desk.unverified_switch"));
+                anyhow::bail!(t("desk.unverified_switch"))
+            }
             Ok(()) => {
                 self.set_notice(
                     NoticeKind::Success,
@@ -564,6 +534,10 @@ impl AppCore {
 }
 
 struct App {
+    endpoint_checks:HashMap<Uuid,endpoint::Check>,
+    endpoint_live: HashMap<Uuid, endpoint::Check>,
+    endpoint_draft:endpoint::Check,
+    desk: cockpit::Desk,
     stats: stats::Dashboard,
     logo: egui::TextureHandle,
     core: Arc<Mutex<AppCore>>,
@@ -583,6 +557,7 @@ struct App {
     session_query: String,
     session_tool_filter: Option<ProviderId>,
     session_status_filter: Option<SessionStatus>,
+    session_workspace: session_ui::Workspace,
     session_auto_scroll: bool,
     show_log_panel: bool,
     login_session: Option<LoginSession>,
@@ -597,6 +572,7 @@ impl App {
         configure_fonts_and_theme(&cc.egui_ctx);
 
         let scan_paths = SessionScanPaths {
+            vault_root: paths.vault_root.clone(),
             codex_home: paths.codex_home.clone(),
             claude_config: paths.claude_config.clone(),
             gemini_dir: paths.gemini_dir.clone(),
@@ -609,7 +585,7 @@ impl App {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ControllerCmd>();
         let (tray_tx, tray_rx) = mpsc::channel::<TrayAction>();
 
-        let tray_handle = TrayHandle::start(initial_model, tray_tx);
+        let tray_handle = if cfg!(test){None}else{TrayHandle::start(initial_model, tray_tx)};
         let tray = Arc::new(Mutex::new(tray_handle));
 
         let cmd_tx_fwd = cmd_tx.clone();
@@ -630,12 +606,12 @@ impl App {
         let hwnd_bg = Arc::clone(&main_hwnd);
         let exit_bg = Arc::clone(&allow_exit);
 
-        let controller_thread = std::thread::Builder::new()
+        let controller_thread = if cfg!(test){None}else{std::thread::Builder::new()
             .name("aiswitching-controller".to_owned())
             .spawn(move || {
                 run_controller(core_bg, tray_bg, ctx_bg, hwnd_bg, exit_bg, cmd_rx);
             })
-            .ok();
+            .ok()};
 
         let sessions_state = Arc::new(Mutex::new(SessionWorkerState::default()));
         let (sessions_tx, sessions_rx) = mpsc::channel::<SessionWorkerCmd>();
@@ -643,7 +619,7 @@ impl App {
         let sessions_tray = Arc::clone(&tray);
         let sessions_state_bg = Arc::clone(&sessions_state);
         let sessions_ctx = cc.egui_ctx.clone();
-        let sessions_thread = std::thread::Builder::new()
+        let sessions_thread = if cfg!(test){None}else{std::thread::Builder::new()
             .name("aiswitching-sessions".to_owned())
             .spawn(move || {
                 run_session_worker(
@@ -655,9 +631,12 @@ impl App {
                     sessions_rx,
                 );
             })
-            .ok();
+            .ok()};
 
         Self {
+            endpoint_checks:HashMap::new(),
+            endpoint_live: HashMap::new(),
+            endpoint_draft:Default::default(),
             logo: branding::sidebar_logo(&cc.egui_ctx),
             stats,
             core,
@@ -669,14 +648,16 @@ impl App {
             sessions_thread,
             main_hwnd,
             allow_exit,
-            hwnd_captured: false,
+            hwnd_captured: cfg!(test),
             startup_hide_applied: false,
-            page: ActivePage::Provider(ProviderId::Codex),
+            desk: cockpit::Desk::default(),
+            page: ActivePage::Overview,
             modal: None,
             filter: ProfileFilter::default(),
             session_query: String::new(),
             session_tool_filter: None,
             session_status_filter: None,
+            session_workspace: Default::default(),
             session_auto_scroll: true,
             show_log_panel: false,
             login_session: None,
@@ -763,6 +744,10 @@ impl App {
 
         if duplicate.is_none() {
             let mut core = self.core.lock().unwrap();
+            if core.provider(pid).capture().ok().as_ref()!=Some(&live) || !matches!(core.vault.duplicate(core.provider(pid),&live),Ok(None)){
+                core.set_notice(NoticeKind::Warning,t("fsutil.changed"));
+                return;
+            }
             let AppCore {
                 vault,
                 codex,
@@ -776,6 +761,7 @@ impl App {
                 ProviderId::Agy => vault.save(agy, None, &suggested_name, live),
             };
             core.refresh_provider_status(pid);
+            let new_id=result.as_ref().ok().copied();
             match result {
                 Ok(_) => core.set_notice(
                     NoticeKind::Success,
@@ -791,6 +777,7 @@ impl App {
             let model = core.tray_model();
             drop(core);
             sync_tray_model(&self.tray, model);
+            if let Some(id)=new_id{self.desk.new_accounts.push(id);}
             return;
         }
         self.modal = Some(Modal::SaveCurrent {
@@ -805,6 +792,7 @@ impl App {
         if self.pre_switch_rx.is_some() || self.modal.is_some() { return; }
         let profile_name = {
             let mut core = self.core.lock().unwrap();
+            if core.settings.archived.contains(&id){return}
             let Some(name) = core
                 .vault
                 .profiles()
@@ -815,7 +803,7 @@ impl App {
                 core.set_notice(NoticeKind::Error, t("main.missing"));
                 return;
             };
-            name
+            if core.settings.privacy {cockpit::alias(id)}else{name}
         };
 
         let state = Arc::clone(&self.sessions_state);
@@ -838,6 +826,7 @@ impl App {
     fn perform_switch_profile(&self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
         let (res, model) = {
             let mut core = self.core.lock().unwrap();
+            if core.settings.archived.contains(&id){return}
             let res = core.switch_profile(pid, id).map_err(|e| format!("{e:#}"));
             let model = core.tray_model();
             (res, model)
@@ -845,11 +834,12 @@ impl App {
         sync_tray_model(&self.tray, model);
         match res {
             Ok(name) => {
-                let (title, body) = format_switch_notification(pid, &name);
+                quota_worker::after_switch(&self.core, &self.tray, ctx, pid, id);
+                let (title, body) = format_switch_notification(pid, if self.core.lock().unwrap().settings.privacy { "•••" } else { &name });
                 show_tray_balloon(&self.tray, &title, &body, false);
             }
             Err(err) => {
-                show_tray_balloon(&self.tray, t("main.failed"), &err, true);
+                show_tray_balloon(&self.tray, t("main.failed"), if self.stats.privacy {t("desk.unverified")}else{&err}, true);
             }
         }
         spawn_process_check(Arc::clone(&self.core), pid, ctx.clone());
@@ -878,7 +868,7 @@ impl App {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
-        if self.pre_switch_rx.is_none() && self.modal.is_none() {
+        if self.pre_switch_rx.is_none() && self.modal.is_none() && !self.desk.busy() {
             let pending = self.core.lock().unwrap().tray_switch.take();
             if let Some((pid, id)) = pending {
                 self.action_request_switch(pid, id, ctx);
@@ -890,6 +880,20 @@ impl App {
                     self.pre_switch_rx = None;
                     let policy = self.core.lock().unwrap().settings.switch_policy;
                     let active = request.scan_failed || !request.processes.is_empty() || request.running().next().is_some();
+                    if let Some(from)=self.desk.auto.take(){
+                        let mut c=self.core.lock().unwrap();
+                        c.refresh_provider_status(request.provider);
+                        if active || !request.sessions.is_empty() || c.vault.active(request.provider)!=Some(from)
+                            || c.settings.quota_policy.mode!=scheduler::SwitchMode::Automatic
+                            || !quota_worker::eligible_auto(&c,request.provider,from,request.profile_id)
+                            || !quota_worker::recommendation(&c,request.provider).is_some_and(|s|s.from==from && s.to==request.profile_id){
+                            c.set_notice(NoticeKind::Warning,t("desk.skipped"));
+                            return;
+                        }
+                        drop(c);
+                        self.perform_switch_profile(request.provider,request.profile_id,ctx);
+                        return;
+                    }
                     let stage = process::start(policy, active, request.can_close());
                     if stage == Stage::Switch {
                         self.perform_switch_profile(request.provider, request.profile_id, ctx);
@@ -907,6 +911,7 @@ impl App {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pre_switch_rx = None;
+                    self.desk.auto=None;
                     self.core.lock().unwrap().set_notice(NoticeKind::Error, t("main.interrupted"));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -950,6 +955,9 @@ impl App {
                     if duplicate.is_none() {
                         let model = {
                             let mut core = self.core.lock().unwrap();
+                            if !matches!(core.vault.duplicate(core.provider(provider),&snapshot),Ok(None)){
+                                core.set_notice(NoticeKind::Warning,t("fsutil.changed"));return;
+                            }
                             let AppCore {
                                 vault,
                                 codex,
@@ -969,6 +977,7 @@ impl App {
                                 }
                             };
                             core.refresh_provider_status(provider);
+                            if let Ok(id)=&result{self.desk.new_accounts.push(*id);}
                             match result {
                                 Ok(_) => core.set_notice(
                                     NoticeKind::Success,
@@ -1092,7 +1101,8 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.stats.poll(&self.core);
+        if !cfg!(test){self.stats.poll(&self.core);}
+        self.desktop_tick(ctx);
         ctx.request_repaint_after(Duration::from_secs(30));
         if !self.hwnd_captured {
             let hwnd = tray::find_current_thread_main_window();
@@ -1116,6 +1126,9 @@ impl eframe::App for App {
             if minimize_on_close && self.tray_available() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }else if !self.core.lock().unwrap().terminals.is_empty(){
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.core.lock().unwrap().set_notice(NoticeKind::Warning,t("desk.close_instances"));
             }
         }
 
@@ -1127,15 +1140,15 @@ impl eframe::App for App {
 
         let (notice, log_count) = {
             let core = self.core.lock().unwrap();
-            (core.notice.clone(), core.logs.len())
+            (if core.settings.privacy { Notice { kind:core.notice.kind, text:t("desk.privacy").into() } } else { core.notice.clone() }, core.logs.len())
         };
 
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(20, 22, 28))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56)))
+                    .fill(ctx.style().visuals.faint_bg_color)
+                    .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
@@ -1148,95 +1161,39 @@ impl eframe::App for App {
                     } else {
                         tr!("main.logs", count=log_count)
                     };
-                    if ui.button(log_btn_label).clicked() {
+                    if ui.add_enabled(!self.stats.privacy,egui::Button::new(log_btn_label)).clicked() {
                         self.show_log_panel = !self.show_log_panel;
                     }
-                    let (dot_color, text_color) = match notice.kind {
-                        NoticeKind::Info => (branding::CYAN, Color32::from_rgb(205, 212, 224)),
-                        NoticeKind::Success => (Color32::from_rgb(76, 195, 130), Color32::from_rgb(185, 238, 205)),
-                        NoticeKind::Warning => (Color32::from_rgb(235, 185, 65), Color32::from_rgb(248, 222, 150)),
-                        NoticeKind::Error => (Color32::from_rgb(235, 95, 95), Color32::from_rgb(252, 180, 180)),
+                    let dot_color = match notice.kind {
+                        NoticeKind::Info => ui.visuals().hyperlink_color,
+                        NoticeKind::Success => cockpit::positive(ui),
+                        NoticeKind::Warning => ui.visuals().warn_fg_color,
+                        NoticeKind::Error => ui.visuals().error_fg_color,
                     };
                     ui.colored_label(dot_color, "●");
                     ui.add(
-                        egui::Label::new(RichText::new(&notice.text).color(text_color).size(12.5))
+                        egui::Label::new(RichText::new(&notice.text).size(12.5))
                             .truncate(),
                     )
                     .on_hover_text(&notice.text);
                 });
             });
 
-        if self.show_log_panel {
+        if self.show_log_panel && !self.stats.privacy {
             self.render_log_panel(ctx);
         }
 
-        // Left sidebar with 3 provider cards + Settings button
-        egui::SidePanel::left("provider_sidebar")
-            .resizable(false)
-            .exact_width(260.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(22, 24, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 44, 54)))
-                    .inner_margin(egui::Margin::same(14)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("sidebar")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.image((self.logo.id(), egui::vec2(24.0, 24.0)));
-                            ui.label(RichText::new("AISwitching").size(20.0).strong().color(Color32::WHITE));
-                        });
-                        ui.label(
-                            RichText::new(t("main.subtitle"))
-                                .size(12.0)
-                                .color(Color32::from_rgb(150, 158, 174)),
-                        );
-                        ui.add_space(12.0);
-
-                        for pid in ALL_PROVIDERS {
-                            self.render_sidebar_card(ui, pid);
-                            ui.add_space(8.0);
-                        }
-
-                        ui.add_space(4.0);
-                        self.render_sessions_nav_button(ui);
-                        ui.add_space(6.0);
-                        if ui.add_sized([ui.available_width(), 36.0], egui::Button::new(t("main.stats")).selected(self.page == ActivePage::Stats)).clicked() {
-                            self.page = ActivePage::Stats;
-                        }
-                        ui.add_space(6.0);
-                        self.render_settings_nav_button(ui);
-
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(t("main.security"))
-                                .size(11.0)
-                                .color(Color32::from_rgb(120, 128, 144)),
-                        );
-                        ui.add_space(6.0);
-                        if ui.button(t("main.refresh")).clicked() {
-                            let model = {
-                                let mut core = self.core.lock().unwrap();
-                                core.refresh_all_statuses();
-                                core.set_notice(NoticeKind::Info, t("main.refreshed"));
-                                core.tray_model()
-                            };
-                            sync_tray_model(&self.tray, model);
-                        }
-                    });
-            });
+        self.sidebar(ctx);
 
         // Main panel
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(16, 18, 23))
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(ctx, |ui| match self.page {
+                ActivePage::Overview => self.overview(ui,ctx),
                 ActivePage::Provider(pid) => {
                     egui::ScrollArea::vertical()
                         .id_salt(("profiles", pid))
@@ -1253,7 +1210,12 @@ impl eframe::App for App {
                 ActivePage::Settings => self.render_settings_panel(ui),
             });
 
+        self.desktop_actions(ctx);
         // Modals
+        if self.stats.privacy && !matches!(self.modal,None|Some(Modal::ConfirmSwitchRunning{..})){
+            if let Some(session)=self.login_session.take(){session.cancel();}
+            self.modal=None;
+        }
         self.render_modal(ctx);
     }
 
@@ -1286,1219 +1248,6 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn render_sidebar_card(&mut self, ui: &mut egui::Ui, pid: ProviderId) {
-        let selected = self.page == ActivePage::Provider(pid);
-        let (display_name, active_name, installed, logged_in, live_label, has_warning, quota) = {
-            let core = self.core.lock().unwrap();
-            let display_name = core.provider(pid).display_name();
-            let active_name = core.active_profile_name(pid);
-            let status = core.statuses.get(&pid);
-            let installed = status.is_some_and(|s| s.installed);
-            let logged_in = status.is_some_and(|s| s.logged_in);
-            let live_label = status.and_then(|s| s.label.as_deref()).map(i18n::profile_label);
-            let has_warning = status.is_some_and(|s| s.warning.is_some())
-                || (pid == ProviderId::Codex
-                    && matches!(core.codex_mode.as_deref(), Some("keyring" | "auto")));
-            let quota = core.displayed_active_id(pid).and_then(|id| core.quotas.get(pid, id)).cloned();
-            (display_name, active_name, installed, logged_in, live_label, has_warning, quota)
-        };
-
-        let bg = if selected {
-            branding::SELECTED
-        } else {
-            Color32::from_rgb(28, 31, 39)
-        };
-        let border = if selected {
-            Stroke::new(1.5_f32, branding::VIOLET)
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
-        };
-
-        let frame = egui::Frame::NONE
-            .fill(bg)
-            .stroke(border)
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::same(10));
-
-        let resp = frame
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(display_name).size(15.0).strong().color(Color32::WHITE));
-                    let (badge, color) = if installed {
-                        (t("ui.installed"), Color32::from_rgb(76, 195, 130))
-                    } else {
-                        (t("ui.missing"), Color32::from_rgb(135, 142, 156))
-                    };
-                    ui.label(RichText::new(badge).size(11.5).color(color));
-                });
-
-                ui.add_space(4.0);
-                let live_text = if logged_in {
-                    live_label.as_deref().unwrap_or(t("ui.signed_in"))
-                } else if pid == ProviderId::Agy {
-                    if has_warning { t("ui.agy_unreadable") } else { t("ui.agy_not_found") }
-                } else {
-                    t("ui.signed_out")
-                };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(tr!("ui.current", live_text = live_text))
-                            .size(12.0)
-                            .color(if logged_in {
-                                Color32::from_rgb(208, 216, 230)
-                            } else {
-                                Color32::from_rgb(130, 138, 152)
-                            }),
-                    )
-                    .wrap(),
-                );
-
-                let active_text = active_name.as_deref().unwrap_or(t("ui.unsaved"));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(tr!("ui.profile", active_text = active_text))
-                            .size(12.0)
-                            .color(if active_name.is_some() {
-                                branding::CYAN
-                            } else {
-                                Color32::from_rgb(130, 138, 152)
-                            }),
-                    )
-                    .wrap(),
-                );
-
-                if let Some(entry) = quota {
-                    let mut summary = RichText::new(entry.summary(pid)).size(12.0);
-                    if !matches!(entry.report.state, QuotaState::Ok { .. }) {
-                        summary = summary.color(quota_color(&entry.report.state, true));
-                    }
-                    ui.label(summary);
-                    ui.weak(entry.age(Utc::now()));
-                    render_cached_error(ui, &entry, pid, true);
-                }
-                if has_warning && pid != ProviderId::Agy {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(t("ui.check_config"))
-                            .size(11.5)
-                            .color(Color32::from_rgb(240, 190, 75)),
-                    );
-                }
-            })
-            .response
-            .interact(egui::Sense::click());
-
-        if resp.clicked() {
-            self.page = ActivePage::Provider(pid);
-        }
-    }
-
-    fn render_sessions_nav_button(&mut self, ui: &mut egui::Ui) {
-        let selected = self.page == ActivePage::Sessions;
-        let (running_count, total_count) = self
-            .sessions_state
-            .lock()
-            .map(|st| (st.stats.running_sessions, st.stats.total_sessions))
-            .unwrap_or((0, 0));
-
-        let badge_text = if running_count > 0 {
-            tr!("ui.running", running_count = running_count)
-        } else {
-            tr!("ui.session_count", total_count = total_count)
-        };
-
-        let bg = if selected {
-            branding::SELECTED
-        } else {
-            Color32::from_rgb(28, 31, 39)
-        };
-        let border = if selected {
-            Stroke::new(1.5_f32, branding::VIOLET)
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
-        };
-
-        let resp = egui::Frame::NONE
-            .fill(bg)
-            .stroke(border)
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(t("ui.sessions")).size(14.5).strong().color(Color32::WHITE));
-                    let color = if running_count > 0 {
-                        Color32::from_rgb(125, 232, 170)
-                    } else {
-                        Color32::from_rgb(155, 175, 205)
-                    };
-                    ui.label(RichText::new(badge_text).size(11.0).color(color));
-                });
-            })
-            .response
-            .interact(egui::Sense::click());
-
-        if resp.clicked() {
-            self.page = ActivePage::Sessions;
-            let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-        }
-    }
-
-    fn render_settings_nav_button(&mut self, ui: &mut egui::Ui) {
-        let selected = self.page == ActivePage::Settings;
-        let auto_summary = {
-            let core = self.core.lock().unwrap();
-            if core.settings.auto_check_quota {
-                tr!("ui.auto_interval", minutes = core.settings.quota_interval_minutes)
-            } else {
-                t("ui.auto_off").to_owned()
-            }
-        };
-
-        let bg = if selected {
-            branding::SELECTED
-        } else {
-            Color32::from_rgb(28, 31, 39)
-        };
-        let border = if selected {
-            Stroke::new(1.5_f32, branding::VIOLET)
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(46, 51, 63))
-        };
-
-        let resp = egui::Frame::NONE
-            .fill(bg)
-            .stroke(border)
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(t("ui.settings")).size(14.5).strong().color(Color32::WHITE));
-                    ui.label(
-                        RichText::new(auto_summary)
-                            .size(11.0)
-                            .color(Color32::from_rgb(155, 175, 205)),
-                    );
-                });
-            })
-            .response
-            .interact(egui::Sense::click());
-
-        if resp.clicked() {
-            self.page = ActivePage::Settings;
-        }
-    }
-
-    fn render_main_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pid: ProviderId) {
-        let (display_name, profiles, active_id, codex_mode, status_warning, running_procs, quota_loading, quotas, entries) = {
-            let core = self.core.lock().unwrap();
-            let display_name = core.provider(pid).display_name();
-            let profiles: Vec<Profile> = core
-                .vault
-                .profiles()
-                .iter()
-                .filter(|p| p.provider == pid)
-                .cloned()
-                .collect();
-            let active_id = core.displayed_active_id(pid);
-            let codex_mode = core.codex_mode.clone();
-            let running_procs = core.running_procs.get(&pid).cloned().unwrap_or_default();
-            let status_warning = core.statuses.get(&pid).and_then(|s| {
-                if pid == ProviderId::Agy && !s.logged_in {
-                    Some(agy_read_message(s.warning.as_deref(), !running_procs.is_empty()))
-                } else {
-                    s.warning.clone()
-                }
-            });
-            let quota_loading = core.quota_loading.clone();
-            let mut quotas = HashMap::new();
-            let mut entries = HashMap::new();
-            for p in &profiles {
-                if let Some(entry) = core.quotas.get(pid, p.id) {
-                    quotas.insert(p.id, entry.report.clone());
-                    entries.insert(p.id, entry.clone());
-                }
-            }
-            (
-                display_name,
-                profiles,
-                active_id,
-                codex_mode,
-                status_warning,
-                running_procs,
-                quota_loading,
-                quotas,
-                entries,
-            )
-        };
-
-        ui.label(RichText::new(display_name).size(22.0).strong().color(Color32::WHITE));
-        ui.horizontal_wrapped(|ui| {
-            if !profiles.is_empty() && ui.button(t("ui.check_all")).clicked() {
-                for profile in &profiles {
-                    self.start_quota_check(profile, ctx);
-                }
-            }
-            if pid != ProviderId::Agy && ui.button(t("ui.add_endpoint")).clicked() {
-                self.modal = Some(Modal::Endpoint {
-                    provider: pid,
-                    name: String::new(),
-                    base_url: String::new(),
-                    key: String::new(),
-                    model: String::new(),
-                });
-            }
-            let add_btn = egui::Button::new(
-                RichText::new(t("ui.add_account")).color(Color32::WHITE),
-            )
-            .fill(branding::VIOLET)
-            .corner_radius(6.0);
-            if ui.add(add_btn).clicked() {
-                self.login_session = None;
-                self.login_handled = false;
-                self.modal = Some(Modal::AddAccount { provider: pid });
-            }
-            let save_btn = egui::Button::new(
-                RichText::new(t("ui.save_current"))
-                    .color(Color32::WHITE)
-                    .strong(),
-            )
-            .fill(branding::PRIMARY)
-            .corner_radius(6.0);
-            if ui.add(save_btn).clicked() {
-                self.action_begin_save_current(pid);
-            }
-        });
-
-        ui.add_space(6.0);
-
-        egui::Frame::NONE
-            .fill(Color32::from_rgb(24, 28, 36))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(
-                        t("ui.login_help"),
-                    )
-                    .size(12.0)
-                    .color(Color32::from_rgb(172, 182, 198)),
-                );
-            });
-
-        // Codex keyring/auto warning banner
-        if pid == ProviderId::Codex {
-            if let Some(mode @ ("keyring" | "auto")) = codex_mode.as_deref() {
-                ui.add_space(8.0);
-                let mut switch_to_file = false;
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(56, 44, 22))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(190, 145, 45)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(tr!("ui.storage_warning", mode = mode))
-                                .color(Color32::from_rgb(252, 224, 150))
-                                .size(12.5),
-                            );
-                            if ui.button(t("ui.use_file")).clicked() {
-                                switch_to_file = true;
-                            }
-                        });
-                    });
-                if switch_to_file {
-                    self.action_switch_codex_to_file_mode();
-                }
-            }
-        }
-
-        // Provider detect warning (if not already explained by Codex mode banner)
-        if let Some(warning) = status_warning {
-            let skip_dup = pid == ProviderId::Codex
-                && matches!(codex_mode.as_deref(), Some("keyring" | "auto"));
-            if !skip_dup {
-                ui.add_space(8.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(56, 30, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(175, 70, 70)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("⚠ {warning}"))
-                                .color(Color32::from_rgb(250, 185, 185))
-                                .size(12.5),
-                        );
-                    });
-            }
-        }
-
-        // Non-blocking running process / session warning banner
-        let running_session_count = self
-            .sessions_state
-            .lock()
-            .map(|st| {
-                st.sessions
-                    .iter()
-                    .filter(|s| s.tool == pid && s.status == SessionStatus::Running)
-                    .count()
-            })
-            .unwrap_or(0);
-        if !running_procs.is_empty() || running_session_count > 0 {
-            ui.add_space(8.0);
-            let msg = match (running_procs.is_empty(), running_session_count) {
-                (false, 0) => tr!("ui.procs_warning", processes = running_procs.join(", ")),
-                (true, n) => tr!("ui.sessions_warning", n = n),
-                (false, n) => tr!("ui.both_warning", processes = running_procs.join(", "), n = n),
-            };
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(52, 42, 22))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 140, 48)))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new(msg)
-                            .color(Color32::from_rgb(248, 220, 145))
-                            .size(12.0),
-                    );
-                });
-        }
-
-        ui.add_space(10.0);
-
-        if !profiles.is_empty()
-            || !self.filter.query.is_empty()
-            || self.filter.color_tag.is_some()
-        {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter.query)
-                        .desired_width(210.0)
-                        .hint_text(t("ui.search_profiles")),
-                );
-                if !self.filter.query.is_empty() && ui.button("×").clicked() {
-                    self.filter.query.clear();
-                }
-
-                let tag_label = self
-                    .filter
-                    .color_tag
-                    .map(|t| t.label())
-                    .unwrap_or(t("ui.all_tags"));
-                egui::ComboBox::from_id_salt("filter_color_tag")
-                    .selected_text(tag_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.filter.color_tag, None, t("ui.all_tags"));
-                        for tag in ALL_COLOR_TAGS {
-                            if tag == ColorTag::None {
-                                continue;
-                            }
-                            ui.selectable_value(&mut self.filter.color_tag, Some(tag), tag.label());
-                        }
-                    });
-
-                egui::ComboBox::from_id_salt("sort_profiles")
-                    .selected_text(tr!("ui.sort", sort = self.filter.sort.label()))
-                    .show_ui(ui, |ui| {
-                        for sort in ProfileSort::ALL {
-                            ui.selectable_value(&mut self.filter.sort, sort, sort.label());
-                        }
-                    });
-            });
-            ui.add_space(8.0);
-        }
-
-        let filtered_profiles: Vec<Profile> =
-            store::filter_and_sort_profiles(&profiles, &self.filter, &quotas)
-                .into_iter()
-                .cloned()
-                .collect();
-
-        // Profile list
-        let mut pending_switch: Option<Uuid> = None;
-        let mut pending_update: Option<(Uuid, String)> = None;
-        let mut pending_edit: Option<(Uuid, String, String, ColorTag)> = None;
-        let mut pending_delete: Option<(Uuid, String)> = None;
-        let mut pending_quota: Option<Profile> = None;
-
-        if profiles.is_empty() {
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(24, 27, 34))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(tr!("ui.no_profiles", display_name = display_name))
-                                .size(15.0)
-                                .color(Color32::from_rgb(185, 192, 206)),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                t("ui.add_hint"),
-                            )
-                            .size(12.5)
-                            .color(Color32::from_rgb(130, 138, 154)),
-                        );
-                    });
-                });
-            return;
-        }
-
-        if filtered_profiles.is_empty() {
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(24, 27, 34))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(20))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(t("ui.no_matches"))
-                                .size(14.0)
-                                .color(Color32::from_rgb(185, 192, 206)),
-                        );
-                        ui.add_space(6.0);
-                        if ui.button(t("ui.clear_filters")).clicked() {
-                            self.filter.query.clear();
-                            self.filter.color_tag = None;
-                        }
-                    });
-                });
-            return;
-        }
-
-        for profile in &filtered_profiles {
-            let is_active = active_id == Some(profile.id);
-            let is_loading_quota = quota_loading.contains(&profile.id);
-            let quota_entry = entries.get(&profile.id);
-
-            let border = if is_active {
-                Stroke::new(1.2_f32, Color32::from_rgb(76, 165, 118))
-            } else {
-                Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62))
-            };
-
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(25, 28, 36))
-                .stroke(border)
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-
-                    // Keep the name and badges separate from the action row.
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some((r, g, b)) = profile.color_tag.rgb() {
-                            ui.colored_label(Color32::from_rgb(r, g, b), "●");
-                        }
-                        ui.label(
-                            RichText::new(profile.display_name())
-                                .size(15.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        if let Some((r, g, b)) = profile.color_tag.rgb() {
-                            badge(
-                                ui,
-                                profile.color_tag.label(),
-                                Color32::from_rgb(r / 4, g / 4, b / 4),
-                                Color32::from_rgb(r, g, b),
-                            );
-                        }
-                        if is_active {
-                            badge(ui, t("ui.active"), Color32::from_rgb(30, 74, 52), Color32::from_rgb(125, 232, 170));
-                        }
-                        if let Some(plan) = profile.plan.as_deref() {
-                            badge(ui, plan, Color32::from_rgb(40, 50, 74), Color32::from_rgb(156, 195, 255));
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let switch_btn = egui::Button::new(
-                            RichText::new(t("ui.switch")).color(Color32::WHITE).strong(),
-                        )
-                        .fill(Color32::from_rgb(46, 118, 86))
-                        .corner_radius(5.0);
-                        if ui.add(switch_btn).clicked() {
-                            pending_switch = Some(profile.id);
-                        }
-                        let quota_label = if is_loading_quota {
-                            t("ui.checking")
-                        } else {
-                            t("ui.check_quota")
-                        };
-                        if ui
-                            .add_enabled(!is_loading_quota, egui::Button::new(quota_label))
-                            .clicked()
-                        {
-                            pending_quota = Some(profile.clone());
-                        }
-                        if ui.button(t("ui.update_current")).clicked() {
-                            pending_update = Some((profile.id, profile.name.clone()));
-                        }
-                        if ui.button(t("ui.edit")).clicked() {
-                            pending_edit = Some((
-                                profile.id,
-                                profile.name.clone(),
-                                profile.note.clone().unwrap_or_default(),
-                                profile.color_tag,
-                            ));
-                        }
-                        if ui.button(t("ui.delete")).clicked() {
-                            pending_delete = Some((profile.id, profile.name.clone()));
-                        }
-                    });
-
-                    // Metadata row: email/label & last_used
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let label = if pid == ProviderId::Agy && profile.name != profile.display_name()
-                            && !i18n::matches("providers.agy.unknown", &profile.name)
-                            && providers::agy::email_in(&profile.name).is_none() {
-                            &profile.name
-                        } else {
-                            profile.label.as_deref().unwrap_or(t("ui.unknown_identity"))
-                        };
-                        ui.label(RichText::new(i18n::profile_label(label)).size(12.5).color(Color32::from_rgb(185, 194, 210)));
-                        ui.label(RichText::new("·").color(Color32::from_rgb(100, 108, 122)));
-                        let used_str = match profile.last_used {
-                            Some(dt) => tr!("ui.last_used", time = format_local_dt(dt)),
-                            None => t("ui.never_used").to_owned(),
-                        };
-                        ui.label(RichText::new(used_str).size(12.0).color(Color32::from_rgb(138, 146, 162)));
-                    });
-
-                    if let Some(note) = profile.note.as_deref() {
-                        ui.label(
-                            RichText::new(tr!("ui.note", note = note))
-                                .size(12.0)
-                                .color(Color32::from_rgb(170, 182, 200)),
-                        );
-                    }
-
-                    if profile.info.auth_kind == "endpoint" {
-                        ui.label(tr!("ui.endpoint_info", url = profile.info.base_url.as_deref().unwrap_or("?"), model = profile.info.model.as_deref().unwrap_or("?")));
-                    }
-                    // Quota section
-                    if let Some(entry) = quota_entry {
-                        ui.add_space(8.0);
-                        render_quota_report(ui, entry, pid, is_active);
-                        self.stats.quota(ui, profile.id, &entry.report);
-                        render_cached_error(ui, entry, pid, is_active);
-                    }
-                });
-            ui.add_space(8.0);
-        }
-
-        if let Some(id) = pending_switch {
-            self.action_request_switch(pid, id, ctx);
-        }
-        if let Some((id, name)) = pending_update {
-            self.action_update_from_current(pid, id, &name);
-        }
-        if let Some((id, name, note, color_tag)) = pending_edit {
-            self.modal = Some(Modal::EditProfile {
-                id,
-                name,
-                note,
-                color_tag,
-            });
-        }
-        if let Some((id, name)) = pending_delete {
-            self.modal = Some(Modal::ConfirmDelete { id, name });
-        }
-        if let Some(profile) = pending_quota {
-            self.start_quota_check(&profile, ctx);
-        }
-    }
-
-    fn render_sessions_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (
-            all_sessions,
-            stats,
-            selected_key,
-            selected_events,
-            selected_truncated,
-            last_refreshed,
-            event_error,
-        ) = {
-            let st = self.sessions_state.lock().unwrap();
-            (
-                st.sessions.clone(),
-                st.stats.clone(),
-                st.selected_key.clone(),
-                st.selected_events.clone(),
-                st.selected_truncated,
-                st.last_refreshed,
-                st.event_error.clone(),
-            )
-        };
-
-        // Header row
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(t("ui.session_title"))
-                    .size(22.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            if ui.button(t("ui.refresh_now")).clicked() {
-                let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-            }
-            let refresh_text = match last_refreshed {
-                Some(ts) => tr!("ui.refresh_interval", time = ts.with_timezone(&Local).format("%H:%M:%S")),
-                None => t("ui.scanning").to_owned(),
-            };
-            ui.label(
-                RichText::new(refresh_text)
-                    .size(11.5)
-                    .color(Color32::from_rgb(142, 152, 170)),
-            );
-        });
-        ui.add_space(6.0);
-
-        // Stats bar (Req 6)
-        egui::Frame::NONE
-            .fill(Color32::from_rgb(24, 28, 36))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr!("ui.total_sessions", count = stats.total_sessions))
-                            .size(13.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                    badge(
-                        ui,
-                        &tr!("ui.running_sessions", count = stats.running_sessions),
-                        Color32::from_rgb(28, 68, 48),
-                        Color32::from_rgb(125, 232, 170),
-                    );
-                    badge(
-                        ui,
-                        &tr!("ui.idle_sessions", count = stats.idle_sessions),
-                        Color32::from_rgb(66, 56, 26),
-                        Color32::from_rgb(245, 205, 100),
-                    );
-                    badge(
-                        ui,
-                        &tr!("ui.finished_sessions", count = stats.finished_sessions),
-                        Color32::from_rgb(38, 43, 54),
-                        Color32::from_rgb(175, 184, 200),
-                    );
-                    if stats.total_tokens.effective_total() > 0 {
-                        ui.label(
-                            RichText::new(tr!("ui.tokens_total", count = sessions::format_token_count(stats.total_tokens.effective_total())))
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::from_rgb(155, 200, 255)),
-                        );
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(t("ui.tokens_tool"))
-                            .size(11.5)
-                            .color(Color32::from_rgb(150, 160, 178)),
-                    );
-                    for pid in ALL_PROVIDERS {
-                        let tok = stats
-                            .tokens_by_tool
-                            .get(&pid)
-                            .map(|t| t.effective_total())
-                            .unwrap_or(0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}",
-                                pid.display_name(),
-                                sessions::format_token_count(tok)
-                            ))
-                            .size(11.5)
-                            .color(Color32::from_rgb(198, 208, 224)),
-                        );
-                    }
-                });
-
-                if !stats.tokens_by_account.is_empty() {
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(t("ui.tokens_profile"))
-                                .size(11.5)
-                                .color(Color32::from_rgb(150, 160, 178)),
-                        );
-                        for (acct, usage) in &stats.tokens_by_account {
-                            badge(
-                                ui,
-                                &format!(
-                                    "{acct}: {}",
-                                    sessions::format_token_count(usage.effective_total())
-                                ),
-                                Color32::from_rgb(32, 38, 52),
-                                Color32::from_rgb(185, 210, 245),
-                            );
-                        }
-                    });
-                }
-            });
-
-        ui.add_space(8.0);
-
-        // Search & filters
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.session_query)
-                    .desired_width(220.0)
-                    .hint_text(t("ui.search_sessions")),
-            );
-            if !self.session_query.is_empty() && ui.button("×").clicked() {
-                self.session_query.clear();
-            }
-
-            let tool_text = self
-                .session_tool_filter
-                .map(|t| t.display_name())
-                .unwrap_or(t("ui.all_tools"));
-            egui::ComboBox::from_id_salt("session_tool_filter")
-                .selected_text(tool_text)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.session_tool_filter, None, t("ui.all_tools"));
-                    for pid in ALL_PROVIDERS {
-                        ui.selectable_value(
-                            &mut self.session_tool_filter,
-                            Some(pid),
-                            pid.display_name(),
-                        );
-                    }
-                });
-
-            let status_text = self
-                .session_status_filter
-                .map(|s| s.label())
-                .unwrap_or(t("ui.all_statuses"));
-            egui::ComboBox::from_id_salt("session_status_filter")
-                .selected_text(status_text)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.session_status_filter,
-                        None,
-                        t("ui.all_statuses"),
-                    );
-                    for st in [
-                        SessionStatus::Running,
-                        SessionStatus::Idle,
-                        SessionStatus::Finished,
-                    ] {
-                        ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
-                    }
-                });
-        });
-
-        ui.add_space(8.0);
-
-        let filtered: Vec<SessionSummary> = sessions::filter_sessions(
-            &all_sessions,
-            &self.session_query,
-            self.session_tool_filter,
-            self.session_status_filter,
-        )
-        .into_iter()
-        .cloned()
-        .collect();
-
-        let selected_summary = selected_key.as_ref().and_then(|(tool, id)| {
-            all_sessions
-                .iter()
-                .find(|s| s.tool == *tool && s.id == *id)
-                .cloned()
-        });
-
-        let mut next_selected: Option<(ProviderId, String)> = None;
-        let avail = ui.available_size();
-        let left_width = (avail.x * 0.40).min(335.0);
-        let pane_height = avail.y.max(220.0);
-
-        ui.horizontal_top(|ui| {
-            // Left column: session list
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_width, pane_height),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("session_list_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if filtered.is_empty() {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(24, 27, 34))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::same(16))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new(t("ui.no_sessions"))
-                                                .size(12.5)
-                                                .color(Color32::from_rgb(160, 168, 184)),
-                                        );
-                                    });
-                                return;
-                            }
-
-                            for s in &filtered {
-                                let is_selected = selected_key
-                                    .as_ref()
-                                    .is_some_and(|(t, id)| *t == s.tool && *id == s.id);
-                                let bg = if is_selected {
-                                    branding::SELECTED
-                                } else {
-                                    Color32::from_rgb(24, 27, 35)
-                                };
-                                let border = if is_selected {
-                                    Stroke::new(1.5_f32, branding::VIOLET)
-                                } else {
-                                    Stroke::new(1.0_f32, Color32::from_rgb(43, 48, 60))
-                                };
-
-                                let resp = egui::Frame::NONE
-                                    .fill(bg)
-                                    .stroke(border)
-                                    .corner_radius(7.0)
-                                    .inner_margin(egui::Margin::same(9))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal_wrapped(|ui| {
-                                            badge(
-                                                ui,
-                                                s.tool.display_name(),
-                                                Color32::from_rgb(38, 48, 70),
-                                                Color32::from_rgb(172, 206, 255),
-                                            );
-                                            let (st_fill, st_fg) = status_badge_colors(s.status);
-                                            badge(ui, s.status.label(), st_fill, st_fg);
-                                            if s.tokens.effective_total() > 0 {
-                                                ui.label(
-                                                    RichText::new(tr!("ui.tokens_short", count = sessions::format_token_count(
-                                                            s.tokens.effective_total()
-                                                        )))
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(145, 165, 195)),
-                                                );
-                                            }
-                                        });
-
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&s.title)
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .wrap(),
-                                        );
-
-                                        let proj_text = s
-                                            .project_dir
-                                            .as_deref()
-                                            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
-                                            .or(s.project_dir.as_deref())
-                                            .unwrap_or(t("ui.unknown_folder"));
-                                        let proj_lbl = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(tr!("ui.project", proj_text = proj_text))
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(172, 182, 198)),
-                                            )
-                                            .truncate(),
-                                        );
-                                        if let Some(full) = s.project_dir.as_deref() {
-                                            proj_lbl.on_hover_text(full);
-                                        }
-
-                                        let last_str = s
-                                            .last_activity
-                                            .map(format_local_short)
-                                            .unwrap_or_else(|| "?".to_owned());
-                                        let acct_str =
-                                            s.account_label.as_deref().unwrap_or(t("ui.unlinked"));
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!("{last_str} · {acct_str}"))
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(132, 144, 164)),
-                                            )
-                                            .wrap(),
-                                        );
-
-                                        if s.partial_only {
-                                            ui.add_space(2.0);
-                                            ui.label(
-                                                RichText::new(t("ui.agy_limited"))
-                                                    .size(10.5)
-                                                    .color(Color32::from_rgb(240, 190, 85)),
-                                            );
-                                        }
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click());
-
-                                if resp.clicked() {
-                                    next_selected = Some((s.tool, s.id.clone()));
-                                }
-                                ui.add_space(6.0);
-                            }
-                        });
-                },
-            );
-
-            ui.add_space(10.0);
-
-            // Right column: session details + timeline
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), pane_height),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    let Some(summary) = selected_summary else {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(22, 25, 32))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::same(24))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            t("ui.select_session"),
-                                        )
-                                        .size(13.5)
-                                        .color(Color32::from_rgb(162, 172, 190)),
-                                    );
-                                });
-                            });
-                        return;
-                    };
-
-                    // Detail header
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(23, 27, 35))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 50, 62)))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                badge(
-                                    ui,
-                                    summary.tool.display_name(),
-                                    Color32::from_rgb(38, 48, 70),
-                                    Color32::from_rgb(172, 206, 255),
-                                );
-                                let (st_fill, st_fg) = status_badge_colors(summary.status);
-                                badge(ui, summary.status.label(), st_fill, st_fg);
-                                if let Some(model) = summary.model.as_deref() {
-                                    badge(
-                                        ui,
-                                        model,
-                                        Color32::from_rgb(38, 42, 54),
-                                        Color32::from_rgb(190, 200, 218),
-                                    );
-                                }
-                                if let Some(acct) = summary.account_label.as_deref() {
-                                    badge(
-                                        ui,
-                                        acct,
-                                        Color32::from_rgb(32, 54, 48),
-                                        Color32::from_rgb(155, 225, 190),
-                                    );
-                                }
-                            });
-
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(&summary.title)
-                                    .size(14.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-
-                            let mut meta_parts = vec![tr!("ui.id", id = summary.id)];
-                            if let Some(dir) = summary.project_dir.as_deref() {
-                                meta_parts.push(tr!("ui.project_dir", dir = dir));
-                            }
-                            if summary.tokens.effective_total() > 0 {
-                                meta_parts.push(tr!("ui.token_detail", total = summary.tokens.effective_total(), input = summary.tokens.input_tokens, output = summary.tokens.output_tokens));
-                            }
-                            ui.label(
-                                RichText::new(meta_parts.join(" · "))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(150, 160, 178)),
-                            );
-
-                            if summary.tool == ProviderId::Agy && summary.partial_only {
-                                ui.add_space(4.0);
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(54, 42, 22))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 140, 48)))
-                                    .corner_radius(5.0)
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new(
-                                                t("ui.agy_transcript"),
-                                            )
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(248, 220, 145)),
-                                        );
-                                    });
-                            }
-
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let has_dir = summary
-                                    .project_dir
-                                    .as_deref()
-                                    .is_some_and(|d| Path::new(d).exists());
-                                if ui
-                                    .add_enabled(has_dir, egui::Button::new(t("ui.open_folder")))
-                                    .clicked()
-                                {
-                                    if let Some(dir) = summary.project_dir.as_deref() {
-                                        if let Err(err) = Command::new("explorer.exe").arg(dir).spawn() {
-                                            self.core.lock().unwrap().set_notice(
-                                                NoticeKind::Error,
-                                                tr!("ui.open_failed", err = err),
-                                            );
-                                        }
-                                    }
-                                }
-
-                                let resume_cmd = sessions::resume_command(summary.tool, &summary.id);
-                                let resume_btn = ui.add_enabled(
-                                    resume_cmd.is_some(),
-                                    egui::Button::new(t("ui.copy_resume")),
-                                );
-                                if resume_btn.clicked() {
-                                    if let Some(cmd) = resume_cmd {
-                                        ctx.copy_text(cmd.clone());
-                                        self.core.lock().unwrap().set_notice(
-                                            NoticeKind::Success,
-                                            tr!("ui.copied_command", cmd = cmd),
-                                        );
-                                    }
-                                } else if summary.tool == ProviderId::Agy {
-                                    resume_btn.on_hover_text(t("ui.no_resume"));
-                                }
-
-                                if ui.button(t("ui.export_markdown")).clicked() {
-                                    let default_name = format!(
-                                        "{}-{}.md",
-                                        summary.tool.slug(),
-                                        summary.id.chars().take(12).collect::<String>()
-                                    );
-                                    let owner = self.main_hwnd.load(Ordering::SeqCst);
-                                    if let Some(path) =
-                                        sessions::pick_markdown_export_path(owner, &default_name)
-                                    {
-                                        let md = sessions::export_session_markdown(
-                                            &summary,
-                                            &selected_events,
-                                        );
-                                        let mut core = self.core.lock().unwrap();
-                                        match fsutil::atomic_write(&path, md.as_bytes()) {
-                                            Ok(()) => core.set_notice(
-                                                NoticeKind::Success,
-                                                tr!("ui.exported_markdown", path = path.display()),
-                                            ),
-                                            Err(err) => core.set_notice(
-                                                NoticeKind::Error,
-                                                tr!("ui.export_failed", err = format!("{err:#}")),
-                                            ),
-                                        }
-                                    }
-                                }
-
-                                let scroll_label = if self.session_auto_scroll {
-                                    t("ui.pause_scroll")
-                                } else {
-                                    t("ui.resume_scroll")
-                                };
-                                if ui.button(scroll_label).clicked() {
-                                    self.session_auto_scroll = !self.session_auto_scroll;
-                                }
-                            });
-                        });
-
-                    if selected_truncated {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t("ui.large_log"))
-                                .size(11.0)
-                                .color(Color32::from_rgb(150, 165, 190)),
-                        );
-                    }
-                    if let Some(err) = event_error.as_deref() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(tr!("ui.log_error", err = err))
-                                .size(11.5)
-                                .color(Color32::from_rgb(245, 130, 130)),
-                        );
-                    }
-
-                    ui.add_space(6.0);
-                    let stick_bottom =
-                        self.session_auto_scroll && summary.status == SessionStatus::Running;
-                    egui::ScrollArea::vertical()
-                        .id_salt(("session_timeline_scroll", summary.tool, &summary.id))
-                        .stick_to_bottom(stick_bottom)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if selected_events.is_empty() {
-                                ui.label(
-                                    RichText::new(t("ui.no_events"))
-                                        .size(12.5)
-                                        .color(Color32::from_rgb(135, 145, 162)),
-                                );
-                                return;
-                            }
-                            for (idx, ev) in selected_events.iter().enumerate() {
-                                render_session_timeline_event(ui, idx, ev);
-                                ui.add_space(5.0);
-                            }
-                        });
-                },
-            );
-        });
-
-        if let Some(key) = next_selected {
-            let _ = self.sessions_tx.send(SessionWorkerCmd::Select(Some(key)));
-        }
-    }
-
     fn render_language(&mut self, ui: &mut egui::Ui) {
         let mut choice = self.core.lock().unwrap().settings.language;
         let original = choice;
@@ -2529,20 +1278,9 @@ impl App {
     }
 
     fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
-        self.render_language(ui);
-        let (mut settings, schedule_snapshot, loading_count) = {
-            let core = self.core.lock().unwrap();
-            (
-                core.settings.clone(),
-                core.scheduler.clone(),
-                core.quota_loading.len(),
-            )
-        };
-        let original = settings.clone();
-        let prev_startup = settings.launch_on_startup;
-
+        let loading_count = self.core.lock().unwrap().quota_loading.len();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("ui.settings")).size(22.0).strong().color(Color32::WHITE));
+            ui.label(RichText::new(t("ui.settings")).size(22.0).strong());
             if ui
                 .add_enabled(loading_count == 0, egui::Button::new(t("ui.check_now")))
                 .clicked()
@@ -2550,10 +1288,26 @@ impl App {
                 let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
             }
         });
-        ui.add_space(10.0);
+        self.render_language(ui);
+        let (mut settings, schedule_snapshot) = {
+            let core = self.core.lock().unwrap();
+            (core.settings.clone(), core.scheduler.clone())
+        };
+        let original = settings.clone();
+        let prev_startup = settings.launch_on_startup;
+        ui.add_space(4.);
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            stats::editor(ui, &mut settings.prices);
+            egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(12).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.collapsing(RichText::new(t("desk.pricing")).strong().color(ui.visuals().hyperlink_color), |ui| {
+                    self.stats.price_editor(ui, &mut settings.prices, &mut settings.auto_refresh_prices);
+                });
+            });
+            egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(12).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.desktop_settings(ui, &mut settings);
+            });
             ui.separator();
             ui.strong(t("ui.remember"));
             ui.horizontal_wrapped(|ui| {
@@ -2565,8 +1319,8 @@ impl App {
             ui.separator();
             // Section 1: Quota schedule & alerts (V2-3)
             egui::Frame::NONE
-                .fill(Color32::from_rgb(25, 28, 36))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62)))
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -2575,7 +1329,7 @@ impl App {
                         RichText::new(t("ui.quota_settings"))
                             .size(15.5)
                             .strong()
-                            .color(Color32::WHITE),
+                            ,
                     );
                     ui.add_space(8.0);
 
@@ -2634,7 +1388,7 @@ impl App {
                         let drag = egui::DragValue::new(&mut threshold)
                             .range(1..=95)
                             .suffix("%");
-                        if ui.add_enabled(settings.low_quota_alert_enabled, drag).changed() {
+                        if ui.add(drag).changed() {
                             settings.low_quota_threshold_percent = threshold.clamp(1, 95) as u8;
                         }
                     });
@@ -2645,7 +1399,7 @@ impl App {
                             t("ui.safety"),
                         )
                         .size(11.5)
-                        .color(Color32::from_rgb(142, 150, 166)),
+                        ,
                     );
 
                     ui.add_space(8.0);
@@ -2655,7 +1409,7 @@ impl App {
                         RichText::new(t("ui.scheduler"))
                             .size(12.5)
                             .strong()
-                            .color(Color32::from_rgb(195, 205, 220)),
+                            ,
                     );
                     let now = Utc::now();
                     for pid in ALL_PROVIDERS {
@@ -2683,7 +1437,7 @@ impl App {
                         ui.label(
                             RichText::new(format!("• {}: {summary}", pid.display_name()))
                                 .size(12.0)
-                                .color(Color32::from_rgb(168, 178, 195)),
+                                ,
                         );
                     }
                 });
@@ -2692,8 +1446,8 @@ impl App {
 
             // Section 2: System tray & Windows startup (V2-5)
             egui::Frame::NONE
-                .fill(Color32::from_rgb(25, 28, 36))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62)))
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -2702,7 +1456,7 @@ impl App {
                         RichText::new(t("ui.tray_settings"))
                             .size(15.5)
                             .strong()
-                            .color(Color32::WHITE),
+                            ,
                     );
                     ui.add_space(8.0);
 
@@ -2728,7 +1482,7 @@ impl App {
                             t("ui.tray_hint"),
                         )
                         .size(11.5)
-                        .color(Color32::from_rgb(142, 150, 166)),
+                        ,
                     );
                 });
 
@@ -2736,8 +1490,8 @@ impl App {
 
             // Section 3: Encrypted Export / Import (V2-6)
             egui::Frame::NONE
-                .fill(Color32::from_rgb(25, 28, 36))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 62)))
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -2746,7 +1500,7 @@ impl App {
                         RichText::new(t("ui.vault_title"))
                             .size(15.5)
                             .strong()
-                            .color(Color32::WHITE),
+                            ,
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -2754,11 +1508,11 @@ impl App {
                             t("ui.vault_hint"),
                         )
                         .size(12.0)
-                        .color(Color32::from_rgb(162, 172, 188)),
+                        ,
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button(t("ui.export_action")).clicked() {
+                        if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.export_action"))).clicked() {
                             let default_path = vault_crypto::pick_export_file_path(
                                 self.main_hwnd.load(Ordering::SeqCst),
                             )
@@ -2772,7 +1526,7 @@ impl App {
                                 error: None,
                             });
                         }
-                        if ui.button(t("ui.import_action")).clicked() {
+                        if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.import_action"))).clicked() {
                             let default_path = vault_crypto::pick_import_file_path(
                                 self.main_hwnd.load(Ordering::SeqCst),
                             )
@@ -2787,6 +1541,9 @@ impl App {
                             });
                         }
                     });
+                    if settings.privacy {
+                        ui.small(t("ui.vault_private"));
+                    }
                 });
         });
 
@@ -2818,6 +1575,7 @@ impl App {
                     }
                 }
             }
+            self.sync_tray();
             let _ = self.cmd_tx.send(ControllerCmd::SettingsChanged);
         }
     }
@@ -2841,8 +1599,8 @@ impl App {
             .max_height((ctx.available_rect().height() * 0.45).min(360.0))
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(17, 19, 25))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56)))
+                    .fill(ctx.style().visuals.faint_bg_color)
+                    .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
@@ -2851,7 +1609,7 @@ impl App {
                         RichText::new(tr!("ui.log_title", count = entries.len()))
                             .size(12.5)
                             .strong()
-                            .color(Color32::from_rgb(205, 214, 228)),
+                            .color(ui.visuals().strong_text_color()),
                     );
                     if ui.button(t("ui.hide")).clicked() {
                         self.show_log_panel = false;
@@ -2873,16 +1631,16 @@ impl App {
                             ui.label(
                                 RichText::new(t("ui.empty_log"))
                                     .size(11.5)
-                                    .color(Color32::from_rgb(125, 134, 150)),
+                                    .color(ui.visuals().weak_text_color()),
                             );
                         } else {
                             for entry in &entries {
                                 let ts = entry.timestamp.with_timezone(&Local).format("%H:%M:%S");
                                 let color = match entry.level {
-                                    LogLevel::Info => Color32::from_rgb(185, 196, 214),
-                                    LogLevel::Success => Color32::from_rgb(125, 220, 165),
-                                    LogLevel::Warn => Color32::from_rgb(245, 200, 95),
-                                    LogLevel::Error => Color32::from_rgb(245, 130, 130),
+                                    LogLevel::Info => ui.visuals().text_color(),
+                                    LogLevel::Success => cockpit::positive(ui),
+                                    LogLevel::Warn => ui.visuals().warn_fg_color,
+                                    LogLevel::Error => ui.visuals().error_fg_color,
                                 };
                                 ui.label(
                                     RichText::new(format!(
@@ -2915,6 +1673,8 @@ impl App {
         let mut action_confirm_switch = None;
         let mut action_start_login: Option<(ProviderId, LoginMode)> = None;
         let mut action_cancel_login = false;
+        let mut wizard=None;
+        let mut capture=None;
         let mut action_export: Option<(String, String, String)> = None;
         let mut action_import: Option<(String, String, bool)> = None;
 
@@ -2949,9 +1709,10 @@ impl App {
                             ui.label(t("ui.name"));
                             ui.text_edit_singleline(name);
                             ui.label(t("ui.base_url"));
-                            ui.text_edit_singleline(base_url);
+                            let changed=ui.text_edit_singleline(base_url).changed();
                             ui.label(t("ui.api_key"));
-                            ui.add(egui::TextEdit::singleline(key).password(true));
+                            if ui.add(egui::TextEdit::singleline(key).password(true)).changed()||changed{self.endpoint_draft=Default::default();}
+                            self.endpoint_draft.draft(ui,*provider,base_url,key,model);
                             ui.label(t("ui.model"));
                             ui.text_edit_singleline(model);
                             ui.horizontal_wrapped(|ui| {
@@ -3069,6 +1830,7 @@ impl App {
                         ui.set_width(470.0);
                         ui.heading(if confirm { t("ui.confirm_close") } else { t("ui.switch_title") });
                         ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
+                        ui.small(t("desk.future"));
                         ui.label(tr!("ui.live_count", count = request.running().count()));
                         egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
                             for p in &request.processes {
@@ -3078,11 +1840,11 @@ impl App {
                                 } else { t("ui.no") };
                                 ui.label(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" }));
                                 for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
-                                    if let Some(dir) = &session.project_dir { ui.small(dir); }
+                                    if !self.stats.privacy && let Some(dir) = &session.project_dir { ui.small(dir); }
                                 }
                             }
                             for s in request.running().filter(|s| s.pid.is_none()) {
-                                if let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
+                                if !self.stats.privacy && let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
                             }
                         });
                         ui.separator();
@@ -3118,6 +1880,20 @@ impl App {
                             let is_running =
                                 matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
 
+                            if !is_running {
+                                ui.horizontal_wrapped(|ui|{
+                                    for pid in ALL_PROVIDERS{ui.selectable_value(provider,pid,pid.display_name());}
+                                });
+                                ui.separator();
+                                if ui.button(t("ui.save_current")).clicked(){capture=Some(*provider);}
+                                if *provider!=ProviderId::Agy && ui.button(t("ui.add_endpoint")).clicked(){
+                                    wizard=Some(Modal::Endpoint{provider:*provider,name:String::new(),base_url:String::new(),key:String::new(),model:String::new()});
+                                }
+                                if ui.button(t("ui.import_action")).clicked(){
+                                    wizard=Some(Modal::ImportVault{path:String::new(),passphrase:String::new(),show_passphrase:false,overwrite_duplicates:false,error:None});
+                                }
+                                ui.separator();
+                            }
                             match provider {
                                 ProviderId::Codex => {
                                     ui.label(
@@ -3253,13 +2029,13 @@ impl App {
                                     LoginState::Cancelled => {
                                         ui.label(
                                             RichText::new(t("ui.sign_cancelled"))
-                                                .color(Color32::from_rgb(235, 195, 95)),
+                                                .color(ui.visuals().warn_fg_color),
                                         );
                                     }
                                     LoginState::Failed(err) => {
                                         ui.label(
                                             RichText::new(tr!("ui.error", err = err))
-                                                .color(Color32::from_rgb(245, 130, 130)),
+                                                .color(ui.visuals().error_fg_color),
                                         );
                                     }
                                 }
@@ -3318,7 +2094,7 @@ impl App {
                                 ui.label(
                                     RichText::new(err)
                                         .size(12.0)
-                                        .color(Color32::from_rgb(245, 130, 130)),
+                                        .color(ui.visuals().error_fg_color),
                                 );
                             }
                             ui.add_space(8.0);
@@ -3374,7 +2150,7 @@ impl App {
                                 ui.label(
                                     RichText::new(err)
                                         .size(12.0)
-                                        .color(Color32::from_rgb(245, 130, 130)),
+                                        .color(ui.visuals().error_fg_color),
                                 );
                             }
                             ui.add_space(8.0);
@@ -3395,6 +2171,9 @@ impl App {
             }
         }
 
+        if let Some(pid)=capture{self.modal=None;self.action_begin_save_current(pid);return}
+        if wizard.is_some(){self.endpoint_draft=Default::default();self.modal=wizard;return}
+        if close_modal || action_endpoint.is_some() { self.endpoint_draft = Default::default(); }
         if close_modal {
             self.modal = None;
         }
@@ -3423,6 +2202,11 @@ impl App {
         if let Some((pid, existing_id, name, snapshot, activate)) = action_save {
             {
                 let mut core = self.core.lock().unwrap();
+                if (activate && core.provider(pid).capture().ok().as_ref()!=Some(&snapshot))
+                    || !matches!(core.vault.duplicate(core.provider(pid),&snapshot),Ok(id) if id==existing_id) {
+                    core.set_notice(NoticeKind::Warning,t("fsutil.changed"));
+                    return;
+                }
                 let AppCore {
                     vault,
                     codex,
@@ -3442,6 +2226,7 @@ impl App {
                     }
                 };
                 core.refresh_provider_status(pid);
+                if let Ok(id)=&result{self.desk.new_accounts.push(*id);}
                 match result {
                     Ok(_) => core.set_notice(NoticeKind::Success, tr!("ui.profile_saved", name = name)),
                     Err(err) => {
@@ -3505,6 +2290,15 @@ impl App {
                 match core.vault.delete(id) {
                     Ok(()) => {
                         if let Some(pid) = provider {
+                            if let Some(key)=core.discovery.fingerprints.get(&pid).cloned(){core.discovery.ignored.insert(pid,key);}
+                            core.refresh_provider_status(pid);
+                            core.settings.favorites.remove(&id);
+                            core.settings.archived.remove(&id);
+                            core.settings.groups.remove(&id);
+                            core.settings.project_profiles.retain(|_,v|*v!=id);
+                            core.settings.quota_policy.allowed.remove(&id);
+                            if settings::save_settings(&core.vault_root,&core.settings).is_err(){core.log(LogLevel::Warn,t("desk.save_error"));}
+                            self.endpoint_checks.remove(&id);
                             core.quotas.remove(pid, id);
                             core.save_quotas();
                         }
@@ -3580,7 +2374,12 @@ fn run_controller(
     cmd_rx: Receiver<ControllerCmd>,
 ) {
     let started_at = Instant::now();
+    let mut last_scan = Instant::now();
     loop {
+        if last_scan.elapsed() >= Duration::from_secs(12) {
+            last_scan = Instant::now();
+            discovery::poll(&core, &tray, &ctx);
+        }
         match cmd_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(ControllerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(ControllerCmd::SettingsChanged) => {
@@ -3599,6 +2398,10 @@ fn run_controller(
                     ctx.request_repaint();
                 }
                 TrayAction::Quit => {
+                    if !core.lock().unwrap().terminals.is_empty(){
+                        show_tray_balloon(&tray,"AISwitching",t("desk.close_instances"),true);
+                        continue;
+                    }
                     allow_exit.store(true, Ordering::SeqCst);
                     tray::wake_and_close_window_native(main_hwnd.load(Ordering::SeqCst));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3618,7 +2421,7 @@ fn run_controller(
                 TrayAction::RefreshProviderQuota(pid) => {
                     let target = {
                         let guard = core.lock().unwrap();
-                        guard.vault.active(pid).and_then(|id| {
+                        guard.displayed_active_id(pid).and_then(|id| {
                             guard.vault.profiles().iter().find(|p| p.id == id).cloned()
                         })
                     };
@@ -3652,283 +2455,6 @@ fn run_controller(
     }
 }
 
-fn trigger_all_quota_check(
-    core: &Arc<Mutex<AppCore>>,
-    tray: &Arc<Mutex<Option<TrayHandle>>>,
-    ctx: &egui::Context,
-) {
-    let targets: Vec<Profile> = {
-        let mut guard = core.lock().unwrap();
-        let profiles = guard.vault.profiles().to_vec();
-        let active = guard.active_map();
-        let live_agy = guard.live_agy_profile_id();
-        let scope = guard.settings.quota_check_scope;
-
-        let mut list = Vec::new();
-        for pid in ALL_PROVIDERS {
-            let ids = scheduler::select_profiles_for_scheduled_check(
-                &profiles, &active, pid, scope, live_agy,
-            );
-            for id in ids {
-                if let Some(p) = profiles.iter().find(|p| p.id == id) {
-                    list.push(p.clone());
-                }
-            }
-        }
-        if list.is_empty() {
-            guard.set_notice(
-                NoticeKind::Info,
-                t("main.no_oauth"),
-            );
-        }
-        list
-    };
-    ctx.request_repaint();
-    for profile in targets {
-        spawn_quota_fetch(
-            Arc::clone(core),
-            Arc::clone(tray),
-            ctx.clone(),
-            profile,
-            false,
-        );
-    }
-}
-
-fn run_scheduled_tick(
-    core: &Arc<Mutex<AppCore>>,
-    tray: &Arc<Mutex<Option<TrayHandle>>>,
-    ctx: &egui::Context,
-) {
-    let now = Utc::now();
-    let (to_fetch, updated_model) = {
-        let mut guard = core.lock().unwrap();
-        if !guard.settings.auto_check_quota {
-            return;
-        }
-        let settings = guard.settings.clone();
-        let profiles = guard.vault.profiles().to_vec();
-        let active = guard.active_map();
-        let live_agy = guard.live_agy_profile_id();
-
-        let mut to_fetch = Vec::new();
-        let mut touched_state = false;
-
-        for pid in ALL_PROVIDERS {
-            if !guard.scheduler.is_provider_due(pid, &settings, now) {
-                continue;
-            }
-            let candidate_ids = scheduler::select_profiles_for_scheduled_check(
-                &profiles,
-                &active,
-                pid,
-                settings.quota_check_scope,
-                live_agy,
-            );
-
-            let mut eligible_for_provider = 0usize;
-            for id in candidate_ids {
-                if guard.quota_loading.contains(&id) {
-                    continue;
-                }
-                let Ok(snap) = guard.vault.snapshot(id) else {
-                    continue;
-                };
-                if !quota::is_snapshot_oauth(&snap) {
-                    continue;
-                }
-                if quota::is_snapshot_token_expired(&snap, now)
-                    && !(pid == ProviderId::Agy && live_agy == Some(id))
-                    && !(pid == ProviderId::Claude && active.get(&pid) == Some(&id)
-                        && settings.claude_refresh_mode != ClaudeRefreshMode::Off)
-                {
-                    guard.record_quota(
-                        pid, id,
-                        QuotaReport::now(QuotaState::Message(quota::expired_message().into())),
-                    );
-                    touched_state = true;
-                    continue;
-                }
-                if let Some(profile) = profiles.iter().find(|p| p.id == id) {
-                    eligible_for_provider += 1;
-                    to_fetch.push(profile.clone());
-                }
-            }
-
-            if eligible_for_provider == 0 {
-                guard.scheduler.mark_skipped_cycle(pid, &settings, now);
-                touched_state = true;
-            }
-        }
-
-        let model = touched_state.then(|| guard.tray_model());
-        (to_fetch, model)
-    };
-
-    if let Some(model) = updated_model {
-        sync_tray_model(tray, model);
-        ctx.request_repaint();
-    }
-
-    for profile in to_fetch {
-        spawn_quota_fetch(
-            Arc::clone(core),
-            Arc::clone(tray),
-            ctx.clone(),
-            profile,
-            true,
-        );
-    }
-}
-
-fn spawn_quota_fetch(
-    core: Arc<Mutex<AppCore>>,
-    tray: Arc<Mutex<Option<TrayHandle>>>,
-    ctx: egui::Context,
-    profile: Profile,
-    is_scheduled: bool,
-) {
-    let (snapshot, is_live_agy) = {
-        let mut guard = core.lock().unwrap();
-        if guard.quota_loading.contains(&profile.id) || !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
-            return;
-        }
-        let snapshot = match guard.vault.snapshot(profile.id) {
-            Ok(snap) => snap,
-            Err(_) => {
-                guard.record_quota(
-                    profile.provider, profile.id,
-                    QuotaReport::now(QuotaState::Error(t("main.snapshot").into())),
-                );
-                let model = guard.tray_model();
-                drop(guard);
-                sync_tray_model(&tray, model);
-                ctx.request_repaint();
-                return;
-            }
-        };
-        let is_live_agy =
-            profile.provider == ProviderId::Agy && guard.is_live_agy_profile(profile.id);
-        guard.quota_loading.insert(profile.id);
-        (snapshot, is_live_agy)
-    };
-    ctx.request_repaint();
-
-    std::thread::spawn(move || {
-        let report = if matches!(snapshot, Snapshot::Claude { .. }) {
-            match claude_for_quota(&core, profile.id, snapshot.clone()) {
-                Ok(snapshot) => quota::fetch_for_snapshot(&snapshot, false, quota::agy::fetch_live),
-                Err(reason) => QuotaReport::now(QuotaState::Warning(t(reason.key()).into())),
-            }
-        } else {
-            quota::fetch_for_snapshot(&snapshot, is_live_agy, quota::agy::fetch_live)
-        };
-        let (alerts, model) = {
-            let mut guard = core.lock().unwrap();
-            guard.quota_loading.remove(&profile.id);
-            // Deletion can race a background check. Do not resurrect its cache.
-            if !guard.vault.profiles().iter().any(|p| p.id == profile.id && p.provider == profile.provider) {
-                return;
-            }
-            if is_live_agy {
-                if !guard.is_live_agy_profile(profile.id) {
-                    ctx.request_repaint();
-                    return;
-                }
-                let AppCore { vault, agy, .. } = &mut *guard;
-                if vault.sync_login(agy, profile.id, &snapshot).is_err() {
-                    guard.log(LogLevel::Warn, t("quota.sync_failed"));
-                }
-            }
-            guard.record_quota(profile.provider, profile.id, report.clone());
-            if is_scheduled || matches!(report.state, QuotaState::RateLimited(_)) {
-                let settings = guard.settings.clone();
-                guard
-                    .scheduler
-                    .record_outcome(profile.provider, &report.state, &settings, Utc::now());
-            }
-            let settings = guard.settings.clone();
-            let alerts = guard
-                .scheduler
-                .evaluate_low_quota_alerts(&profile, &report, &settings);
-            match &report.state {
-                QuotaState::Warning(msg) | QuotaState::RateLimited(msg) => {
-                    guard.log(
-                        LogLevel::Warn,
-                        &tr!("main.quota_log", tool=profile.provider.display_name(), name=profile.name, message=msg),
-                    );
-                }
-                QuotaState::Error(err) => {
-                    guard.log(
-                        LogLevel::Error,
-                        &tr!("main.quota_error", tool=profile.provider.display_name(), name=profile.name, error=err),
-                    );
-                }
-                _ => {}
-            }
-            for alert in &alerts {
-                let (_, body) = scheduler::format_low_quota_alert(alert);
-                guard.log(LogLevel::Warn, &body);
-            }
-            let model = guard.tray_model();
-            (alerts, model)
-        };
-
-        sync_tray_model(&tray, model);
-        for alert in alerts {
-            let (title, body) = scheduler::format_low_quota_alert(&alert);
-            show_tray_balloon(&tray, &title, &body, true);
-        }
-        ctx.request_repaint();
-    });
-}
-
-fn claude_for_quota(
-    core: &Mutex<AppCore>,
-    id: Uuid,
-    snapshot: Snapshot,
-) -> Result<Snapshot, claude_refresh::Failure> {
-    use claude_refresh::{Failure, LiveStore};
-
-    let (_refresh_lock, pending) = {
-        let mut guard = core.lock().unwrap();
-        let mode = guard.settings.claude_refresh_mode;
-        if guard.vault.active(ProviderId::Claude) != Some(id) || mode == ClaudeRefreshMode::Off {
-            return Ok(snapshot);
-        }
-        let AppCore { vault, claude, logs, claude_refresh_attempt, .. } = &mut *guard;
-        // Claude documents auth status as a query, not a refresh command.
-        // Prefer a Claude-renewed login, without writing the vault before an app exchange.
-        let snapshot = vault.snapshot(id).map_err(|_| Failure::Local)?;
-        let now = Utc::now();
-        let live = if mode == ClaudeRefreshMode::OfficialThenApp {
-            claude.capture_optional().map_err(|_| Failure::Local)?
-        } else {
-            None
-        };
-        if !live.as_ref().is_some_and(|live| claude_refresh::needs_refresh(live, now)) {
-            return match vault.sync_login(claude, id, &snapshot) {
-                Ok(live) => Ok(live),
-                Err(_) => {
-                    logs.push(LogLevel::Warn, t("quota.sync_failed"));
-                    Ok(snapshot)
-                }
-            };
-        }
-        let refresh_lock = instance::SingleInstance::acquire(claude_refresh::MUTEX_NAME)
-            .map_err(|_| Failure::Local)?.ok_or(Failure::Busy)?;
-        let mut store = LiveStore { vault, claude, logs, id };
-        let Some(pending) = claude_refresh::begin(&mut store, snapshot.clone(), now, Instant::now(), claude_refresh_attempt)?
-            else { return Ok(snapshot) };
-        store.logs.push(LogLevel::Info, t("quota.claude_refresh.sending"));
-        (refresh_lock, pending)
-    };
-    let response = claude_refresh::send(&claude_refresh::Http, &pending)?;
-    let mut guard = core.lock().unwrap();
-    let AppCore { vault, claude, logs, .. } = &mut *guard;
-    claude_refresh::finish(&mut LiveStore { vault, claude, logs, id }, pending, response)
-}
-
 fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egui::Context) {
     std::thread::spawn(move || {
         let procs = sessions::process::scan_processes().labels_for(provider);
@@ -3954,7 +2480,11 @@ fn run_session_worker(
     loop {
         match cmd_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(SessionWorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(SessionWorkerCmd::RefreshNow) | Err(mpsc::RecvTimeoutError::Timeout) => {
+            message @ (Ok(SessionWorkerCmd::RefreshNow) | Err(mpsc::RecvTimeoutError::Timeout)) => {
+                if message.is_ok() {
+                    monitor.cache = Default::default();
+                    state.lock().unwrap().selected_loaded_sig = None;
+                }
                 refresh_session_worker_once(&scan_paths, &core, &tray, &state, &mut monitor, &ctx);
             }
             Ok(SessionWorkerCmd::Select(key)) => {
@@ -3963,14 +2493,14 @@ fn run_session_worker(
                     if st.selected_key != key {
                         st.selected_key = key.clone();
                         st.selected_loaded_sig = None;
-                        st.selected_events.clear();
+                        st.selected_events = Arc::default();
                         st.selected_truncated = false;
                         st.event_error = None;
                     }
                     key.and_then(|(t, id)| {
                         st.sessions
                             .iter()
-                            .find(|s| s.tool == t && s.id == id)
+                            .find(|s| s.tool == t && s.scoped_id() == id)
                             .cloned()
                     })
                 };
@@ -3994,7 +2524,7 @@ fn refresh_session_worker_once(
     let now = Utc::now();
     let procs = sessions::process::scan_processes();
 
-    let (history, profiles, notif_enabled) = {
+    let (history, profiles) = {
         let mut guard = core.lock().unwrap();
         for pid in ALL_PROVIDERS {
             guard.running_procs.insert(pid, procs.labels_for(pid));
@@ -4002,40 +2532,53 @@ fn refresh_session_worker_once(
         (
             guard.vault.switch_history().to_vec(),
             guard.vault.profiles().to_vec(),
-            guard.settings.session_notifications_enabled,
         )
     };
 
-    let scanned = sessions::scan_all_sessions(scan_paths, &procs, &history, &profiles, now);
+    let scanned = sessions::scan_all_sessions(&mut monitor.cache, scan_paths, &procs, &history, &profiles, now);
     let stats = sessions::compute_stats(&scanned);
+    let changed={
+        let mut c=core.lock().unwrap();
+        let attention=scanned.iter().filter(|s|s.activity.attention() && s.status!=SessionStatus::Finished).count();
+        let changed=c.running_count!=stats.running_sessions || c.attention_count!=attention;
+        c.running_count=stats.running_sessions;
+        c.attention_count=attention;
+        changed.then(||c.tray_model())
+    };
+    if let Some(model)=changed {sync_tray_model(tray,model);}
     let alerts = monitor.update(&scanned, now);
 
     if !alerts.is_empty() {
-        let mut alert_messages = Vec::new();
-        {
-            let mut guard = core.lock().unwrap();
-            for alert in &alerts {
-                let (title, body, is_warn) = sessions::format_session_alert(alert);
-                let level = if is_warn { LogLevel::Warn } else { LogLevel::Info };
-                guard.log(level, &format!("{title}: {body}"));
-                alert_messages.push((title, body, is_warn));
-            }
-        }
-        if notif_enabled {
-            for (title, body, is_warn) in alert_messages {
-                show_tray_balloon(tray, &title, &body, is_warn);
+        use chrono::Timelike;
+        let focused = ctx.input(|input| input.focused);
+        let hour = Local::now().hour() as u8;
+        for alert in alerts {
+            let delivery = {
+                let mut guard = core.lock().unwrap();
+                let preferences = &guard.settings.session_alerts;
+                let enabled = guard.settings.session_notifications_enabled
+                    && preferences.allows(&alert, focused, hour);
+                let private = guard.settings.privacy || preferences.hide_titles;
+                let (title, body, warn) = sessions::format_session_alert(&alert, private);
+                let level = if warn { LogLevel::Warn } else { LogLevel::Info };
+                // Never duplicate session titles or transcript fragments in the activity log.
+                guard.log(level, &title);
+                enabled.then_some((title, body, warn))
+            };
+            if let Some((title, body, warn)) = delivery {
+                show_tray_balloon(tray, &title, &body, warn);
             }
         }
     }
 
     let reload_target = {
         let mut st = state.lock().unwrap();
-        st.sessions = scanned;
+        st.sessions = Arc::new(scanned);
         st.stats = stats;
         st.last_refreshed = Some(now);
 
         if let Some((t, id)) = st.selected_key.clone() {
-            if let Some(summary) = st.sessions.iter().find(|s| s.tool == t && s.id == id).cloned() {
+            if let Some(summary) = st.sessions.iter().find(|s| s.tool == t && s.scoped_id() == id).cloned() {
                 let sig = (summary.log_path.clone(), summary.file_size, summary.last_activity);
                 if st.selected_loaded_sig.as_ref() != Some(&sig) {
                     Some(summary)
@@ -4043,7 +2586,7 @@ fn refresh_session_worker_once(
                     None
                 }
             } else {
-                st.selected_events.clear();
+                st.selected_events = Arc::default();
                 st.selected_loaded_sig = None;
                 None
             }
@@ -4063,8 +2606,8 @@ fn load_selected_into_state(state: &Arc<Mutex<SessionWorkerState>>, summary: &Se
     match sessions::load_session_events(summary) {
         Ok((events, truncated)) => {
             let mut st = state.lock().unwrap();
-            if st.selected_key.as_ref() == Some(&(summary.tool, summary.id.clone())) {
-                st.selected_events = events;
+            if st.selected_key.as_ref() == Some(&summary.key()) {
+                st.selected_events = Arc::new(events);
                 st.selected_truncated = truncated;
                 st.selected_loaded_sig = Some(sig);
                 st.event_error = None;
@@ -4072,102 +2615,11 @@ fn load_selected_into_state(state: &Arc<Mutex<SessionWorkerState>>, summary: &Se
         }
         Err(err) => {
             let mut st = state.lock().unwrap();
-            if st.selected_key.as_ref() == Some(&(summary.tool, summary.id.clone())) {
+            if st.selected_key.as_ref() == Some(&summary.key()) {
                 st.event_error = Some(format!("{err:#}"));
             }
         }
     }
-}
-
-fn status_badge_colors(status: SessionStatus) -> (Color32, Color32) {
-    match status {
-        SessionStatus::Running => (Color32::from_rgb(28, 68, 48), Color32::from_rgb(125, 232, 170)),
-        SessionStatus::Idle => (Color32::from_rgb(66, 56, 26), Color32::from_rgb(245, 205, 100)),
-        SessionStatus::Finished => (Color32::from_rgb(38, 43, 54), Color32::from_rgb(175, 184, 200)),
-    }
-}
-
-fn render_session_timeline_event(ui: &mut egui::Ui, idx: usize, ev: &SessionEvent) {
-    let (bg, border, title_color) = match ev.kind {
-        EventKind::User => (
-            Color32::from_rgb(24, 34, 52),
-            Color32::from_rgb(56, 100, 175),
-            Color32::from_rgb(145, 195, 255),
-        ),
-        EventKind::Assistant => (
-            Color32::from_rgb(22, 36, 30),
-            Color32::from_rgb(54, 128, 88),
-            Color32::from_rgb(138, 228, 178),
-        ),
-        EventKind::Thinking => (
-            Color32::from_rgb(32, 26, 46),
-            Color32::from_rgb(104, 78, 165),
-            Color32::from_rgb(192, 165, 248),
-        ),
-        EventKind::ToolCall => (
-            Color32::from_rgb(40, 33, 22),
-            Color32::from_rgb(146, 108, 44),
-            Color32::from_rgb(242, 198, 112),
-        ),
-        EventKind::ToolResult => (
-            Color32::from_rgb(20, 34, 38),
-            Color32::from_rgb(48, 112, 124),
-            Color32::from_rgb(138, 212, 225),
-        ),
-        EventKind::System => (
-            Color32::from_rgb(26, 29, 36),
-            Color32::from_rgb(64, 70, 84),
-            Color32::from_rgb(176, 184, 200),
-        ),
-    };
-
-    let ts = ev
-        .time
-        .map(|t| t.with_timezone(&Local).format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "--:--:--".to_owned());
-    let header_title = match ev.tool_name.as_deref() {
-        Some(tool) => format!("[{ts}] {} · {tool}", ev.kind.label()),
-        None => format!("[{ts}] {}", ev.kind.label()),
-    };
-
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if matches!(ev.kind, EventKind::Thinking | EventKind::ToolResult) {
-                egui::CollapsingHeader::new(
-                    RichText::new(header_title).size(12.0).strong().color(title_color),
-                )
-                .id_salt(("session_ev", idx))
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&ev.text)
-                                .size(12.0)
-                                .color(Color32::from_rgb(212, 220, 232)),
-                        )
-                        .wrap(),
-                    );
-                });
-            } else {
-                ui.label(RichText::new(header_title).size(12.0).strong().color(title_color));
-                if !ev.text.is_empty() {
-                    ui.add_space(3.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&ev.text)
-                                .size(12.0)
-                                .color(Color32::from_rgb(220, 226, 236)),
-                        )
-                        .wrap(),
-                    );
-                }
-            }
-        });
 }
 
 fn suggested_profile_name(provider: &dyn Provider, snapshot: &Snapshot) -> String {
@@ -4286,7 +2738,7 @@ fn manual_endpoint(
             auth: None,
             config: serde_json::to_string(&serde_json::json!({
                 "ANTHROPIC_BASE_URL": url,
-                "ANTHROPIC_AUTH_TOKEN": key,
+                (if endpoint::anthropic_key(url) {"ANTHROPIC_API_KEY"} else {"ANTHROPIC_AUTH_TOKEN"}): key,
                 "ANTHROPIC_MODEL": model
             }))?,
         }
@@ -4364,17 +2816,17 @@ mod endpoint_form_tests {
     }
 }
 
-fn quota_color(state: &QuotaState, active: bool) -> Color32 {
+fn quota_color(ui: &egui::Ui, state: &QuotaState, active: bool) -> Color32 {
     match severity(state, active) {
-        Severity::Reminder => Color32::from_rgb(165, 175, 190),
-        Severity::Warning => Color32::from_rgb(235, 195, 95),
-        Severity::Error => Color32::LIGHT_RED,
+        Severity::Reminder => ui.visuals().weak_text_color(),
+        Severity::Warning => ui.visuals().warn_fg_color,
+        Severity::Error => ui.visuals().error_fg_color,
     }
 }
 
 fn render_cached_error(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: ProviderId, active: bool) {
     if let (Some(error), Some(label)) = (&entry.error, entry.error_label(pid, active)) {
-        ui.colored_label(quota_color(&error.state, active), label);
+        ui.colored_label(quota_color(ui, &error.state, active), label);
     }
 }
 
@@ -4382,8 +2834,8 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
     let checked = entry.age(Utc::now());
     let report = &entry.report;
     egui::Frame::NONE
-        .fill(Color32::from_rgb(19, 22, 29))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 43, 54)))
+        .fill(ui.visuals().panel_fill)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
@@ -4403,7 +2855,7 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
                             RichText::new(title)
                                 .size(12.0)
                                 .strong()
-                                .color(Color32::from_rgb(200, 208, 224)),
+                                .color(ui.visuals().strong_text_color()),
                         );
                         if *limit_reached {
                             badge(
@@ -4416,7 +2868,7 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
                         ui.label(
                             RichText::new(checked)
                                 .size(11.0)
-                                .color(Color32::from_rgb(125, 134, 150)),
+                                .color(ui.visuals().weak_text_color()),
                         );
                     });
                     ui.add_space(4.0);
@@ -4427,7 +2879,7 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
                 }
                 state => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(quota_color(state, active), message(state, pid, active));
+                        ui.colored_label(quota_color(ui, state, active), message(state, pid, active));
                         ui.weak(checked);
                     });
                 }
@@ -4450,18 +2902,18 @@ fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
     ui.horizontal_wrapped(|ui| {
         let reset_text = window
             .reset_at
-            .map(|dt| tr!("main.reset", time=format_local_short(dt)))
+            .map(|dt| tr!("main.reset", time=format!("{} · {}",format_local_short(dt),quota::history::countdown(dt))))
             .unwrap_or_default();
         let disabled_tag = if window.disabled { t("main.disabled") } else { "" };
         ui.label(
             RichText::new(format!("{}{disabled_tag}", i18n::relocalize(&window.label)))
                 .size(12.0)
-                .color(Color32::from_rgb(198, 206, 220)),
+                .color(ui.visuals().text_color()),
         );
         ui.label(
             RichText::new(tr!("main.remaining", percent=format!("{pct:.0}"), reset=reset_text))
                 .size(11.5)
-                .color(Color32::from_rgb(165, 175, 192)),
+                .color(ui.visuals().text_color()),
         );
     });
 
@@ -4502,6 +2954,10 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
             .entry(FontFamily::Monospace)
             .or_default()
             .push("segoe_ui".to_owned());
+    }
+    if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts\segmdl2.ttf")) {
+        fonts.font_data.insert("mdl2".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.families.entry(FontFamily::Proportional).or_default().push("mdl2".into());
     }
     ctx.set_fonts(fonts);
 }

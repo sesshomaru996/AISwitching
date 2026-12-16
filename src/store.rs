@@ -119,14 +119,18 @@ pub enum ProfileSort {
     LastUsedDesc,
     QuotaRemainingDesc,
     NameAsc,
+    ResetAsc,
+    Health,
 }
 
 impl ProfileSort {
-    pub const ALL: [ProfileSort; 4] = [
+    pub const ALL: [ProfileSort; 6] = [
         ProfileSort::Default,
         ProfileSort::LastUsedDesc,
         ProfileSort::QuotaRemainingDesc,
         ProfileSort::NameAsc,
+        ProfileSort::ResetAsc,
+        ProfileSort::Health,
     ];
 
     pub fn label(self) -> &'static str {
@@ -134,6 +138,8 @@ impl ProfileSort {
             Self::Default => crate::i18n::t("store.default"),
             Self::LastUsedDesc => crate::i18n::t("store.recent"),
             Self::QuotaRemainingDesc => crate::i18n::t("store.quota"),
+            Self::ResetAsc => crate::i18n::t("desk.reset"),
+            Self::Health => crate::i18n::t("desk.health"),
             Self::NameAsc => crate::i18n::t("store.name"),
         }
     }
@@ -168,6 +174,7 @@ struct Index {
 pub struct Vault {
     root: PathBuf,
     index: Index,
+    read_only: bool,
 }
 
 impl Vault {
@@ -175,20 +182,25 @@ impl Vault {
         let index = fsutil::read(&root.join("profiles.json"))?
             .map(|bytes| serde_json::from_slice(&bytes).context(crate::i18n::t("store.invalid")))
             .transpose()?.unwrap_or_default();
-        let mut vault = Self { root, index };
+        let mut vault = Self { root, index, read_only:false };
         // In-memory migration; the next transaction persists it with the usual backup.
         for i in 0..vault.index.profiles.len() {
             let p = &vault.index.profiles[i];
             if p.provider == ProviderId::Agy {
                 let email = vault.snapshot(p.id).ok().and_then(|s| profile_info(&s).email);
                 vault.index.profiles[i].normalize_agy(email.as_deref());
+            } else if p.provider == ProviderId::Claude && p.info.auth_kind == "oauth" {
+                // Guarded renewals persist the snapshot independently of the profile index.
+                if let Ok(s @ Snapshot::Claude { .. }) = vault.snapshot(p.id) {
+                    vault.index.profiles[i].info.expires_at = profile_info(&s).expires_at;
+                }
             }
         }
         Ok(vault)
     }
 
     pub fn empty(root: PathBuf) -> Self {
-        Self { root, index: Index::default() }
+        Self { read_only:root.join("profiles.json").try_exists().unwrap_or(true),root, index: Index::default() }
     }
 
     pub fn match_live_agy(&self, provider: &dyn Provider, live: &Snapshot) -> Option<Uuid> {
@@ -342,11 +354,13 @@ impl Vault {
             profile.updated_at = now;
             profile.label = identity.label;
             profile.plan = identity.plan;
+            info.origin=profile.info.origin.take();
             profile.info = info;
             saved_name = profile.name.clone();
             id
         } else {
             let id = Uuid::new_v4();
+            info.origin=Some(if matches!(live,Snapshot::Endpoint{..}) && !id_was_live {"endpoint"} else if id_was_live {"local"} else {"login"}.into());
             next.profiles.push(Profile {
                 id, provider: provider.id(), name, label: identity.label, plan: identity.plan, info,
                 note: existing_note, color_tag: existing_tag,
@@ -367,13 +381,60 @@ impl Vault {
         Ok(id)
     }
 
+    pub(crate) fn change_endpoint_model(
+        &mut self, provider: &dyn Provider, profile: &Profile, model: &str, live_path: Option<&Path>,
+    ) -> Result<DateTime<Utc>> {
+        let changed = crate::i18n::t("fsutil.changed");
+        let id = profile.id;
+        ensure!(self.profile(id)?.updated_at == profile.updated_at && profile.provider == provider.id(), changed);
+        ensure!(!model.is_empty() && model.len() <= 180 && model.bytes().all(|b| b.is_ascii_graphic()), changed);
+        let mut saved = self.snapshot(id)?;
+        let mut tx = Transaction::default();
+        let set_model = |text: &str, live: bool| -> Result<String> {
+            match provider.id() {
+                ProviderId::Codex => {
+                    let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| anyhow!(changed))?;
+                    let mut value = toml_edit::Value::from(model);
+                    if let Some(old) = doc.get("model").and_then(|item| item.as_value()) {
+                        *value.decor_mut() = old.decor().clone();
+                    }
+                    doc["model"] = toml_edit::Item::Value(value);
+                    Ok(doc.to_string())
+                }
+                ProviderId::Claude => {
+                    let mut json: serde_json::Value = serde_json::from_str(text)?;
+                    let env = if live { &mut json["env"] } else { &mut json };
+                    env.as_object_mut().context(changed)?.insert("ANTHROPIC_MODEL".into(), model.into());
+                    if live { Ok(serde_json::to_string_pretty(&json)?) } else { Ok(serde_json::to_string(&json)?) }
+                }
+                _ => anyhow::bail!(changed),
+            }
+        };
+        if let Some(path) = live_path {
+            let raw = fsutil::read(path)?.context(changed)?;
+            ensure!(provider.identity(&provider.capture()?).key == provider.identity(&saved).key, changed);
+            let updated = set_model(std::str::from_utf8(&raw)?, true)?;
+            tx.file_from(path, Some(raw), Some(updated.into_bytes()));
+        }
+        let Snapshot::Endpoint { config, provider: pid, .. } = &mut saved else { anyhow::bail!(changed) };
+        ensure!(*pid == provider.id(), changed);
+        *config = set_model(config, false)?;
+        ensure!(self.duplicate(provider, &saved)?.is_none_or(|other| other == id), crate::i18n::t("ui.duplicate_endpoint"));
+        let mut next = self.index.clone();
+        let row = next.profiles.iter_mut().find(|p| p.id == id).context(changed)?;
+        row.info.model = Some(model.into());
+        let now = Utc::now();
+        row.updated_at = now;
+        self.stage_snapshot(&mut tx, id, &saved)?;
+        self.finish(provider.id(), next, tx)?;
+        Ok(now)
+    }
+
     pub fn update(&mut self, provider: &dyn Provider, id: Uuid, live: Snapshot) -> Result<()> {
         let saved = self.snapshot(id)?;
         let saved_identity = provider.identity(&saved);
         let live_identity = provider.identity(&live);
-        if let (Some(saved), Some(live)) = (saved_identity.key, live_identity.key) {
-            ensure!(saved == live, crate::i18n::t("store.account"));
-        }
+        ensure!(saved == live || (saved_identity.key.is_some() && saved_identity.key == live_identity.key), crate::i18n::t("store.account"));
         let name = self.profile(id)?.name.clone();
         self.save(provider, Some(id), &name, live)?;
         Ok(())
@@ -410,9 +471,10 @@ impl Vault {
         Ok(live)
     }
 
-    pub(crate) fn replace_claude_snapshot(&self, id: Uuid, expected: &Snapshot, next: &Snapshot) -> Result<()> {
-        ensure!(self.profile(id)?.provider == ProviderId::Claude
-            && matches!((expected, next), (Snapshot::Claude { .. }, Snapshot::Claude { .. })),
+    pub(crate) fn replace_claude_snapshot(&mut self, id: Uuid, expected: &Snapshot, next: &Snapshot) -> Result<()> {
+        let row = self.index.profiles.iter().position(|p| p.id == id && p.provider == ProviderId::Claude)
+            .context(crate::i18n::t("store.tool"))?;
+        ensure!(matches!((expected, next), (Snapshot::Claude { .. }, Snapshot::Claude { .. })),
             crate::i18n::t("store.tool"));
         let path = self.snapshot_path(id);
         let before = fs::read(&path)?;
@@ -422,6 +484,7 @@ impl Vault {
             let after = dpapi::seal(&serde_json::to_vec(next)?)?;
             ensure!(fsutil::compare_write(&path, &before, &after)?, crate::i18n::t("fsutil.changed"));
         }
+        self.index.profiles[row].info.expires_at = profile_info(next).expires_at;
         Ok(())
     }
 
@@ -474,6 +537,7 @@ impl Vault {
             let note = clean_note(incoming_profile.note);
             let identity = snapshot_identity(incoming_profile.provider, &snapshot);
             let mut info = profile_info(&snapshot);
+            info.origin=Some("backup".into());
             if incoming_profile.provider == ProviderId::Agy {
                 info.email = info.email.or(incoming_profile.info.email)
                     .or_else(|| incoming_profile.label.as_deref().and_then(agy::email_in).map(str::to_owned));
@@ -582,7 +646,9 @@ impl Vault {
                     current.label = live_identity.label;
                     current.plan = live_identity.plan;
                     let old_email = current.info.email.take();
+                    let origin=current.info.origin.take();
                     current.info = profile_info(&live);
+                    current.info.origin=origin;
                     if provider.id() == ProviderId::Agy && current.info.email.is_none() {
                         current.info.email = current.label.as_deref().and_then(agy::email_in).map(str::to_owned).or(old_email);
                     }
@@ -615,6 +681,7 @@ impl Vault {
     }
 
     pub fn commit_named_backup(&self, folder: &str, tx: Transaction<'_>) -> Result<()> {
+        ensure!(!self.read_only,crate::i18n::t("store.invalid"));
         self.write_backup(folder, &tx)?;
         let result = tx.commit();
         prune(&self.backup_root().join(folder))?;
@@ -693,28 +760,22 @@ pub fn resolve_account_for_time(
     history: &[SwitchHistoryEntry],
     profiles: &[Profile],
 ) -> Option<String> {
-    let ts = session_time?;
-    let mut best: Option<(usize, &SwitchHistoryEntry)> = None;
-    for (idx, entry) in history.iter().enumerate() {
-        if entry.provider != provider || entry.from > ts {
-            continue;
-        }
-        let replace = match best {
-            None => true,
-            Some((best_idx, best_entry)) => {
-                entry.from > best_entry.from || (entry.from == best_entry.from && idx > best_idx)
-            }
-        };
-        if replace {
-            best = Some((idx, entry));
-        }
-    }
-    let (_, chosen) = best?;
+    let chosen = resolve_entry_for_time(provider, session_time, history)?;
     profiles
         .iter()
         .find(|p| p.id == chosen.profile_id)
         .map(|p| p.name.clone())
         .or_else(|| chosen.profile_name.clone())
+}
+
+pub fn resolve_entry_for_time(
+    provider: ProviderId,
+    session_time: Option<DateTime<Utc>>,
+    history: &[SwitchHistoryEntry],
+) -> Option<&SwitchHistoryEntry> {
+    let ts = session_time?;
+    // max_by_key returns the last entry when switch timestamps tie.
+    history.iter().filter(|e| e.provider == provider && e.from <= ts).max_by_key(|e| e.from)
 }
 
 pub fn quota_remaining_score(report: Option<&QuotaReport>) -> Option<f32> {
@@ -787,6 +848,22 @@ pub fn filter_and_sort_profiles<'a>(
                     (None, Some(_)) => std::cmp::Ordering::Less,
                     (None, None) => b.last_used.cmp(&a.last_used),
                 }
+            });
+        }
+        ProfileSort::ResetAsc => list.sort_by_key(|p| {
+            let at=quotas.get(&p.id).and_then(|r|match &r.state {
+                QuotaState::Ok{windows,..}=>windows.iter().filter(|w|!w.disabled).filter_map(|w|w.reset_at).min(),
+                _=>None,
+            });
+            (at.is_none(),at)
+        }),
+        ProfileSort::Health => {
+            let now=Utc::now();
+            list.sort_by_key(|p|match quotas.get(&p.id){
+                _ if crate::discovery::expiry(&p.info).is_some_and(|d|d<=now)=>0,
+                Some(r) if !matches!(r.state,QuotaState::Ok{..})=>1,
+                None=>2,
+                _=>3,
             });
         }
         ProfileSort::NameAsc => {
@@ -883,7 +960,7 @@ mod tests {
         let mut vault = Vault::empty(root.0.clone());
         let claude = crate::providers::Claude { home: root.0.clone(), config: root.0.clone() };
         let snap = |r: &str| Snapshot::Claude {
-            credentials: serde_json::to_vec(&serde_json::json!({"claudeAiOauth":{"refreshToken":r,"accessToken":"a"}})).unwrap(),
+            credentials: serde_json::to_vec(&serde_json::json!({"claudeAiOauth":{"refreshToken":r,"accessToken":"a","expiresAt":if r == "new" { 2100000000000i64 } else { 1 }}})).unwrap(),
             account: None,
         };
         let old = snap("old");
@@ -892,6 +969,9 @@ mod tests {
         vault.replace_claude_snapshot(id, &old, &new).unwrap();
         assert!(vault.replace_claude_snapshot(id, &old, &snap("stale")).is_err());
         assert_eq!(vault.snapshot(id).unwrap(), new);
+        assert_eq!(vault.profile(id).unwrap().info.expires_at.as_deref(), Some("2100000000000"));
+        let reopened = Vault::load(root.0.clone()).unwrap();
+        assert_eq!(reopened.profile(id).unwrap().info.expires_at, profile_info(&new).expires_at);
     }
 
     #[test]

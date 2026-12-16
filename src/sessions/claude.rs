@@ -1,7 +1,7 @@
 use crate::i18n::t;
 use super::{
     EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
-    file_mtime_utc, json_str, open_shared_readonly, parse_rfc3339, read_head_and_tail,
+    file_mtime_utc, json_str, open_shared_readonly, parse_rfc3339, Activity,
     truncate_text, update_time_bounds,
 };
 use crate::providers::ProviderId;
@@ -91,6 +91,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         let kind = v["type"].as_str().unwrap_or("");
         match kind {
             "user" => {
+                parsed.activity = Activity::default();
                 parsed.turn_active = true;
                 let content = &v["message"]["content"];
                 if let Some(text) = content.as_str() {
@@ -149,6 +150,9 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                     v["message"]["stop_reason"].as_str(),
                     Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
                 );
+                parsed.activity = if v["isApiErrorMessage"] == true {
+                    Activity::Error
+                } else if parsed.turn_active { Activity::default() } else { Activity::Completed };
                 let msg = &v["message"];
                 if let Some(model) = json_str(&msg["model"]).or_else(|| json_str(&v["requestedModel"]))
                 {
@@ -181,6 +185,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             "tool_use" => {
                                 let name =
                                     json_str(&block["name"]).unwrap_or_else(|| t("sessions.tool").into());
+                                parsed.activity = if name == "AskUserQuestion" { Activity::Input } else { Activity::Tool };
                                 let input_text = if block["input"].is_null() {
                                     String::new()
                                 } else {
@@ -259,6 +264,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 }
 
 pub fn scan_sessions(
+    cache: &mut super::SummaryCache,
     claude_dir: &Path,
     pid_map: &HashMap<u32, Option<u64>>,
     claude_proc_running: bool,
@@ -273,15 +279,7 @@ pub fn scan_sessions(
 
     let mut summaries = Vec::with_capacity(jsonl_files.len());
     for path in jsonl_files {
-        let Ok((head, tail, file_size)) = read_head_and_tail(&path) else {
-            continue;
-        };
-        let mut combined = head;
-        if !tail.is_empty() {
-            combined.push(b'\n');
-            combined.extend_from_slice(&tail);
-        }
-        let parsed = parse_bytes(&combined);
+        let Ok((parsed, file_size)) = cache.read(&path, parse_bytes) else { continue; };
 
         let file_stem = path
             .file_stem()
@@ -325,6 +323,14 @@ pub fn scan_sessions(
             started,
             last_activity,
             status,
+            instance: None,
+            profile_id: None,
+            activity: match reg.and_then(|r| r.status.as_deref()) {
+                Some("waiting_for_approval" | "permission_request") => Activity::Approval,
+                Some("waiting_for_input") => Activity::Input,
+                _ if idle && parsed.activity.live_only() => Activity::default(),
+                _ => parsed.activity,
+            },
             account_label: None,
             title,
             model: parsed.model,
@@ -551,11 +557,11 @@ mod tests {
         .unwrap();
 
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
-        let scanned = scan_sessions(&tmp.0, &pid_map, true, now);
+        let scanned = scan_sessions(&mut Default::default(), &tmp.0, &pid_map, true, now);
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].status, SessionStatus::Finished);
         let recent = file_mtime_utc(scanned[0].log_path.as_ref().unwrap()).unwrap();
-        assert_eq!(scan_sessions(&tmp.0, &pid_map, true, recent)[0].status, SessionStatus::Idle);
+        assert_eq!(scan_sessions(&mut Default::default(), &tmp.0, &pid_map, true, recent)[0].status, SessionStatus::Idle);
         assert_eq!(scanned[0].title, "demo-app-inspection");
         assert_eq!(scanned[0].project_dir.as_deref(), Some("C:\\Projects\\demo-app"));
     }

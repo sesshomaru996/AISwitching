@@ -24,7 +24,7 @@ Under `CLAUDE_CONFIG_DIR` (default `%USERPROFILE%\.claude`), `projects/<encoded-
 
 Content may be a string or typed blocks including text, thinking, tool use and tool results. A tool result inside a user record is not another human prompt. Usage can distinguish input, output, cache reads and cache creation. The statistics reader deduplicates IDs within a file and treats subagent logs separately.
 
-## agy
+## Antigravity
 
 Inspect `%USERPROFILE%\.gemini` under `antigravity-cli` and `antigravity`. Match the conversation ID across these sources:
 
@@ -36,6 +36,14 @@ Inspect `%USERPROFILE%\.gemini` under `antigravity-cli` and `antigravity`. Match
 | `conversations/<id>.db` | Fallback discovery for conversations without a readable transcript. Do not interpret binary content as JSONL. |
 
 The absence of a transcript does not imply an empty conversation. Model information may be unknown and missing usage can appear as zero.
+
+## Sessions workspace and isolated launches
+
+Sessions also reads Codex `archived_sessions` and the CLI homes under `%APPDATA%\AISwitching\instances\<UUID>` with a valid `aiswitching.json` launch marker (`provider` and `profile_id`). The assigned profile describes the launch, not proof of later requests. Scoped sessions are keyed by instance as well as provider and session ID. Global resume and copy-resume are disabled for them. For ordinary sessions, Resume opens a **new terminal using the current CLI login** after confirmation; verify the directory and login first.
+
+Pins, favorites, custom labels, tags and the local archive are stored in `%APPDATA%\AISwitching\session_workspace.json` as local, unencrypted metadata. These actions do not rename, move or delete CLI files. Statistics can still include archived sessions. Historical account labels in Sessions use the switch at session start; Statistics can assign individual events to different accounts. The two views may differ.
+
+The worker caches parsed metadata, not conversations, by file size and modification time. The selected conversation reads up to 2 MiB, in pages of 50 events. Search and error filtering apply to loaded events only. The export preview lists the sessions to include, not the full text. Exports are limited to 64 MiB and retain paths and potentially sensitive conversation content. Notifications can hide titles, filter event types and apply local quiet hours. Waiting, approval and failure labels require explicit log/registry signals; a tool request is not proof a command is still running.
 
 ## Reading and interpreting results
 
