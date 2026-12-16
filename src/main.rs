@@ -152,6 +152,7 @@ enum ActivePage {
     Provider(ProviderId),
     Sessions,
     Stats,
+    Remote,
     Settings,
 }
 
@@ -546,7 +547,10 @@ struct App {
     cmd_tx: Sender<ControllerCmd>,
     controller_thread: Option<std::thread::JoinHandle<()>>,
     sessions_state: Arc<Mutex<SessionWorkerState>>,
-    _session_control: Arc<remote::api::SessionControl>,
+    session_control: Arc<remote::SessionControl>,
+    remote_server: Option<remote::api::RemoteServer>,
+    remote_applied: Option<settings::RemoteSettings>,
+    remote_error: Option<String>,
     sessions_tx: Sender<SessionWorkerCmd>,
     sessions_thread: Option<std::thread::JoinHandle<()>>,
     main_hwnd: Arc<AtomicIsize>,
@@ -615,7 +619,7 @@ impl App {
             })
             .ok()};
 
-        let session_control = Arc::new(remote::api::SessionControl::default());
+        let session_control = Arc::new(remote::SessionControl::new(scan_paths.clone()));
         let sessions_control = Arc::clone(&session_control);
         let sessions_state = Arc::new(Mutex::new(SessionWorkerState::default()));
         let (sessions_tx, sessions_rx) = mpsc::channel::<SessionWorkerCmd>();
@@ -649,7 +653,10 @@ impl App {
             cmd_tx,
             controller_thread,
             sessions_state,
-            _session_control: session_control,
+            session_control,
+            remote_server: None,
+            remote_applied: None,
+            remote_error: None,
             sessions_tx,
             sessions_thread,
             main_hwnd,
@@ -1142,6 +1149,7 @@ impl eframe::App for App {
             self.last_window_size = Some([rect.width(), rect.height()]);
         }
 
+        self.sync_remote_server();
         self.poll_background_events(ctx);
 
         let (notice, log_count) = {
@@ -1159,6 +1167,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    if ui.selectable_label(self.page == ActivePage::Remote, t("remote.title")).clicked() { self.page = ActivePage::Remote; }
                     if ui.button(t("main.backup")).clicked() {
                         self.open_backup_folder();
                     }
@@ -1213,6 +1222,7 @@ impl eframe::App for App {
                         .show(ui, |ui| self.render_sessions_panel(ui, ctx));
                 }
                 ActivePage::Stats => self.stats.show(ui, &self.core),
+                ActivePage::Remote => self.render_remote(ui),
                 ActivePage::Settings => self.render_settings_panel(ui),
             });
 
@@ -1254,6 +1264,80 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn sync_remote_server(&mut self) {
+        let remote = {
+            let mut core = self.core.lock().unwrap();
+            if core.settings.remote.enabled && core.settings.remote.token.is_empty() {
+                let mut settings = core.settings.clone();
+                settings.remote.token = remote::auth::generate_token();
+                if let Err(error) = settings::save_settings(&core.vault_root, &settings) {
+                    self.remote_error = Some(error.to_string());
+                    self.remote_server = None;
+                    return;
+                }
+                core.settings = settings;
+            }
+            core.settings.remote.clone()
+        };
+        *self.session_control.settings.write().unwrap() = remote.clone();
+        let restart = self.remote_applied.as_ref().is_none_or(|old| old.enabled != remote.enabled || old.bind != remote.bind || old.port != remote.port || old.token != remote.token);
+        if !restart { return; }
+        self.remote_server = None;
+        self.remote_error = None;
+        if remote.enabled {
+            match remote::api::RemoteServer::start(&format!("{}:{}", remote.bind, remote.port), remote.token.clone(), self.session_control.clone()) {
+                Ok(server) => self.remote_server = Some(server),
+                Err(error) => self.remote_error = Some(error),
+            }
+        }
+        self.remote_applied = Some(remote);
+    }
+
+    fn render_remote(&mut self, ui: &mut egui::Ui) {
+        ui.heading(t("remote.title"));
+        let mut settings = self.core.lock().unwrap().settings.clone();
+        let original = settings.remote.clone();
+        let remote = &mut settings.remote;
+        ui.checkbox(&mut remote.enabled, t("remote.enabled"));
+        ui.horizontal(|ui| { ui.label(t("remote.bind")); ui.text_edit_singleline(&mut remote.bind); ui.label(t("remote.port")); ui.add(egui::DragValue::new(&mut remote.port)); });
+        if let Some(error) = &self.remote_error { ui.colored_label(ui.visuals().error_fg_color, format!("{}: {error}", t("remote.error"))); }
+        else if let Some(server) = &self.remote_server { ui.label(format!("{}: {}", t("remote.listening"), server.address)); }
+        else { ui.label(t("remote.off")); }
+        let clients = self.session_control.clients.load(Ordering::Relaxed);
+        let last = self.session_control.last_request.load(Ordering::Relaxed);
+        let last = chrono::DateTime::from_timestamp(last as i64, 0).map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "?".into());
+        ui.label(format!("{}: {clients}  |  {}: {last}", t("remote.clients"), t("remote.last")));
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect("192.0.2.1:80").is_ok() {
+                if let Ok(ip) = socket.local_addr() {
+                    let url = format!("http://{}:{}/", ip.ip(), remote.port);
+                    ui.horizontal(|ui| { ui.label(&url); if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); } if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(format!("{url}?token={}", remote.token)); } });
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(t("remote.token"));
+            ui.add(egui::TextEdit::singleline(&mut remote.token).password(true).interactive(false));
+            if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(remote.token.clone()); }
+            if ui.button(t("remote.regenerate")).clicked() { remote.token = remote::auth::generate_token(); }
+        });
+        for (label, id, value, choices) in [
+            ("Claude", "remote_claude", &mut remote.claude_permission_mode, &["default", "acceptEdits", "plan", "bypassPermissions"][..]),
+            ("Codex", "remote_codex", &mut remote.codex_sandbox, &["read-only", "workspace-write", "danger-full-access"][..]),
+            ("agy", "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
+        ] {
+            ui.horizontal(|ui| { ui.label(label); egui::ComboBox::from_id_salt(id).selected_text(value.as_str()).show_ui(ui, |ui| { for choice in choices { ui.selectable_value(value, (*choice).to_owned(), *choice); } }); });
+        }
+        if settings.remote != original {
+            let mut core = self.core.lock().unwrap();
+            match settings::save_settings(&core.vault_root, &settings) {
+                Ok(()) => core.settings = settings,
+                Err(error) => self.remote_error = Some(error.to_string()),
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn render_language(&mut self, ui: &mut egui::Ui) {
         let mut choice = self.core.lock().unwrap().settings.language;
         let original = choice;
@@ -2477,7 +2561,7 @@ fn run_session_worker(
     core: Arc<Mutex<AppCore>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
     state: Arc<Mutex<SessionWorkerState>>,
-    control: Arc<remote::api::SessionControl>,
+    control: Arc<remote::SessionControl>,
     ctx: egui::Context,
     cmd_rx: Receiver<SessionWorkerCmd>,
 ) {
@@ -2525,7 +2609,7 @@ fn refresh_session_worker_once(
     core: &Arc<Mutex<AppCore>>,
     tray: &Arc<Mutex<Option<TrayHandle>>>,
     state: &Arc<Mutex<SessionWorkerState>>,
-    control: &remote::api::SessionControl,
+    control: &remote::SessionControl,
     monitor: &mut SessionMonitor,
     ctx: &egui::Context,
 ) {
@@ -2534,6 +2618,10 @@ fn refresh_session_worker_once(
 
     let (history, profiles) = {
         let mut guard = core.lock().unwrap();
+        *control.status.write().unwrap() = serde_json::Value::Object(ALL_PROVIDERS.into_iter().map(|provider| {
+            let label = guard.vault.active(provider).and_then(|id| guard.vault.profiles().iter().find(|profile| profile.id == id)).map(|profile| profile.name.clone());
+            (provider.slug().to_owned(), serde_json::json!(label))
+        }).collect());
         for pid in ALL_PROVIDERS {
             guard.running_procs.insert(pid, procs.labels_for(pid));
         }

@@ -96,7 +96,7 @@ mod tests {
         assert!(validate_cwd(path, &[path.join("nonexistent").to_string_lossy().into_owned()]).is_err());
     }
 }
-use std::{collections::{HashMap, HashSet, VecDeque}, io::{Read, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, process::{Command, Stdio}, sync::{Arc, Mutex}, thread, time::{Duration, Instant, SystemTime}};
+use std::{collections::{HashMap, HashSet, VecDeque}, io::{Read, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, process::{Command, Stdio}, sync::{Arc, Mutex, RwLock, atomic::{AtomicUsize, AtomicU64}}, thread, time::{Duration, Instant, SystemTime}};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -148,9 +148,11 @@ pub struct Run {
     pub id: Uuid,
     pub tool: ProviderId,
     pub session_id: Option<String>,
+    pub instance: Option<Uuid>,
     pub status: RunStatus,
     pub reason: Option<String>,
     pub output: String,
+    pub exit_code: Option<i32>,
 }
 struct Entry { run: Run, buffer: VecDeque<u8>, cancel: bool }
 struct Pending { id: Uuid, key: String, tool: ProviderId, instance: Option<Uuid>, cwd: PathBuf, invocation: Invocation, timeout: Duration, is_new: bool, #[cfg(test)] command: Option<(PathBuf, Vec<String>)> }
@@ -163,9 +165,9 @@ fn session_key(tool: ProviderId, instance: Option<Uuid>, id: &str) -> String {
 
 /// Shared process manager. Construct one instance and share it between callers.
 #[derive(Clone)]
-pub struct SessionControl { state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths }
+pub struct SessionControl { state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths, pub sessions: Arc<RwLock<Arc<Vec<sessions::SessionSummary>>>>, pub settings: Arc<RwLock<RemoteSettings>>, pub status: Arc<RwLock<serde_json::Value>>, pub clients: Arc<AtomicUsize>, pub last_request: Arc<AtomicU64> }
 impl SessionControl {
-    pub fn new(paths: sessions::SessionScanPaths) -> Self { Self { state: Arc::new(Mutex::new(State::default())), paths } }
+    pub fn new(paths: sessions::SessionScanPaths) -> Self { Self { state: Arc::new(Mutex::new(State::default())), paths, sessions: Default::default(), settings: Default::default(), status: Default::default(), clients: Default::default(), last_request: Default::default() } }
     pub fn submit(&self, session: &sessions::SessionSummary, text: &str, force: bool, settings: &RemoteSettings) -> Result<Uuid, String> {
         let cwd = session.project_dir.as_deref().ok_or("session has no project directory")?;
         let cwd = validate_cwd(Path::new(cwd), &[]).map_err(|e| format!("invalid session directory: {e}"))?;
@@ -191,7 +193,7 @@ impl SessionControl {
     fn enqueue(&self, state: &mut State, pending: Pending, session_id: Option<String>) -> Result<Uuid, String> {
         if state.pending.iter().filter(|p| p.key == pending.key).count() >= MAX_QUEUED { return Err("session queue full".into()); }
         let id = pending.id;
-        state.entries.insert(id, Entry { run: Run { id, tool: pending.tool, session_id, status: RunStatus::Queued, reason: None, output: String::new() }, buffer: VecDeque::new(), cancel: false });
+        state.entries.insert(id, Entry { run: Run { id, tool: pending.tool, session_id, instance: pending.instance, status: RunStatus::Queued, reason: None, output: String::new(), exit_code: None }, buffer: VecDeque::new(), cancel: false });
         state.pending.push_back(pending);
         self.schedule(state);
         Ok(id)
@@ -224,7 +226,7 @@ impl SessionControl {
     fn snapshot(entry: &Entry) -> Run {
         let mut run = entry.run.clone();
         let bytes: Vec<u8> = entry.buffer.iter().skip(entry.buffer.len().saturating_sub(OUTPUT_SIZE)).copied().collect();
-        run.output = String::from_utf8_lossy(&bytes).into_owned();
+        run.output = sessions::redact(&String::from_utf8_lossy(&bytes));
         run
     }
     fn execute(&self, pending: Pending) {
@@ -279,8 +281,8 @@ impl SessionControl {
         let result = loop {
             if p.is_new && last_scan.elapsed() >= Duration::from_secs(1) { self.detect(p, &before, started); last_scan = Instant::now(); }
             if self.state.lock().unwrap().entries[&p.id].cancel { job.kill(); let _ = child.wait(); break Ok(RunStatus::Cancelled); }
-            if clock.elapsed() >= p.timeout { job.kill(); let _ = child.wait(); break Err("timeout".into()); }
-            match child.try_wait() { Ok(Some(status)) => { if p.is_new { self.detect(p, &before, started); } break if status.success() { Ok(RunStatus::Completed) } else { Err(format!("process exited: {status}")) }; }, Ok(None) => {}, Err(e) => { job.kill(); let _ = child.wait(); break Err(format!("process wait: {e}")); } }
+            if !p.timeout.is_zero() && clock.elapsed() >= p.timeout { job.kill(); let _ = child.wait(); break Err("timeout".into()); }
+            match child.try_wait() { Ok(Some(status)) => { self.state.lock().unwrap().entries.get_mut(&p.id).unwrap().run.exit_code = status.code(); if p.is_new { self.detect(p, &before, started); } break if status.success() { Ok(RunStatus::Completed) } else { Err(format!("process exited: {status}")) }; }, Ok(None) => {}, Err(e) => { job.kill(); let _ = child.wait(); break Err(format!("process wait: {e}")); } }
             thread::sleep(Duration::from_millis(50));
         };
         drop(job);
@@ -355,7 +357,7 @@ mod process_tests {
         assert_eq!(run.status, RunStatus::Completed);
         assert!(run.output.contains("hello") && run.output.contains("problem"));
         let mut state = c.state.lock().unwrap();
-        let id = c.enqueue(&mut state, Pending { id: Uuid::new_v4(), key: "timeout".into(), tool: ProviderId::Codex, instance: None, cwd: std::env::temp_dir(), invocation: Invocation { args: vec![], stdin: None }, timeout: Duration::ZERO, is_new: false, command: Some((PathBuf::from("cmd.exe"), vec!["/d".into(), "/c".into(), "ping -n 3 127.0.0.1 >nul".into()])) }, None).unwrap();
+        let id = c.enqueue(&mut state, Pending { id: Uuid::new_v4(), key: "timeout".into(), tool: ProviderId::Codex, instance: None, cwd: std::env::temp_dir(), invocation: Invocation { args: vec![], stdin: None }, timeout: Duration::from_millis(1), is_new: false, command: Some((PathBuf::from("cmd.exe"), vec!["/d".into(), "/c".into(), "ping -n 3 127.0.0.1 >nul".into()])) }, None).unwrap();
         drop(state);
         let run = wait(&c, id);
         assert_eq!(run.status, RunStatus::Failed);

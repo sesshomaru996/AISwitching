@@ -827,5 +827,18 @@
   "ep.hide": "Ẩn kết quả",
   "ep.show": "Hiện kết quả",
   "ep.check": "Kiểm tra endpoint",
-  "ep.no_tier": "Chưa rõ gói"
+  "ep.no_tier": "Chưa rõ gói",
+  "remote.title": "Truy c?p t? xa",
+  "remote.enabled": "B?t m?y ch? t? xa",
+  "remote.bind": "??a ch? l?ng nghe",
+  "remote.port": "C?ng",
+  "remote.error": "L?i",
+  "remote.listening": "?ang l?ng nghe",
+  "remote.off": "?? t?t",
+  "remote.clients": "M?y kh?ch k?t n?i",
+  "remote.last": "Truy c?p g?n nh?t",
+  "remote.copy": "Sao ch?p",
+  "remote.copy_link": "Sao ch?p li?n k?t",
+  "remote.token": "M? truy c?p",
+  "remote.regenerate": "T?o l?i"
 }

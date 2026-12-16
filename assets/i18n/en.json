@@ -827,5 +827,18 @@
   "ep.hide": "Hide results",
   "ep.show": "Show results",
   "ep.check": "Check endpoint",
-  "ep.no_tier": "Plan unknown"
+  "ep.no_tier": "Plan unknown",
+  "remote.title": "Remote access",
+  "remote.enabled": "Enable remote server",
+  "remote.bind": "Bind address",
+  "remote.port": "Port",
+  "remote.error": "Error",
+  "remote.listening": "Listening",
+  "remote.off": "Disabled",
+  "remote.clients": "Connected clients",
+  "remote.last": "Last request",
+  "remote.copy": "Copy",
+  "remote.copy_link": "Copy one-tap link",
+  "remote.token": "Token",
+  "remote.regenerate": "Regenerate"
 }
