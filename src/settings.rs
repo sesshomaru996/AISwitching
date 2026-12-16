@@ -30,6 +30,7 @@ pub enum ClaudeRefreshMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub remote: RemoteSettings,
     pub privacy: bool,
     pub tray_alert_icon: bool,
     pub compact: bool,
@@ -57,6 +58,36 @@ pub struct AppSettings {
     pub session_alerts: crate::sessions::AlertPreferences,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub enabled: bool,
+    pub bind: String,
+    pub port: u16,
+    pub token: String,
+    pub claude_permission_mode: String,
+    pub codex_sandbox: String,
+    pub agy_mode: String,
+    pub allowed_roots: Vec<String>,
+    pub turn_timeout_minutes: u32,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "0.0.0.0".into(),
+            port: 8787,
+            token: String::new(),
+            claude_permission_mode: "acceptEdits".into(),
+            codex_sandbox: "workspace-write".into(),
+            agy_mode: "accept-edits".into(),
+            allowed_roots: Vec::new(),
+            turn_timeout_minutes: 60,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Theme {
     System,
@@ -76,6 +107,7 @@ pub enum Detection {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            remote: RemoteSettings::default(),
             privacy: false,
             tray_alert_icon: false,
             compact: false,
@@ -165,6 +197,12 @@ mod tests {
         assert!(!s.start_minimized_to_tray);
         assert!(!s.launch_on_startup);
         assert!(s.session_notifications_enabled);
+    }
+
+    #[test]
+    fn old_settings_default_remote_to_disabled() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.remote, RemoteSettings::default());
     }
 
     #[test]

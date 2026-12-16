@@ -144,6 +144,17 @@ Mobile first, dark theme matching the desktop palette, Vietnamese labels with En
 - **Terminal view**: full-screen xterm with an extra key bar for mobile (Esc, Tab, Ctrl+C, arrows, Enter, 1/2/3).
 - No external fonts; only xterm.js from CDN on the terminal page.
 
+## Desktop app parity (owner request 2026-12-16)
+
+The same session management must work **directly in the desktop app** when the owner sits at the PC; the web UI is the remote twin. Both front ends use one backend: `remote::runner` (headless turns, queue, cancel), `remote::transcript` (display blocks) and `remote::pty` live in a shared service object owned by the app (`SessionControl`), which exists even when the HTTP server is disabled. The server only adds HTTP on top.
+
+In the desktop Sessions view (`session_ui.rs`):
+- The timeline renders the same display blocks: user and assistant text and thinking visible; consecutive tool calls/results grouped and **collapsed by default** (`egui::CollapsingHeader`), each call expandable to input and result.
+- A composer under the timeline (multiline text, Send, Stop while running, queued count, run state and last error lines), with the same concurrency rule and "send anyway" confirm.
+- "New session" action: tool, folder picker (recent project dirs + native folder dialog), first prompt.
+- Resume keeps the existing "open in a new terminal" action and adds "continue here" (headless) and "open live terminal" (PTY). The desktop PTY view can be a simple monospace terminal widget, or open the same session in the web terminal page served locally; the backend PTY is shared so a session started at the desk can be continued from the phone and vice versa.
+- Runs started from either front end appear in both (run list with state; web sees desktop runs and the reverse).
+
 ## Logging and privacy
 
 - Never log prompt text, transcript text, tokens or cookies. Log only method, path template, status and duration.
