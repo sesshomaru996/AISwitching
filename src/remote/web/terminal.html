@@ -3,12 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-  <meta name="referrer" content="no-referrer">
+  <meta name="referrer" content="same-origin">
   <title>Live terminal</title>
   <link rel="stylesheet" href="/app.css">
-  <link id="xterm-css" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css"
+  <link rel="stylesheet" href="/chat.css">
+  <link rel="license" href="/xterm.LICENSE">
+  <link id="xterm-css" rel="stylesheet" href="/xterm.css"
         integrity="sha384-8Xk9wy/gzEDUKrXtrmCFa2bBuK3BpjpDuL/p0SeKQX19Khl/M+lHOgD/CyYf7efP" crossorigin="anonymous">
-  <script defer src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"
+  <script defer src="/xterm.js"
           integrity="sha384-M169f14mRZOXm3hD/v2Ti0ThIT/RnAQagXA9nlE15yHAtrW19gdePJh/HaTzUOe/" crossorigin="anonymous"></script>
   <script defer src="/terminal.js"></script>
 </head>
@@ -20,6 +22,7 @@
   </header>
   <main id="terminal-view" aria-label="Live terminal"></main>
   <nav id="terminal-keys" aria-label="Terminal keys">
+    <button data-key="Ctrl" aria-pressed="false">Ctrl</button><button data-key="Alt" aria-pressed="false">Alt</button>
     <button data-key="Escape">Esc</button><button data-key="Tab">Tab</button>
     <button data-key="Interrupt">Ctrl+C</button>
     <button data-key="ArrowLeft" aria-label="Left">←</button><button data-key="ArrowUp" aria-label="Up">↑</button>

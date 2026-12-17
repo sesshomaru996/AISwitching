@@ -30,12 +30,12 @@ fn args(tool: ProviderId, resume_id: Option<&str>) -> Result<Vec<&str>, &'static
     Ok(vec![flag, id])
 }
 
-fn system_cmd() -> PathBuf {
+pub(super) fn system_cmd() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
         .join("System32").join("cmd.exe")
 }
 
-fn shell_cwd(cwd: &Path) -> Result<PathBuf, &'static str> {
+pub(super) fn shell_cwd(cwd: &Path) -> Result<PathBuf, &'static str> {
     // cmd.exe mistakes even a local \\?\ drive path for UNC and silently uses %WINDIR%.
     match cwd.components().next() {
         Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) => {

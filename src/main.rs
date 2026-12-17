@@ -70,6 +70,38 @@ use uuid::Uuid;
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [940.0, 620.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 
+fn show_pairing(ui: &mut egui::Ui, pairing: &remote::auth::Pairing, remaining: u64) -> bool {
+    let mut cancel = false;
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    ui.horizontal_wrapped(|ui| {
+        let width = pairing.qr.width();
+        let px = ui.ctx().pixels_per_point();
+        let cell = (4.0 * px).round().max(1.0) / px;
+        let side = (width + 8) as f32 * cell;
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+        for y in 0..width {
+            for x in 0..width {
+                if pairing.qr[(x, y)] == qrcode::Color::Dark {
+                    let at = rect.min + egui::vec2((x + 4) as f32, (y + 4) as f32) * cell;
+                    ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::Vec2::splat(cell)), 0.0, egui::Color32::BLACK);
+                }
+            }
+        }
+        ui.vertical(|ui| {
+            ui.monospace(pairing.url.split('#').next().unwrap_or_default());
+            ui.label(egui::RichText::new(format!("{} {}", &pairing.code[..4], &pairing.code[4..])).monospace().size(27.0));
+            ui.label(format!("{:02}:{:02} · {}", remaining / 60, remaining % 60, t("remote.pair_note")));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t("remote.copy_pin")).clicked() { ui.ctx().copy_text(pairing.code.clone()); }
+                if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(pairing.url.clone()); }
+                cancel = ui.button(t("remote.pair_cancel")).clicked();
+            });
+        });
+    });
+    cancel
+}
+
 fn main() -> eframe::Result<()> {
     if env::args_os().skip(1).any(|arg| arg == "--diagnose") {
         i18n::activate(Language::Auto);
@@ -1223,7 +1255,10 @@ impl eframe::App for App {
                         .show(ui, |ui| self.render_sessions_panel(ui, ctx));
                 }
                 ActivePage::Stats => self.stats.show(ui, &self.core),
-                ActivePage::Remote => self.render_remote(ui),
+                ActivePage::Remote => {
+                    egui::ScrollArea::vertical().id_salt("remote").auto_shrink([false, false])
+                        .show(ui, |ui| self.render_remote(ui));
+                }
                 ActivePage::Settings => self.render_settings_panel(ui),
             });
 
@@ -1300,17 +1335,52 @@ impl App {
         let original = settings.remote.clone();
         let remote = &mut settings.remote;
         ui.checkbox(&mut remote.enabled, t("remote.enabled"));
-        ui.horizontal(|ui| { ui.label(t("remote.bind")); ui.text_edit_singleline(&mut remote.bind); ui.label(t("remote.port")); ui.add(egui::DragValue::new(&mut remote.port)); });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("remote.bind"));
+            ui.add(egui::TextEdit::singleline(&mut remote.bind).desired_width(130.0));
+            ui.label(t("remote.port"));
+            ui.add(egui::DragValue::new(&mut remote.port).range(1..=65535));
+            if remote.bind != "0.0.0.0" && ui.button(t("remote.bind_all")).clicked() {
+                remote.bind = "0.0.0.0".into();
+            }
+        });
         if let Some(error) = &self.remote_error { ui.colored_label(ui.visuals().error_fg_color, format!("{}: {error}", t("remote.error"))); }
         else if let Some(server) = &self.remote_server { ui.label(format!("{}: {}", t("remote.listening"), server.address)); }
         else { ui.label(t("remote.off")); }
         let clients = self.session_control.clients.load(Ordering::Relaxed);
         let last = self.session_control.last_request.load(Ordering::Relaxed);
-        let last = chrono::DateTime::from_timestamp(last as i64, 0).map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "?".into());
+        let last = chrono::DateTime::from_timestamp(last as i64, 0).filter(|_| last != 0)
+            .map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "-".into());
         ui.label(format!("{}: {clients}  |  {}: {last}", t("remote.clients"), t("remote.last")));
-        for ip in remote::ipv4_addresses() {
-            let url = format!("http://{}:{}/", ip, remote.port);
-            ui.horizontal(|ui| { ui.label(&url); if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); } if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(format!("{url}?token={}", remote.token)); } });
+        if let Some(server) = &self.remote_server {
+            ui.separator();
+            ui.strong(t("remote.pair_title"));
+            ui.weak(t("remote.network_note"));
+            let endpoints = remote::endpoints(server.address);
+            if !endpoints.iter().any(|(kind, _)| *kind == remote::Network::Tailscale) {
+                ui.weak(t("remote.no_tail"));
+            }
+            let mut pairing = server.pairing.lock().unwrap();
+            for (kind, addr) in endpoints {
+                let url = format!("http://{addr}/");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(match kind {
+                        remote::Network::Tailscale => "Tailscale",
+                        remote::Network::Lan => "LAN",
+                        remote::Network::Other => "IP",
+                    });
+                    ui.monospace(&url);
+                    if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); }
+                    if ui.button(t("remote.pair")).clicked() {
+                        *pairing = Some(remote::auth::Pairing::new(&url, Instant::now()));
+                    }
+                });
+            }
+            if let Some(code) = pairing.as_ref() {
+                let remaining = code.expires.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64;
+                if remaining == 0 || show_pairing(ui, code, remaining) { *pairing = None; }
+            }
+            ui.separator();
         }
         ui.horizontal(|ui| {
             ui.label(t("remote.token"));

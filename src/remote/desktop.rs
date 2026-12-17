@@ -7,7 +7,30 @@ pub struct Bridge {
     pub snapshot: std::sync::RwLock<Value>,
     pub commands: Mutex<Vec<(Command, mpsc::Sender<(u16, Value)>)>>,
 }
-pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value) }
+pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value), Report(Value) }
+
+fn activity_snapshot(sessions: &[sessions::SessionSummary], private: bool) -> Value {
+    let cutoff = Utc::now() - chrono::Duration::hours(1);
+    let sessions: Vec<_> = sessions.iter().filter(|s| {
+        s.status == SessionStatus::Running || s.last_activity.is_some_and(|at| at >= cutoff)
+            || (s.activity.attention() && s.status != SessionStatus::Finished)
+    }).take(200).map(|s| {
+        json!({"tool":s.tool.slug(), "id":s.scoped_id(), "status":s.status, "activity":s.activity,
+            "title":if private { String::new() } else { logs::mask_secrets(&s.title) },
+            "at":s.last_activity})
+    }).collect();
+    json!({"sessions":sessions,"updated_at":Utc::now(),"privacy":private})
+}
+
+fn quota_issue(state: &QuotaState) -> Option<&'static str> {
+    match state {
+        QuotaState::RateLimited(_) => Some("rate_limited"),
+        QuotaState::Message(m) if i18n::matches("quota.mod.expired", m) => Some("expired"),
+        QuotaState::Message(m) if i18n::matches("quota.mod.inactive", m) => Some("inactive"),
+        QuotaState::Error(_) | QuotaState::Warning(_) => Some("failed"),
+        _ => None,
+    }
+}
 
 fn public_settings(s: &settings::AppSettings) -> Value {
     json!({"language":s.language,"theme":s.theme,"privacy":s.privacy,"compact":s.compact,
@@ -53,6 +76,16 @@ impl App {
         let commands = std::mem::take(&mut *self.session_control.desktop.commands.lock().unwrap());
         for (command, reply) in commands {
             let result = match command {
+                Command::Report(query) => {
+                    let (rates, privacy) = {
+                        let core = self.core.lock().unwrap();
+                        (core.settings.prices.clone(), core.settings.privacy)
+                    };
+                    match self.stats.web_report(&rates, privacy, query) {
+                        Ok(data) => (200, data),
+                        Err(error) => (400, json!({"error":error})),
+                    }
+                }
                 Command::Settings(value) => {
                     let mut core = self.core.lock().unwrap();
                     match settings_patch(&core.settings, value) {
@@ -108,16 +141,34 @@ impl App {
         let core=self.core.lock().unwrap();
         let mut providers=serde_json::Map::new();
         for pid in ALL_PROVIDERS {
+            let blocked = core.scheduler.blocked_until(pid, &core.quotas, Utc::now());
             let rows:Vec<_>=core.vault.profiles().iter().filter(|p|p.provider==pid && !core.settings.archived.contains(&p.id)).map(|p| {
                 let entry=core.quotas.get(pid,p.id);
-                let windows=entry.and_then(|e|match &e.report.state { QuotaState::Ok {windows,..} => Some(windows.clone()), _=>None }).unwrap_or_default();
-                let error=entry.and_then(|e|e.error.as_ref()).map(|_|"quota check failed");
-                json!({"id":p.id,"label":if core.settings.privacy {cockpit::alias(p.id)} else {logs::mask_secrets(p.display_name())},"active":core.displayed_active_id(pid)==Some(p.id),"plan":logs::mask_secrets(cockpit::plan_label(p,entry)),"quota_buckets":windows,"checked_at":entry.map(|e|e.report.fetched_at),"stale":entry.is_none_or(|e|quota::cache::stale(&e.report,Utc::now())),"error":error})
+                let windows: Vec<_> = entry.and_then(|e|match &e.report.state {
+                    QuotaState::Ok { windows, .. } => Some(windows.iter().map(|w| {
+                        let mut window = json!(w);
+                        window["history"] = json!(e.history.recent(w));
+                        window
+                    }).collect()),
+                    _=>None
+                }).unwrap_or_default();
+                let error=entry.and_then(|e|quota_issue(&e.error.as_ref().unwrap_or(&e.report).state));
+                json!({"id":p.id,"label":if core.settings.privacy {cockpit::alias(p.id)} else {logs::mask_secrets(p.display_name())},
+                    "active":core.displayed_active_id(pid)==Some(p.id),"plan":logs::mask_secrets(cockpit::plan_label(p,entry)),
+                    "quota_buckets":windows,"checked_at":entry.map(|e|e.report.fetched_at),
+                    "stale":entry.is_none_or(|e|quota::cache::stale(&e.report,Utc::now())),"error":error,
+                    "checking":core.quota_loading.contains(&p.id),"eligible":p.info.auth_kind=="oauth","blocked_until":blocked})
             }).collect(); providers.insert(pid.slug().into(),json!(rows));
         }
         let profiles=Value::Object(providers);
         let stats=self.stats.remote_snapshot(&core.settings.prices, core.settings.privacy);
-        *self.session_control.desktop.snapshot.write().unwrap()=json!({"overview":{"providers":profiles,"running":core.running_count,"attention":core.attention_count},"profiles":profiles,"settings":public_settings(&core.settings),"stats":stats});
+        let mut snapshot = json!({"overview":{"providers":profiles,"running":core.running_count,"attention":core.attention_count,
+            "low_quota_threshold":core.settings.low_quota_threshold_percent},"profiles":profiles,"settings":public_settings(&core.settings),"stats":stats});
+        let private = core.settings.privacy;
+        drop(core);
+        let sessions = self.session_control.sessions.read().unwrap().clone();
+        snapshot["activity"] = activity_snapshot(&sessions, private);
+        *self.session_control.desktop.snapshot.write().unwrap()=snapshot;
     }
 }
 
@@ -134,5 +185,22 @@ mod tests {
         assert!(settings_patch(&original, json!({"session_alerts":{"unknown":true}})).is_err());
         let changed = settings_patch(&original, json!({"theme":"Light"})).unwrap();
         assert_eq!(changed.remote.token, "secret-fixture");
+        let changed = settings_patch(&original, json!({"quota_check_scope":"all_o_auth","switch_policy":"ask"})).unwrap();
+        assert_eq!(changed.quota_check_scope, settings::QuotaCheckScope::AllOAuth);
+    }
+
+    #[test]
+    fn activity_excludes_paths_and_hides_titles_in_private_mode() {
+        let mut session: sessions::SessionSummary = serde_json::from_value(json!({
+            "tool":"codex","id":"sample","title":"private title","project_dir":"private path",
+            "status":"Running","activity":"Approval","file_size":0,"partial_only":false,
+            "tokens":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":0}
+        })).unwrap();
+        let activity = activity_snapshot(std::slice::from_ref(&session), true);
+        assert_eq!(activity["sessions"][0]["activity"], "Approval");
+        assert!(!activity.to_string().contains("private"));
+        session.status = SessionStatus::Finished;
+        assert_eq!(activity_snapshot(&[session], false)["sessions"], json!([]));
+        assert_eq!(quota_issue(&QuotaState::Error("sensitive".into())), Some("failed"));
     }
 }

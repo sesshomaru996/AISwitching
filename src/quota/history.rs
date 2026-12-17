@@ -38,6 +38,17 @@ impl<'de> Deserialize<'de> for History {
 }
 
 impl History {
+    /// Real observations only, bounded so polling account cards stays cheap.
+    pub(crate) fn recent(&self, window: &QuotaWindow) -> Vec<(i64, f32)> {
+        let label = relocalize(&window.label);
+        let mut points: Vec<_> = self.0.iter().rev().take(24).filter_map(|sample| {
+            let w = sample.find(window, &label).filter(|w| !w.disabled)?;
+            Some((sample.at.timestamp(), w.remaining_percent))
+        }).collect();
+        points.reverse();
+        points
+    }
+
     pub(super) fn record(&mut self, report: &QuotaReport) {
         let QuotaState::Ok { windows, .. } = &report.state else { return };
         let at = report.fetched_at;
@@ -216,6 +227,7 @@ mod tests {
             });
         }
         assert_eq!(history.forecast(&window, now), Some((60., 40, 60)));
+        assert_eq!(history.recent(&window).iter().map(|point| point.1).collect::<Vec<_>>(), [60., 50., 40.]);
         window.reset_at = Some(now + Duration::hours(5));
         assert_eq!(history.forecast(&window, now), None);
         assert_eq!(history, serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap());

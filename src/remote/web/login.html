@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f1117">
+  <title data-en="Sign in — AISwitching">Đăng nhập — AISwitching</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="login-brand"><span class="brand-dot" aria-hidden="true"></span>AISwitching</div>
+    <h1 data-en="Remote access">Truy cập từ xa</h1>
+    <p><span data-en="On your computer, open">Trên máy tính, mở</span> <strong data-en="AISwitching → Remote access">AISwitching → Truy cập từ xa</strong>.</p>
+    <div class="login-methods" role="group" aria-label="Cách đăng nhập" data-en-aria-label="Sign-in method" hidden>
+      <button type="button" aria-pressed="true" aria-controls="token-form" data-en="Token">Token</button>
+      <button type="button" aria-pressed="false" aria-controls="pair-form" data-en="Pairing code">Mã ghép nối</button>
+    </div>
+    <form id="token-form" method="post" action="{{action}}">
+      <label for="token" data-en="Access token">Mã truy cập (token)</label>
+      <div class="login-field">
+        <input id="token" name="token" type="password" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Dán mã truy cập" data-en-placeholder="Paste your token" aria-describedby="login-error">
+        <button type="button" class="btn btn-ghost" aria-controls="token" data-en="Show" hidden>Hiện</button>
+      </div>
+      <button type="submit" class="btn btn-primary" data-en="Sign in">Đăng nhập</button>
+    </form>
+    <form id="pair-form" method="post" action="{{action}}">
+      <p data-en="Choose Create QR and code. Scan the QR code with your camera or enter the 8 digits within 5 minutes.">Chọn Tạo QR và mã. Quét QR bằng camera hoặc nhập 8 chữ số trong vòng 5 phút.</p>
+      <label for="pair" data-en="One-time pairing code">Mã ghép nối một lần</label>
+      <div class="login-field">
+        <input id="pair" name="pair" type="text" inputmode="numeric" pattern="[0-9]{8}" autocomplete="one-time-code" required placeholder="00000000" aria-describedby="login-error">
+      </div>
+      <button type="submit" class="btn btn-primary" data-en="Pair this device">Ghép nối thiết bị</button>
+    </form>
+    <div id="login-error" data-en="Invalid, expired or already used. Check your token or create a new pairing code." role="alert" {{visibility}}>Mã không đúng, đã hết hạn hoặc đã được dùng. Kiểm tra token hoặc tạo mã ghép nối mới.</div>
+    <small data-en="Use only trusted devices and networks. You’ll stay signed in for 30 days.">Chỉ đăng nhập trên thiết bị và mạng tin cậy. Phiên đăng nhập có hiệu lực 30 ngày.</small>
+  </main>
+  <script>
+    const field = document.querySelector('#token');
+    const pin = document.querySelector('#pair');
+    const toggle = document.querySelector('.login-field button');
+    const methods = document.querySelector('.login-methods');
+    const error = document.querySelector('#login-error');
+    methods.hidden = false;
+    function selectLogin(pair) {
+      field.form.hidden = pair;
+      pin.form.hidden = !pair;
+      methods.children[0].setAttribute('aria-pressed', !pair);
+      methods.children[1].setAttribute('aria-pressed', pair);
+    }
+    methods.onclick = event => {
+      if (event.target.tagName !== 'BUTTON') return;
+      error.hidden = true;
+      selectLogin(event.target === methods.children[1]);
+    };
+    toggle.hidden = false;
+    toggle.onclick = () => {
+      field.type = field.type === 'password' ? 'text' : 'password';
+      const hidden = field.type === 'password';
+      toggle.textContent = window.RemoteUI?.t(hidden ? 'Hiện' : 'Ẩn', hidden ? 'Show' : 'Hide') || (hidden ? 'Hiện' : 'Ẩn');
+    };
+    pin.oninput = () => { pin.value = pin.value.replace(/\s/g, '').slice(0, 8); };
+    function applyLink() {
+      const pairing = /^#pair=([0-9]{8})$/.exec(location.hash);
+      const ticket = location.search === '?terminal' && /^#ticket=([0-9a-f-]{36})$/i.exec(location.hash);
+      if (pairing || ticket) history.replaceState(null, '', location.pathname + location.search);
+      field.form.action = '{{action}}' + (ticket ? ticket[0] : location.hash);
+      pin.form.action = field.form.action;
+      selectLogin(Boolean(pairing) || {{pairing}});
+      if (pairing) {
+        pin.value = pairing[1];
+        pin.form.requestSubmit();
+      } else if (ticket && error.hidden) {
+        field.name = 'ticket';
+        field.value = ticket[1];
+        field.form.requestSubmit();
+      }
+    }
+    window.addEventListener('hashchange', applyLink);
+    applyLink();
+  </script>
+</body>
+</html>

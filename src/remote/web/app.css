@@ -2389,3 +2389,77 @@ button {
   margin: 6px 0;
   overflow-wrap: anywhere;
 }
+
+/* Remote sign-in */
+.login-page {
+  min-height: 100%;
+  height: auto;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: radial-gradient(ellipse at top, #202141, transparent 65%), var(--bg);
+}
+.login-card {
+  width: min(100%, 420px);
+  min-width: 0;
+  padding: clamp(20px, 6vw, 36px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 18px 60px #0004;
+}
+.login-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; }
+.login-card h1 { font-size: 26px; margin: 24px 0 6px; }
+.login-card p { margin: 0 0 24px; color: var(--text-muted); }
+.login-card strong, .login-card label { font-weight: 600; color: var(--text); }
+.login-field {
+  display: flex;
+  align-items: center;
+  margin-top: 8px;
+  background: var(--bg);
+  border: 1px solid #505974;
+  border-radius: var(--radius-sm);
+}
+.login-field:focus-within { outline: 2px solid #a5b4fc; }
+.login-field input { min-width: 0; flex: 1; font-size: 16px; padding: 12px; background: none; border: none; outline: none; }
+.login-field input::placeholder { color: var(--text-muted); }
+.login-field .btn { color: #b6c2ff; min-width: 64px; }
+.login-card .btn-primary { width: 100%; min-height: 46px; margin-top: 18px; font-size: 16px; }
+#login-error:not(:empty) { margin-top: 10px; color: #fda4af; }
+.login-card small { display: block; margin-top: 22px; color: var(--text-muted); font-size: 13px; }
+#logout { margin-top: 24px; }
+
+/* Remote authentication methods */
+.login-methods {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-bottom: 20px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.login-methods button {
+  background: transparent;
+  color: var(--text-muted);
+  border: none;
+  border-radius: var(--radius-sm);
+  min-height: 42px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.login-methods button[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--surface-hover);
+  box-shadow: 0 1px 4px #0002;
+}
+.login-card #pair { font: 22px var(--font-mono); letter-spacing: .22em; text-align: center; }
+#pair-form p { font-size: 14px; margin-bottom: 16px; }
+html[data-theme="light"] .login-field .btn { color: var(--primary); }
+
+#pending-links { display: grid; gap: 8px; max-height: 160px; overflow-y: auto; }
+#pending-links a { color: var(--cyan); padding: 6px; }
+#new-session-form.watching > :not(.modal-actions, #new-error, #new-run-panel),
+#new-session-form.watching .modal-actions > :not(#btn-new-cancel) { display: none; }
+#new-session-form.watching .new-run-output { max-height: 52dvh; }

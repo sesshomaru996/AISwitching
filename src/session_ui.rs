@@ -88,6 +88,8 @@ pub(super) struct Workspace {
     send_confirm: bool,
     run_error: Option<String>,
     run_states: HashMap<Uuid, remote::runner::RunStatus>,
+    answers: HashMap<String, HashMap<String, String>>,
+    approval_error: Option<String>,
     new_open: bool,
     new_tool: Option<ProviderId>,
     new_dir: String,
@@ -1162,10 +1164,11 @@ impl App {
 
     fn session_runs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use remote::runner::RunStatus;
-        let mut runs = self.session_control.list_runs();
-        runs.sort_by_key(|r| r.id);
+        let runs = self.session_control.list_runs();
         let ws = &mut self.session_workspace;
         let mut changed = false;
+        ws.run_states.retain(|id, _| runs.iter().any(|r| r.id == *id));
+        ws.answers.retain(|id, _| runs.iter().any(|r| r.approval.as_ref().is_some_and(|a| a["request_id"] == id.as_str())));
         for run in &runs {
             if ws.run_states.insert(run.id, run.status) != Some(run.status) { changed = true; }
         }
@@ -1173,12 +1176,49 @@ impl App {
         if runs.iter().any(|r| matches!(r.status, RunStatus::Running | RunStatus::Queued)) {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        if runs.iter().any(|r| r.approval.is_some()) {
+            egui::ScrollArea::vertical().id_salt("pending-approvals").max_height(260.0).show(ui, |ui| {
+                for run in &runs {
+                    let Some(request) = &run.approval else { continue };
+                    let Some(id) = request["request_id"].as_str() else { continue };
+                    let answers = ws.answers.entry(id.to_owned()).or_default();
+                    ui.push_id(id, |ui| ui.group(|ui| {
+                        ui.strong(format!("{} · {} · {}", run.tool.display_name(), run.cwd.display(), request["title"].as_str().unwrap_or("")));
+                        if let Some(detail) = request["detail"].as_str().filter(|s| !s.is_empty()) { ui.label(detail); }
+                        for question in request["questions"].as_array().into_iter().flatten() {
+                            let Some(key) = question["id"].as_str() else { continue };
+                            let answer = answers.entry(key.to_string()).or_default();
+                            ui.label(question["question"].as_str().unwrap_or(""));
+                            ui.horizontal_wrapped(|ui| {
+                                for option in question["options"].as_array().into_iter().flatten().filter_map(|s| s.as_str()) {
+                                    ui.selectable_value(answer, option.to_owned(), option);
+                                }
+                            });
+                            ui.text_edit_singleline(answer);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let ready = answers.values().all(|s| !s.trim().is_empty());
+                            let label = if answers.is_empty() { t("desktop.approve") } else { t("desktop.send") };
+                            let decision = if ui.button(t("desktop.deny")).clicked() { "deny" }
+                                else if ui.add_enabled(ready, egui::Button::new(label)).clicked() { "allow" }
+                                else if request["allow_session"] == true && ui.button(t("desktop.approve_session")).clicked() { "session" }
+                                else { return };
+                            let body = serde_json::json!({"request_id":id,"decision":decision,"answers":answers});
+                            ws.approval_error = self.session_control.respond(run.id, &body).err();
+                        });
+                    }));
+                }
+                if let Some(message) = &ws.approval_error { ui.colored_label(ui.visuals().error_fg_color, message); }
+            });
+        } else {
+            ws.approval_error = None;
+        }
         if !runs.is_empty() {
             egui::CollapsingHeader::new(format!("{} ({})", t("desktop.runs"), runs.len())).show(ui, |ui| {
                 for run in &runs {
                     ui.horizontal_wrapped(|ui| {
                         let state = match run.status { RunStatus::Queued => "desktop.queued", RunStatus::Running => "desktop.running", RunStatus::Completed => "desktop.completed", RunStatus::Failed => "desktop.failed", RunStatus::Cancelled => "desktop.cancelled" };
-                        ui.label(format!("{} ? {} ? {}", run.tool.display_name(), run.session_id.as_deref().unwrap_or(t("desktop.new")), t(state)));
+                        ui.label(format!("{} · {} · {}", run.tool.display_name(), run.session_id.as_deref().unwrap_or(t("desktop.new")), t(state)));
                         if matches!(run.status, RunStatus::Running | RunStatus::Queued) && ui.button(t("desktop.stop")).clicked() { self.session_control.cancel(run.id); }
                     });
                     if run.status == RunStatus::Failed {
@@ -1231,7 +1271,7 @@ impl App {
                 match server {
                     Some(server) => {
                         let draft = if prefill { ws.composer.trim() } else { "" };
-                        let url = server.terminal_url(&self.core.lock().unwrap().settings.remote.token, s, draft);
+                        let url = server.terminal_url(s, draft);
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         ws.run_error = None;
                     }

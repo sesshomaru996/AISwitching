@@ -394,6 +394,18 @@ struct Report {
 }
 
 impl Report {
+    fn remote_rows(map: &BTreeMap<String, Sum>) -> Vec<Value> {
+        map.iter().map(|(name, sum)| serde_json::json!({
+            "name":crate::logs::mask_secrets(name), "summary":sum.remote()
+        })).collect()
+    }
+
+    fn remote_details(&self, privacy: bool) -> Vec<Value> {
+        self.details.iter().enumerate().map(|(i, map)| {
+            if privacy && i != 0 { Value::Null } else { serde_json::json!(Self::remote_rows(map)) }
+        }).collect()
+    }
+
     fn build(
         data: &Data,
         f: &Filter,
@@ -666,6 +678,50 @@ impl Dashboard {
         self.today_tokens().map(|_|self.data.week)
     }
 
+    // Web filters are per request: never change the active desktop report or expose
+    // private dimensions, including through repeated guesses at an account name.
+    pub(crate) fn web_report(&self, rates: &[Rate], privacy: bool, request: Value) -> Result<Value, &'static str> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            span: String,
+            group: String,
+            #[serde(default)]
+            filters: [String; 4],
+        }
+        let query: Query = serde_json::from_value(request).map_err(|_| "invalid report")?;
+        let span = match query.span.as_str() {
+            "today" => 0, "7d" => 1, "30d" => 2, "90d" => 3, "year" => 4, "month" => 6,
+            _ => return Err("invalid range"),
+        };
+        let by = match query.group.as_str() {
+            "day" => 1, "week" => 2, "month" => 3, _ => return Err("invalid grouping"),
+        };
+        let today = Local::now().date_naive();
+        if self.indexed != Some(today) { return Ok(serde_json::json!({"report":null})); }
+        let mut filter = Filter { span, by, ..Default::default() };
+        let mut choices: [Vec<String>; 4] = Default::default();
+        for (i, requested) in query.filters.iter().enumerate() {
+            if privacy && i != 0 { continue; }
+            for item in &self.data.choices[i] {
+                let label = crate::logs::mask_secrets(item);
+                if !requested.is_empty() && &label == requested {
+                    if !filter.selected[i].is_empty() { return Err("ambiguous filter"); }
+                    filter.selected[i] = item.clone();
+                }
+                choices[i].push(label);
+            }
+            if !requested.is_empty() && filter.selected[i].is_empty() { return Err("unknown filter"); }
+        }
+        let range = filter.range(today).ok_or("invalid range")?;
+        let report = Report::build(&self.data, &filter, |model, n| self.pricing.price(rates, model, n), range);
+        Ok(serde_json::json!({"report":{
+            "range":{"start":range.0,"end":range.1},"today_tokens":self.today_tokens(),
+            "total":report.total.remote(),"previous":report.prior.remote(),"series":Report::remote_rows(&report.series),
+            "choices":choices,"details":report.remote_details(privacy),"privacy":privacy,"skipped_files":self.data.skipped
+        }}))
+    }
+
     pub(crate) fn remote_snapshot(&mut self, rates: &[Rate], privacy: bool) -> Value {
         let today = Local::now().date_naive();
         let mut result = serde_json::json!({"today_tokens":self.today_tokens(),"week":self.week(),"report":null});
@@ -678,19 +734,14 @@ impl Dashboard {
             }
         }
         let report = Report::build(&self.data, &self.filter, |model, n| self.pricing.price(rates, model, n), range);
-        let entries = |map: &BTreeMap<String, Sum>| -> Vec<Value> {
-            map.iter().map(|(name, sum)| serde_json::json!({"name":crate::logs::mask_secrets(name),"summary":sum.remote()})).collect()
-        };
         let days: Vec<_> = report.days.iter().map(|(date, sum)| serde_json::json!({"date":date,"summary":sum.remote()})).collect();
         let heat: Vec<_> = report.heat.iter().map(|(&(weekday, hour), sum)| serde_json::json!({"weekday":weekday,"hour":hour,"summary":sum.remote()})).collect();
-        let details: Vec<Value> = report.details.iter().enumerate().map(|(i, map)| {
-            if privacy && i != 0 { Value::Null } else { serde_json::json!(entries(map)) }
-        }).collect();
+        let details = report.remote_details(privacy);
         let value = serde_json::json!({
             "range":{"start":range.0,"end":range.1},
             "group_by":(["hour","day","week","month","year"][self.filter.by]),
             "total":report.total.remote(),"previous":report.prior.remote(),
-            "series":entries(&report.series),"previous_series":entries(&report.prior_series),
+            "series":Report::remote_rows(&report.series),"previous_series":Report::remote_rows(&report.prior_series),
             "by_tool":details[0],"by_account":details[1],"by_model":details[2],"by_project":details[3],
             "days":days,"heatmap":heat,"active_seconds_by_hour":report.active_hours,
             "skipped_files":self.data.skipped,"privacy":privacy
@@ -788,6 +839,22 @@ fn remote_report_matches_desktop_and_respects_privacy() {
     assert!(private["report"]["by_model"].is_null());
     assert!(private["report"]["by_project"].is_null());
     assert!(!private.to_string().contains("\"account\""));
+    for row in &dash.data.rows {
+        for (choices, key) in dash.data.choices.iter_mut().zip(&row.key) {
+            choices.insert(key.clone());
+        }
+    }
+    let query = serde_json::json!({"span":"30d","group":"week","filters":["Codex","account","gpt-4o","project"]});
+    let web = dash.web_report(&defaults(), false, query.clone()).unwrap();
+    assert_eq!(web["report"]["total"]["tokens"], 1000);
+    assert!(web["report"]["total"]["usd"].as_f64().is_some_and(|cost| cost > 0.0));
+    assert_eq!(dash.filter.selected, ["", "", "", ""]);
+    let private = dash.web_report(&defaults(), true, query).unwrap();
+    assert_eq!(private["report"]["total"]["tokens"], 1500);
+    assert!(!private.to_string().contains("\"account\""));
+    assert!(private["report"]["details"][3].is_null());
+    assert!(dash.web_report(&defaults(), false, serde_json::json!({"span":"invalid","group":"day"})).is_err());
+    assert!(dash.web_report(&defaults(), false, serde_json::json!({"span":"7d","group":"day","filters":["x","","",""]})).is_err());
 }
 
 #[cfg(test)]

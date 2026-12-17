@@ -1,5 +1,6 @@
 (function () {
   'use strict';
+  const tr = window.RemoteUI.t;
 
   const REFRESH_INTERVAL_MS = 5000;
   const THINKING_CLAMP_CHARS = 600;
@@ -24,17 +25,17 @@
   const VALID_PAGES = new Set(['overview', 'accounts', 'sessions', 'stats', 'settings']);
 
   const STATUS_LABELS = {
-    running: 'Đang chạy',
-    idle: 'Chờ',
-    finished: 'Đã xong',
+    running: tr('Đang chạy', 'Running'),
+    idle: tr('Chờ', 'Idle'),
+    finished: tr('Đã xong', 'Finished'),
   };
 
   const RUN_STATE_LABELS = {
-    queued: 'Đang xếp hàng',
-    running: 'Đang chạy',
-    done: 'Hoàn tất',
-    failed: 'Thất bại',
-    cancelled: 'Đã dừng',
+    queued: tr('Đang xếp hàng', 'Queued'),
+    running: tr('Đang chạy', 'Running'),
+    done: tr('Hoàn tất', 'Complete'),
+    failed: tr('Thất bại', 'Failed'),
+    cancelled: tr('Đã dừng', 'Stopped'),
   };
 
   const state = {
@@ -48,7 +49,6 @@
     quotaBusy: new Set(),
     switchModal: null, // { provider, profile, pending, conflictReason, forceAllowed, error }
     stats: null,
-    statsLoadedOnce: false,
     settings: null,
     settingsDraft: null,
     settingsDirty: false,
@@ -76,8 +76,9 @@
   };
 
   let sessionEventSource = null;
+  let sessionRetry;
   let runEventSource = null;
-  let newRunEventSource = null;
+  let runWatch = 0;
   let refreshTimer = null;
   let newRunPollTimer = null;
   let quotaRefreshTimers = [];
@@ -432,21 +433,21 @@
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return '';
     const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
-    if (diffSec < 60) return 'Vừa xong';
+    if (diffSec < 60) return tr('Vừa xong', 'Just now');
     const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return diffMin + ' phút trước';
+    if (diffMin < 60) return diffMin + tr(' phút trước', ' min ago');
     const diffHour = Math.floor(diffMin / 60);
-    if (diffHour < 24) return diffHour + ' giờ trước';
+    if (diffHour < 24) return diffHour + tr(' giờ trước', ' h ago');
     const diffDay = Math.floor(diffHour / 24);
-    if (diffDay < 7) return diffDay + ' ngày trước';
-    return date.toLocaleDateString('vi-VN');
+    if (diffDay < 7) return diffDay + tr(' ngày trước', ' d ago');
+    return date.toLocaleDateString(document.documentElement.lang);
   }
 
   function formatClockTime(iso) {
     if (!iso) return '';
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return '';
-    return date.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString(document.documentElement.lang, { hour: '2-digit', minute: '2-digit' });
   }
 
   function autoResizeTextarea(el) {
@@ -463,12 +464,13 @@
 
   function showAuthBanner() {
     state.authExpired = true;
+    clearDrafts();
     stopRefreshLoop();
     clearQuotaRefreshTimers();
     closeSessionStream();
     closeRunStream();
     closeNewRunWatchers();
-    setStatusPill('Cần đăng nhập', 'err');
+    setStatusPill(tr('Cần đăng nhập', 'Login required'), 'err');
 
     const populateAuth = (el) => {
       if (!el) return;
@@ -476,10 +478,10 @@
       el.className = el === dom.globalAuthBanner ? 'banner global-banner' : 'banner';
       el.replaceChildren();
       const msg = document.createElement('span');
-      msg.textContent = 'Phiên đăng nhập hết hạn hoặc thiếu token.';
+      msg.textContent = tr('Phiên đăng nhập hết hạn hoặc thiếu token.', 'Your login has expired or the token is missing.');
       const link = document.createElement('a');
-      link.href = '/login';
-      link.textContent = 'Đăng nhập';
+      link.href = '/login' + location.hash;
+      link.textContent = tr('Đăng nhập', 'Sign in');
       el.append(msg, link);
     };
 
@@ -547,14 +549,90 @@
       const data = await readJsonSafe(res);
       if (data) {
         state.statusInfo = data;
+        if (state.selectedKey) buildComposer(false);
+        if (!dom.viewNew.hidden) buildComposer(true);
         $('btn-session-terminal').textContent = terminalLabel('open', 'Open terminal');
         $('btn-new-terminal').textContent = terminalLabel('open', 'Open terminal');
         $('btn-type-terminal').textContent = terminalLabel('type', 'Type in terminal');
         $('live-terminals-title').textContent = terminalLabel('list', 'Live terminals');
-        setStatusPill('Sẵn sàng', 'ok');
+        setStatusPill(tr('Sẵn sàng', 'Ready'), 'ok');
       }
     } catch (_err) {
       // /api/status may not be implemented yet; keep UI functional
+    }
+  }
+
+  const pageSize = 50;
+  let sessionPage = 0;
+  const pins = { sessions: new Set(), projects: new Set() };
+  try {
+    const saved = JSON.parse(localStorage.getItem('aisw-pins'));
+    if (saved) {
+      pins.sessions = new Set(saved.sessions);
+      pins.projects = new Set(saved.projects);
+    }
+  } catch {}
+
+  function sessionRef(key) {
+    return key.tool + ':' + key.scopedId;
+  }
+
+  function pinButton(set, id) {
+    const button = document.createElement('button');
+    const pinned = set.has(id);
+    button.type = 'button';
+    button.className = 'chat-pin';
+    button.ariaPressed = String(pinned);
+    button.textContent = pinned ? '★' : '☆';
+    button.title = pinned ? tr('Bỏ ghim', 'Unpin') : tr('Ghim', 'Pin');
+    button.setAttribute('aria-label', button.title + ' · ' + id);
+    button.onclick = () => {
+      if (!pinned && set.size >= 40) {
+        showListError(tr('Chỉ ghim được tối đa 40 mục.', 'You can pin up to 40 items.'));
+        return;
+      }
+      if (pinned) set.delete(id);
+      else set.add(id);
+      try {
+        localStorage.setItem('aisw-pins', JSON.stringify({ sessions: [...pins.sessions], projects: [...pins.projects] }));
+      } catch {
+        showListError(tr('Trình duyệt không lưu được ghim.', 'Browser could not save your pins.'));
+      }
+      updateProjectOptions();
+      if ($('session-order').value === 'pinned' || set === pins.projects) refreshFirstPage();
+      else renderSessionList();
+    };
+    return button;
+  }
+
+  function updateProjectOptions() {
+    const select = $('session-order');
+    const active = select.value;
+    for (const opt of select.querySelectorAll('[data-project]')) opt.remove();
+    for (const path of pins.projects) {
+      const option = new Option('★ ' + folderBasename(path), 'project:' + path);
+      option.dataset.project = path;
+      option.title = path;
+      select.add(option);
+      if (option.value === active) select.value = active;
+    }
+  }
+
+  function refreshFirstPage() {
+    sessionPage = 0;
+    dom.sessionList.scrollTop = 0;
+    fetchSessions(false);
+  }
+
+  function setupSessionList() {
+    updateProjectOptions();
+    $('session-order').onchange = refreshFirstPage;
+    for (const delta of [-1, 1]) {
+      $(delta < 0 ? 'prev-sessions' : 'next-sessions').onclick = () => {
+        sessionPage = Math.max(0, sessionPage + delta);
+        dom.sessionList.scrollTop = 0;
+        fetchSessions(false);
+      };
     }
   }
 
@@ -563,31 +641,47 @@
     params.set('tool', state.filters.tool);
     params.set('status', state.filters.status);
     params.set('q', state.filters.q);
-    params.set('limit', '200');
+    const view = $('session-order').value;
+    params.set('limit', String(pageSize + 1));
+    params.set('offset', String(sessionPage * pageSize));
+    if (view === 'pinned') params.set('ids', [...pins.sessions].join(',') || 'none');
+    if (view.startsWith('project:')) params.set('project', view.slice(8));
     return '/api/sessions?' + params.toString();
   }
 
   async function fetchSessions(silent) {
     if (state.authExpired) return;
     try {
-      const res = await apiFetch(buildSessionsQueryUrl());
+      const url = buildSessionsQueryUrl();
+      const res = await apiFetch(url);
+      if (url !== buildSessionsQueryUrl()) return;
       if (!res.ok) {
-        if (!silent) showListError('Không tải được danh sách phiên (' + res.status + ').');
-        setStatusPill('Lỗi tải', 'err');
+        if (!silent) showListError(tr('Không tải được danh sách phiên (', 'Cannot load sessions (') + res.status + ').');
+        setStatusPill(tr('Lỗi tải', 'Load failed'), 'err');
         return;
       }
       const data = await res.json();
-      state.sessions = Array.isArray(data) ? data : (data && Array.isArray(data.sessions) ? data.sessions : []);
+      if (url !== buildSessionsQueryUrl()) return;
+      const rows = Array.isArray(data) ? data : (data && Array.isArray(data.sessions) ? data.sessions : []);
+      if (!rows.length && sessionPage > 0) {
+        sessionPage--;
+        return fetchSessions(silent);
+      }
+      $('session-page').textContent = String(sessionPage + 1);
+      $('prev-sessions').disabled = sessionPage === 0;
+      $('next-sessions').disabled = rows.length <= pageSize;
+      state.sessions = rows.slice(0, pageSize);
       state.sessionsLoadedOnce = true;
       showListError('');
-      setStatusPill('Trực tuyến', 'ok');
+      setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
       renderSessionList();
       syncSelectedSessionSummary();
       refreshLiveTerminals();
+      refreshPendingRuns();
     } catch (err) {
       if (err && err.status === 401) return;
-      setStatusPill('Mất kết nối', 'err');
-      if (!silent) showListError('Không thể kết nối tới máy chủ.');
+      setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
+      if (!silent) showListError(tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
     }
   }
 
@@ -599,7 +693,7 @@
     return sessions.filter((s) => {
       if (toolFilter && normTool(s.tool) !== toolFilter) return false;
       const st = normStatus(s.status);
-      if (statusFilter === 'running' && st !== 'running') return false;
+      if (statusFilter && statusFilter !== 'recent' && st !== statusFilter) return false;
       if (statusFilter === 'recent') {
         const ts = s.last_activity ? new Date(s.last_activity).getTime() : 0;
         const recentWindowMs = 24 * 60 * 60 * 1000;
@@ -625,14 +719,25 @@
 
   function renderSessionList() {
     const filtered = filterSessionsClientSide(state.sessions);
+    const grouped = $('session-order').value === 'grouped';
+    const ref = s => sessionRef(sessionKeyOf(s));
+    filtered.sort((a, b) => {
+      if (grouped) {
+        const byProject = Number(pins.projects.has(b.project_dir)) - Number(pins.projects.has(a.project_dir)) ||
+          String(a.project_dir || '').localeCompare(b.project_dir || '');
+        if (byProject) return byProject;
+      }
+      return Number(pins.sessions.has(ref(b))) - Number(pins.sessions.has(ref(a)));
+    });
+    const before = dom.sessionList.scrollTop;
     dom.sessionList.replaceChildren();
 
     if (filtered.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'list-empty';
       empty.textContent = state.sessionsLoadedOnce
-        ? 'Không có phiên nào phù hợp bộ lọc.'
-        : 'Đang tải danh sách phiên…';
+        ? tr('Không có phiên nào phù hợp bộ lọc.', 'No sessions match your filters.')
+        : tr('Đang tải danh sách phiên…', 'Loading sessions…');
       dom.sessionList.appendChild(empty);
       return;
     }
@@ -644,7 +749,19 @@
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'session-card' + (sameKey(key, state.selectedKey) ? ' selected' : '');
-      card.setAttribute('role', 'listitem');
+      const row = document.createElement('div');
+      row.className = 'chat-row';
+      row.setAttribute('role', 'listitem');
+      if (grouped && (i === 0 || s.project_dir !== filtered[i - 1].project_dir)) {
+        const heading = document.createElement('div');
+        heading.className = 'project-heading';
+        const project = document.createElement('span');
+        project.textContent = s.project_dir || tr('Không có thư mục', 'No directory');
+        project.title = project.textContent;
+        heading.append(project);
+        if (s.project_dir) heading.append(pinButton(pins.projects, s.project_dir));
+        frag.append(heading);
+      }
       card.addEventListener('click', () => openSession(key, s));
 
       const top = document.createElement('div');
@@ -663,7 +780,7 @@
 
       const title = document.createElement('span');
       title.className = 'session-card-title';
-      title.textContent = s.title || s.id || 'Phiên không tiêu đề';
+      title.textContent = s.title || s.id || tr('Phiên không tiêu đề', 'Untitled session');
 
       left.append(dot, badge, title);
 
@@ -707,15 +824,27 @@
       }
 
       card.append(top, meta);
-      frag.appendChild(card);
+      row.append(card, pinButton(pins.sessions, ref(s)));
+      frag.append(row);
     }
 
     dom.sessionList.appendChild(frag);
+    dom.sessionList.scrollTop = before;
   }
 
   function syncSelectedSessionSummary() {
     if (!state.selectedKey) return;
-    const match = state.sessions.find((s) => sameKey(sessionKeyOf(s), state.selectedKey));
+    const key = state.selectedKey;
+    const match = state.sessions.find((s) => sameKey(sessionKeyOf(s), key));
+    if (!match && !state.selectedSession) {
+      apiFetch('/api/sessions?ids=' + encodeURIComponent(sessionRef(key)) + '&limit=1')
+        .then(res => res.ok ? res.json() : [])
+        .then(rows => {
+          if (!sameKey(key, state.selectedKey) || state.selectedSession || !rows.length) return;
+          state.selectedSession = rows[0];
+          renderSessionHeader();
+        }).catch(() => {});
+    }
     if (!match) return;
     state.selectedSession = match;
     if (match.owned_run) {
@@ -739,6 +868,11 @@
     }
 
     if (!isSame) {
+      closeRunStream();
+      composerError();
+      restoreDraft(key, dom.promptInput);
+      buildComposer(false);
+      $('sync-state').hidden = true;
       state.transcriptEtag = null;
       state.transcriptBlocks = [];
       state.transcriptTruncated = false;
@@ -757,7 +891,7 @@
 
     const targetHash = '#session/' + encodeURIComponent(key.tool) + '/' + encodeURIComponent(key.scopedId);
     if (window.location.hash !== targetHash) {
-      window.location.hash = targetHash;
+      history.pushState(null, '', targetHash);
     }
 
     renderSessionList();
@@ -787,7 +921,7 @@
     const key = state.selectedKey;
     if (!key) return;
 
-    dom.sessionTitle.textContent = (s && s.title) || key.scopedId || 'Phiên làm việc';
+    dom.sessionTitle.textContent = (s && s.title) || key.scopedId || tr('Phiên làm việc', 'Session');
     dom.sessionMeta.replaceChildren();
 
     const badge = document.createElement('span');
@@ -828,6 +962,12 @@
       modelEl.textContent = s.model;
       dom.sessionMeta.appendChild(modelEl);
     }
+    if (s?.tokens?.total) {
+      const tokens = document.createElement('span');
+      tokens.className = 'meta-pill';
+      tokens.textContent = formatNumber(s.tokens.total) + ' tokens';
+      dom.sessionMeta.append(tokens);
+    }
   }
 
   function isTranscriptNearBottom() {
@@ -860,7 +1000,7 @@
           dom.transcriptBlocks.replaceChildren();
           const errEl = document.createElement('div');
           errEl.className = 'block-system';
-          errEl.textContent = 'Không tải được nội dung phiên (' + res.status + ').';
+          errEl.textContent = tr('Không tải được nội dung phiên (', 'Cannot load transcript (') + res.status + ').';
           dom.transcriptBlocks.appendChild(errEl);
         }
         return;
@@ -872,11 +1012,17 @@
       const wasEmpty = state.transcriptBlocks.length === 0;
       const shouldStickBottom = wasEmpty || scrollOnInitial || isTranscriptNearBottom();
 
+      const notice = $('sync-state');
+      notice.hidden = !data.syncing && data.saved !== false;
+      notice.textContent = data.saved === false
+        ? tr('Không thể lưu bản khôi phục trên máy tính.', 'Could not save recovery data on desktop.')
+        : tr('Đang dùng bản khôi phục trong khi chờ lịch sử gốc.', 'Using recovery data while waiting for native history.');
       state.transcriptEtag = (data && data.etag) || res.headers.get('ETag') || null;
       state.transcriptBlocks = Array.isArray(data && data.blocks) ? data.blocks : [];
       state.transcriptTruncated = Boolean(data && data.truncated);
 
       renderTranscript();
+      renderStream(state.activeRun);
 
       if (shouldStickBottom) {
         scrollTranscriptToBottom();
@@ -895,7 +1041,7 @@
     if (state.transcriptBlocks.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'block-system';
-      empty.textContent = 'Chưa có nội dung hội thoại nào trong phiên này.';
+      empty.textContent = tr('Chưa có nội dung hội thoại nào trong phiên này.', 'This session has no messages yet.');
       dom.transcriptBlocks.appendChild(empty);
       return;
     }
@@ -907,6 +1053,71 @@
       frag.appendChild(createBlockElement(block, i));
     }
     dom.transcriptBlocks.appendChild(frag);
+  }
+
+  function copyButton(text, label) {
+    return makeButton(label, 'btn btn-ghost btn-xs chat-copy', async event => {
+      const button = event.currentTarget;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else {
+          // Clipboard API is unavailable over plain HTTP on LAN.
+          const area = document.createElement('textarea');
+          area.className = 'copy-buffer';
+          area.value = text;
+          button.parentNode.append(area);
+          try {
+            area.select();
+            if (!document.execCommand('copy')) throw new Error();
+          } finally { area.remove(); }
+        }
+        button.textContent = tr('Đã sao chép', 'Copied');
+      } catch {
+        button.textContent = tr('Không sao chép được', 'Copy failed');
+      }
+      setTimeout(() => { button.textContent = label; }, 1800);
+    });
+  }
+
+  function highlightCode(code, text, lang) {
+    if (text.length > 80000) return;
+    const diff = /^(diff|patch)$/i.test(lang);
+    const pattern = diff
+      ? /^(?:[+\-@]|\*\*\* ).*$/gm
+      : /\/\/[^\n]*|#[^\n]*|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\b(?:const|let|var|function|class|if|else|return|import|export|fn|pub|def|async|await|try|catch|use|true|false|null|None|Self|for|in|while|match|struct|enum|interface|type|\d+)\b/g;
+    const fragment = document.createDocumentFragment();
+    let index = 0;
+    for (const match of text.matchAll(pattern)) {
+      const token = match[0];
+      fragment.append(text.slice(index, match.index));
+      const span = document.createElement('span');
+      span.className = diff ? (token[0] === '+' ? 'code-add' : token[0] === '-' ? 'code-remove' : 'code-key')
+        : /^(#|\/\/)/.test(token) ? 'code-comment' : /^["']/.test(token) ? 'code-add' : 'code-key';
+      span.textContent = token;
+      fragment.append(span);
+      index = match.index + token.length;
+    }
+    fragment.append(text.slice(index));
+    code.replaceChildren(fragment);
+  }
+
+  function toolContent(container, text) {
+    const raw = String(text);
+    let patch = raw;
+    if (raw.startsWith('{')) {
+      try {
+        const data = JSON.parse(raw);
+        if (data.file_path && typeof data.old_string === 'string' && typeof data.new_string === 'string') {
+          patch = '--- ' + data.file_path + '\n+++ ' + data.file_path +
+            '\n-' + data.old_string.replaceAll('\n', '\n-') + '\n+' + data.new_string.replaceAll('\n', '\n+');
+        } else if (typeof data.patch === 'string') patch = data.patch;
+      } catch {}
+    }
+    container.textContent = patch;
+    if (/^(\*\*\* (Update|Add|Delete) File:|diff --git |--- |@@)/m.test(patch)) {
+      highlightCode(container, patch, 'diff');
+    }
+    return copyButton(patch, tr('Sao chép', 'Copy'));
   }
 
   function createBlockElement(block, idx) {
@@ -935,7 +1146,16 @@
       md.className = 'md-body';
       // Markdown renderer escapes all raw HTML before formatting and restricts links to http/https/mailto.
       md.innerHTML = renderSafeMarkdown(block.text || '');
-      wrap.appendChild(md);
+      for (const code of md.querySelectorAll('.md-pre code')) {
+        const raw = code.textContent;
+        const lang = code.dataset.lang || '';
+        const header = document.createElement('div');
+        header.className = 'chat-code-head';
+        header.append(lang, copyButton(raw, tr('Sao chép mã', 'Copy code')));
+        code.parentNode.before(header);
+        highlightCode(code, raw, lang);
+      }
+      wrap.append(md, copyButton(block.text || '', tr('Sao chép phản hồi', 'Copy response')));
       const t = formatClockTime(block.time);
       if (t) {
         const timeEl = document.createElement('div');
@@ -961,7 +1181,7 @@
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'thinking-toggle';
-      toggle.textContent = (isOpen ? '▾ ' : '▸ ') + 'Suy nghĩ';
+      toggle.textContent = (isOpen ? '▾ ' : '▸ ') + tr('Suy nghĩ', 'Thinking');
 
       const body = document.createElement('div');
       body.className = 'thinking-body' + (isLong && !isFull ? ' thinking-clamped' : '');
@@ -973,14 +1193,14 @@
         moreBtn = document.createElement('button');
         moreBtn.type = 'button';
         moreBtn.className = 'btn-show-more';
-        moreBtn.textContent = isFull ? 'Thu gọn' : 'Xem thêm';
+        moreBtn.textContent = isFull ? tr('Thu gọn', 'Collapse') : tr('Xem thêm', 'Show more');
         moreBtn.hidden = !isOpen;
         moreBtn.addEventListener('click', () => {
           const nextFull = !state.uiExpanded.thinkingFull.has(blockKey);
           if (nextFull) state.uiExpanded.thinkingFull.add(blockKey);
           else state.uiExpanded.thinkingFull.delete(blockKey);
           body.className = 'thinking-body' + (nextFull ? '' : ' thinking-clamped');
-          moreBtn.textContent = nextFull ? 'Thu gọn' : 'Xem thêm';
+          moreBtn.textContent = nextFull ? tr('Thu gọn', 'Collapse') : tr('Xem thêm', 'Show more');
         });
       }
 
@@ -990,7 +1210,7 @@
           : true;
         const next = !current;
         state.uiExpanded.thinkingOpen.set(blockKey, next);
-        toggle.textContent = (next ? '▾ ' : '▸ ') + 'Suy nghĩ';
+        toggle.textContent = (next ? '▾ ' : '▸ ') + tr('Suy nghĩ', 'Thinking');
         body.hidden = !next;
         if (moreBtn) moreBtn.hidden = !next;
       });
@@ -1017,7 +1237,7 @@
         if (!names.includes(n) && names.length < 4) names.push(n);
       }
       const namesLabel = names.join(', ') + (items.length > names.length ? '…' : '');
-      const summaryLabel = items.length + ' công cụ' + (namesLabel ? ' · ' + namesLabel : '');
+      const summaryLabel = items.length + tr(' công cụ', ' tools') + (namesLabel ? ' · ' + namesLabel : '');
 
       const summaryBtn = document.createElement('button');
       summaryBtn.type = 'button';
@@ -1031,7 +1251,7 @@
       if (hasError) {
         const errTag = document.createElement('span');
         errTag.className = 'tools-error-tag';
-        errTag.textContent = 'Lỗi';
+        errTag.textContent = tr('Lỗi', 'Error');
         summaryBtn.appendChild(errTag);
       }
 
@@ -1072,27 +1292,27 @@
         if (item.input) {
           const inLbl = document.createElement('div');
           inLbl.className = 'tool-section-label';
-          inLbl.textContent = 'Đầu vào';
+          inLbl.textContent = tr('Đầu vào', 'Input');
           const inPre = document.createElement('pre');
           inPre.className = 'tool-code';
-          inPre.textContent = item.input;
+          inLbl.append(toolContent(inPre, item.input));
           detailEl.append(inLbl, inPre);
         }
 
         if (item.result !== null && item.result !== undefined) {
           const resLbl = document.createElement('div');
           resLbl.className = 'tool-section-label';
-          resLbl.textContent = item.is_error ? 'Kết quả (Lỗi)' : 'Kết quả';
+          resLbl.textContent = item.is_error ? tr('Kết quả (Lỗi)', 'Result (error)') : tr('Kết quả', 'Result');
           const resPre = document.createElement('pre');
           resPre.className = 'tool-code' + (item.is_error ? ' is-error' : '');
-          resPre.textContent = item.result;
+          resLbl.append(toolContent(resPre, item.result));
           detailEl.append(resLbl, resPre);
         }
 
         if (item.truncated) {
           const note = document.createElement('div');
           note.className = 'tool-truncated-note';
-          note.textContent = 'Kết quả đã bị cắt bớt (> 20 KB).';
+          note.textContent = tr('Kết quả đã bị cắt bớt (> 20 KB).', 'Result truncated (> 20 KB).');
           detailEl.appendChild(note);
         }
 
@@ -1134,11 +1354,12 @@
   }
 
   function closeSessionStream() {
+    clearTimeout(sessionRetry);
     if (sessionEventSource) {
       sessionEventSource.close();
       sessionEventSource = null;
     }
-    setSseBadge('Đang chờ', '');
+    setSseBadge(tr('Đang chờ', 'Waiting'), '');
   }
 
   function openSessionStream(key) {
@@ -1147,16 +1368,22 @@
     const url = sessionBaseUrl(key.tool, key.scopedId) + '/stream';
     const es = new EventSource(url);
     sessionEventSource = es;
-    setSseBadge('Đang kết nối…', 'reconnecting');
+    setSseBadge(tr('Đang kết nối…', 'Connecting…'), 'reconnecting');
 
     es.onopen = () => {
       if (sessionEventSource !== es) return;
-      setSseBadge('Trực tiếp', 'live');
+      setSseBadge(tr('Trực tiếp', 'Live'), 'live');
     };
 
     es.onerror = () => {
       if (sessionEventSource !== es) return;
-      setSseBadge('Đang kết nối lại…', 'reconnecting');
+      if (es.readyState === EventSource.CLOSED) {
+        // A restarting desktop may not have indexed the native transcript yet.
+        sessionRetry = setTimeout(() => {
+          if (sessionEventSource === es && sameKey(key, state.selectedKey) && !state.authExpired) openSessionStream(key);
+        }, 5000);
+      }
+      setSseBadge(tr('Đang kết nối lại…', 'Reconnecting…'), 'reconnecting');
     };
 
     es.addEventListener('transcript', (ev) => {
@@ -1212,6 +1439,7 @@
     runEventSource = es;
 
     const handlePayload = (raw) => {
+      if (runEventSource !== es) return;
       try {
         const data = JSON.parse(raw);
         if (data && (data.state || data.run_id || data.output || data.stderr || data.error)) {
@@ -1243,6 +1471,12 @@
 
   function handleRunUpdate(runData) {
     if (!runData) return;
+    const current = state.activeRun;
+    // Session SSE and direct run SSE can arrive in different orders.
+    if (current?.run_id && runData.run_id && current.run_id !== runData.run_id &&
+        ACTIVE_RUN_STATES.has(current.state) && TERMINAL_RUN_STATES.has(runData.state)) return;
+    if (current?.run_id === runData.run_id && TERMINAL_RUN_STATES.has(current?.state) &&
+        ACTIVE_RUN_STATES.has(runData.state)) return;
     const prevState = state.activeRun ? state.activeRun.state : null;
     state.activeRun = runData;
     renderRunState();
@@ -1259,7 +1493,8 @@
   /* -------------------- Composer, Send, 409 Force, Cancel -------------------- */
 
   function terminalLabel(key, fallback) {
-    return state.statusInfo?.terminal?.[key] || fallback;
+    return ({open:tr('Mở terminal', 'Open terminal'), type:tr('Gõ trong terminal', 'Type in terminal'),
+      list:tr('Terminal đang mở', 'Live terminals')})[key] || state.statusInfo?.terminal?.[key] || fallback;
   }
 
   async function refreshLiveTerminals() {
@@ -1290,7 +1525,13 @@
       });
       const data = await readJsonSafe(res);
       if (!res.ok || !data?.pty_id) throw new Error(data?.error || 'Could not open terminal');
-      if (draft) sessionStorage.setItem('terminal-draft:' + data.pty_id, draft);
+      if (draft) {
+        try { sessionStorage.setItem('terminal-draft:' + data.pty_id, draft); }
+        catch {
+          onError(tr('Đã mở terminal nhưng không thể chuyển bản nháp. Mở terminal và dán trực tiếp.', 'Terminal started; could not transfer draft. Open the terminal and paste manually.'));
+          return;
+        }
+      }
       location.assign('/terminal#id=' + encodeURIComponent(data.pty_id));
     } catch (error) {
       if (error?.status !== 401) onError(error.message);
@@ -1303,7 +1544,7 @@
     const key = state.selectedKey;
     if (!key) return;
     openTerminal(button, { tool: key.tool, resume_id: key.scopedId }, draft,
-      error => handleRunUpdate({ state: 'failed', error }));
+      composerError);
   }
 
   function renderConflictBanner() {
@@ -1313,13 +1554,405 @@
       return;
     }
     dom.conflictBanner.hidden = false;
-    dom.conflictReason.textContent = conflict.reason || 'Phiên đang chạy ở terminal khác.';
+    dom.conflictReason.textContent = conflict.reason || tr('Phiên đang chạy ở terminal khác.', 'Session already running in another terminal.');
     dom.btnForceSend.hidden = !conflict.forceAllowed;
     $('btn-type-terminal').hidden = !conflict.terminal;
   }
 
+  function composerError(message = '') {
+    $('composer-error').hidden = !message;
+    $('composer-error').textContent = message;
+  }
+
+  function draftKey(key) {
+    return 'aisw-draft:' + (key ? sessionRef(key) : 'new');
+  }
+
+  function saveDraft(key, text) {
+    try {
+      if (text) sessionStorage.setItem(draftKey(key), text);
+      else sessionStorage.removeItem(draftKey(key));
+    } catch {
+      composerError(tr('Không thể lưu bản nháp trong trình duyệt.', 'Could not save the draft in this browser.'));
+    }
+  }
+
+  function restoreDraft(key, input) {
+    try { input.value = sessionStorage.getItem(draftKey(key)) || ''; }
+    catch { input.value = ''; }
+    if (key) autoResizeTextarea(input);
+  }
+
+  function clearDrafts() {
+    try {
+      for (const k of Object.keys(sessionStorage)) {
+        if (k.startsWith('aisw-draft:') || k.startsWith('terminal-draft:')) sessionStorage.removeItem(k);
+      }
+    } catch {}
+    dom.promptInput.value = dom.newPrompt.value = '';
+    $('new-options').replaceChildren();
+    $('chat-options').replaceChildren();
+  }
+
+  function makeButton(label, className, handler) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = className;
+    button.textContent = label;
+    button.onclick = handler;
+    return button;
+  }
+
+  function attachmentSummary(file, label) {
+    label.textContent = file.files.length ? Array.from(file.files, f => f.name).join(' · ') : '';
+    label.hidden = !file.files.length;
+  }
+
+  function localCommand(isNew, command) {
+    if (!command.startsWith('/')) return false;
+    const node = $(isNew ? 'new-options' : 'chat-options');
+    const input = isNew ? dom.newPrompt : dom.promptInput;
+    const target = {
+      '/model': '.chat-model',
+      '/permissions': '.chat-permission',
+      '/plan': '.chat-plan',
+      '/effort': '.chat-effort',
+    }[command];
+    if (command !== '/terminal' && (!target || !node.querySelector(target))) return false;
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    if (command === '/terminal') {
+      $(isNew ? 'btn-new-terminal' : 'btn-session-terminal').click();
+    } else {
+      const field = node.querySelector(target);
+      if (field.disabled) node.querySelector('.chat-plan')?.click();
+      if (field.tagName === 'BUTTON') field.click();
+      field.focus();
+      if (field.tagName === 'SELECT') {
+        try { field.showPicker?.(); } catch {}
+      }
+    }
+    return true;
+  }
+
+  function buildComposer(isNew) {
+    const tool = isNew ? state.newTool : state.selectedKey?.tool;
+    const node = $(isNew ? 'new-options' : 'chat-options');
+    const prompt = isNew ? dom.newPrompt : dom.promptInput;
+    const cap = state.statusInfo?.capabilities?.[tool];
+    node.replaceChildren();
+    if (!cap) return;
+    const row = document.createElement('div');
+    row.className = 'chat-controls';
+    const commands = document.createElement('div');
+    commands.className = 'chat-commands';
+    commands.hidden = true;
+    const commandNames = new Set();
+    if (!isNew) commandNames.add('/new');
+    if (cap.model) commandNames.add('/model');
+    if (cap.effort?.length) commandNames.add('/effort');
+    if (cap.permissions?.length) commandNames.add('/permissions');
+    if (cap.plan) commandNames.add('/plan');
+    commandNames.add('/terminal');
+    const builtins = [...commandNames];
+    for (const name of cap.commands || []) commandNames.add('/' + name.replace(/^\//, ''));
+    let lastCommandSync = 0;
+    const refresh = () => {
+      commands.replaceChildren();
+      const prefix = prompt.value.trimStart();
+      if (/^\/\S*$/.test(prefix)) {
+        // Claude and agy advertise additional commands only after the first turn.
+        if (tool !== 'codex' && Date.now() - lastCommandSync > 30000) {
+          lastCommandSync = Date.now();
+          apiFetch('/api/status').then(res => res.ok ? res.json() : null).then(data => {
+            const names = data?.capabilities?.[tool]?.commands;
+            if (!names || prompt.oninput !== refresh) return;
+            cap.commands = names;
+            commandNames.clear();
+            for (const name of builtins) commandNames.add(name);
+            for (const name of names) commandNames.add('/' + name.replace(/^\//, ''));
+            refresh();
+          }).catch(() => {});
+        }
+        for (const name of commandNames) {
+          if (!name.startsWith(prefix)) continue;
+          commands.append(makeButton(name, 'chip', () => {
+            if (localCommand(isNew, name)) return;
+            prompt.value = name + ' ';
+            prompt.dispatchEvent(new Event('input'));
+            prompt.focus();
+            commands.hidden = true;
+          }));
+        }
+      }
+      commands.hidden = !commands.childElementCount;
+    };
+    prompt.oninput = refresh;
+    prompt.onkeydown = event => {
+      if (event.key === 'Tab' && !event.shiftKey && !commands.hidden) {
+        event.preventDefault();
+        commands.firstChild.click();
+      }
+      if (event.key === 'Escape' && !commands.hidden) {
+        commands.hidden = true;
+        event.stopPropagation();
+      }
+    };
+    if (commandNames.size) {
+      const slash = makeButton('/', 'btn btn-sm chat-slash', () => {
+        if (!prompt.value.trim()) {
+          prompt.value = '/';
+          prompt.dispatchEvent(new Event('input'));
+        } else if (prompt.value.startsWith('/')) refresh();
+        prompt.focus();
+      });
+      slash.setAttribute('aria-label', tr('Lệnh gạch chéo', 'Slash commands'));
+      row.append(slash);
+    }
+    node.append(commands, row);
+    if (cap.attachments) {
+      const file = document.createElement('input');
+      file.type = 'file';
+      file.accept = 'image/png,image/jpeg,image/gif,image/webp,text/*,.md,.json,.js,.ts,.rs,.py,.yaml,.yml,.toml,.csv,.log,.diff,.patch';
+      file.multiple = true;
+      file.hidden = true;
+      const attach = makeButton('+', 'btn btn-sm chat-add', () => file.click());
+      attach.title = tr('Đính kèm ảnh hoặc văn bản (tối đa 4 tệp, 8 MiB)', 'Attach images or text (up to 4 files, 8 MiB)');
+      attach.setAttribute('aria-label', attach.title);
+      const files = makeButton('', 'chat-files', () => {
+        file.value = '';
+        attachmentSummary(file, files);
+      });
+      files.hidden = true;
+      files.title = tr('Bỏ tệp đính kèm', 'Remove attachments');
+      file.onchange = () => attachmentSummary(file, files);
+      row.prepend(attach, file);
+      node.append(files);
+    }
+
+    if (cap.model) {
+      const model = document.createElement('input');
+      model.type = 'text';
+      model.autocomplete = 'off';
+      model.className = 'chat-model';
+      model.maxLength = 128;
+      model.placeholder = isNew ? 'Model' : state.selectedSession?.model || 'Model';
+      model.title = tr('Mã model · để trống dùng mặc định', 'Model ID · leave blank for default');
+      model.setAttribute('aria-label', model.title);
+      const models = new Set(cap.models || []);
+      for (const s of state.sessions) if (s.tool === tool && s.model) models.add(s.model);
+      if (models.size) {
+        const list = document.createElement('datalist');
+        list.id = node.id + '-models';
+        for (const id of models) list.append(new Option(id, id));
+        model.setAttribute('list', list.id);
+        row.append(list);
+      }
+      row.append(model);
+    }
+    for (const [field, label, values] of [
+      ['effort', 'Effort', cap.effort],
+      ['permission', tr('Quyền', 'Permissions'), cap.permissions],
+    ]) {
+      if (!values?.length) continue;
+      const select = document.createElement('select');
+      select.className = 'chat-' + field;
+      select.setAttribute('aria-label', label);
+      select.add(new Option(label, ''));
+      for (const option of values) {
+        if (option !== 'plan' || !cap.plan) select.add(new Option(option, option));
+      }
+      row.append(select);
+    }
+    if (cap.plan) {
+      const plan = makeButton('Plan', 'btn btn-sm chat-plan', () => {
+        plan.ariaPressed = plan.ariaPressed === 'true' ? 'false' : 'true';
+        const permission = row.querySelector('.chat-permission');
+        if (permission) permission.disabled = plan.ariaPressed === 'true';
+      });
+      plan.ariaPressed = 'false';
+      plan.title = tr('Chỉ lập kế hoạch', 'Plan only');
+      row.append(plan);
+    }
+    refresh();
+  }
+
+  async function requestOptions(isNew) {
+    const node = $(isNew ? 'new-options' : 'chat-options');
+    const options = {};
+    for (const key of ['model', 'effort', 'permission']) {
+      const input = node.querySelector('.chat-' + key);
+      if (input && !input.disabled && input.value.trim()) options[key] = input.value.trim();
+    }
+    if (node.querySelector('.chat-plan')?.ariaPressed === 'true') options.plan = true;
+    if (['bypassPermissions', 'danger-full-access'].includes(options.permission) &&
+        !confirm(tr('Chạy với quyền mở rộng trên máy tính?', 'Run with elevated access to this computer?'))) return null;
+    const files = Array.from(node.querySelector('input[type=file]')?.files || []);
+    if (files.length) {
+      if (files.length > 4 || files.reduce((total, f) => total + f.size, 0) > 8 * 1024 * 1024) {
+        throw new Error(tr('Chọn tối đa 4 tệp, tổng dung lượng 8 MiB.', 'Choose at most 4 files totalling 8 MiB.'));
+      }
+      options.attachments = await Promise.all(files.map(async file => {
+        const image = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type);
+        if (!image) {
+          try {
+            const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+            if (text.includes('\0')) throw new Error();
+          } catch {
+            throw new Error(tr('Chỉ nhận ảnh PNG, JPEG, GIF, WebP hoặc văn bản UTF-8.', 'Only PNG, JPEG, GIF, WebP and UTF-8 text are supported.'));
+          }
+        }
+        const data = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(',')[1]);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+        return { name: file.name, mime: image ? file.type : 'text/plain', data };
+      }));
+    }
+    return options;
+  }
+
+  function clearAttachments(isNew) {
+    const node = $(isNew ? 'new-options' : 'chat-options');
+    const file = node.querySelector('input[type=file]');
+    if (file) {
+      file.value = '';
+      attachmentSummary(file, node.querySelector('.chat-files'));
+    }
+    const commands = node.querySelector('.chat-commands');
+    if (commands) {
+      commands.hidden = true;
+      commands.replaceChildren();
+    }
+  }
+
+  async function runCommand(run, action, body) {
+    const res = await apiFetch('/api/runs/' + encodeURIComponent(run.run_id) + '/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error((await readJsonSafe(res))?.error || res.statusText || String(res.status));
+  }
+
+  function renderApproval(run, panel) {
+    const approval = ACTIVE_RUN_STATES.has(run?.state) ? run.approval : null;
+    const id = approval ? run.run_id + ':' + approval.request_id : '';
+    if (id === panel.dataset.request) return;
+    panel.dataset.request = id;
+    panel.hidden = !approval;
+    panel.replaceChildren();
+    if (!approval) return;
+    const title = document.createElement('strong');
+    title.textContent = approval.title || tr('Đang chờ xác nhận', 'Waiting for approval');
+    const detail = document.createElement('pre');
+    detail.textContent = typeof approval.detail === 'string' ? approval.detail : JSON.stringify(approval.detail || '', null, 2);
+    detail.hidden = !detail.textContent;
+    panel.append(title, detail);
+    const questions = [];
+    for (const q of approval.questions || []) {
+      const label = document.createElement('label');
+      label.textContent = q.question;
+      const input = document.createElement(q.options?.length ? 'select' : 'input');
+      if (q.options?.length) {
+        input.add(new Option(tr('Chọn câu trả lời…', 'Choose an answer…'), ''));
+        for (const value of q.options) input.add(new Option(value, value));
+      } else {
+        input.type = 'text';
+        input.autocomplete = 'off';
+      }
+      label.append(input);
+      panel.append(label);
+      questions.push([q.id, input]);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'approval-actions';
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    const respond = async decision => {
+      const entries = questions.map(([key, input]) => [key, input.value.trim()]);
+      if (decision !== 'deny' && entries.some(([, value]) => !value)) {
+        status.textContent = tr('Vui lòng trả lời các câu hỏi.', 'Please answer each question.');
+        return;
+      }
+      for (const button of actions.children) button.disabled = true;
+      try {
+        const body = { request_id: approval.request_id, decision };
+        if (decision !== 'deny' && entries.length) body.answers = Object.fromEntries(entries);
+        await runCommand(run, 'approve', body);
+        status.textContent = tr('Đã gửi', 'Sent');
+      } catch (err) {
+        status.textContent = err.message;
+        for (const button of actions.children) button.disabled = false;
+      }
+    };
+    actions.append(makeButton(tr('Từ chối', 'Deny'), 'btn btn-sm', () => respond('deny')));
+    if (approval.allow_session && !questions.length) {
+      actions.append(makeButton(tr('Cho phép cả phiên', 'Allow for session'), 'btn btn-sm', () => respond('session')));
+    }
+    actions.append(makeButton(questions.length ? tr('Trả lời', 'Answer') : tr('Cho phép lần này', 'Allow once'),
+      'btn btn-sm btn-primary', () => respond('allow')));
+    panel.append(actions, status);
+  }
+
+  function setSteer(run, button, input, onError) {
+    button.hidden = !run?.can_steer || run.state !== 'running' || !!run.approval;
+    if (button.hidden) return;
+    button.onclick = async () => {
+      const text = input.value.trim();
+      if (!text) { input.focus(); return; }
+      button.disabled = true;
+      onError('');
+      try {
+        await runCommand(run, 'steer', { text });
+        if (input.value.trim() === text && (input !== dom.promptInput || state.activeRun?.run_id === run.run_id)) {
+          input.value = '';
+          input.dispatchEvent(new Event('input'));
+        }
+      } catch (err) {
+        onError(err.message);
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
+  function renderNewRunControls(run) {
+    renderApproval(run, $('new-approval'));
+    const row = $('new-steer');
+    const button = row.querySelector('button');
+    const input = row.querySelector('input');
+    if (!run) input.value = '';
+    setSteer(run, button, input, setNewError);
+    row.hidden = button.hidden;
+    input.onkeydown = event => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        button.click();
+      }
+    };
+  }
+
+  function renderStream(run) {
+    const stream = $('stream-response');
+    const text = run && ['running', 'done'].includes(run.state) ? run.output : '';
+    const last = state.transcriptBlocks.findLast(block => block.type === 'assistant' || block.type === 'user');
+    const showing = Boolean(text && !(last?.type === 'assistant' && last.text?.trim().endsWith(text.trim())));
+    if (stream.hidden === !showing && stream.textContent === (showing ? text : '')) return;
+    const atBottom = isTranscriptNearBottom();
+    stream.hidden = !showing;
+    stream.textContent = showing ? text : '';
+    if (atBottom) scrollTranscriptToBottom();
+    else if (showing) dom.btnScrollBottom.hidden = false;
+  }
+
   function renderRunState() {
     const run = state.activeRun;
+    renderApproval(run, $('run-approval'));
+    setSteer(run, $('btn-steer'), dom.promptInput, composerError);
+    renderStream(run);
     if (!run || !run.state) {
       dom.runBanner.hidden = true;
       dom.btnStop.hidden = true;
@@ -1332,10 +1965,10 @@
 
     const queuedCount = Number(run.queued_count ?? run.queued ?? 0);
     let label = RUN_STATE_LABELS[st] || st;
-    if (st === 'running') label = 'Đang chạy…';
-    if (queuedCount > 0) label += ' (hàng đợi: ' + queuedCount + ')';
+    if (st === 'running') label = tr('Đang chạy…', 'Running…');
+    if (queuedCount > 0) label += tr(' (hàng đợi: ', ' (queued: ') + queuedCount + ')';
     if (st === 'failed' && run.exit_code !== undefined && run.exit_code !== null) {
-      label += ' (mã thoát ' + run.exit_code + ')';
+      label += tr(' (mã thoát ', ' (exit code ') + run.exit_code + ')';
     }
     if (run.error) {
       label += ' — ' + run.error;
@@ -1343,6 +1976,10 @@
 
     dom.runBanner.hidden = false;
     dom.runBanner.className = 'run-banner ' + (isActive ? 'running' : st === 'failed' ? 'failed' : 'done');
+    if (run.adapter) label += ' · ' + run.adapter;
+    if (run.model) label += ' · ' + run.model;
+    if (run.usage?.total) label += ' · ' + formatNumber(run.usage.total) + ' tokens';
+    if (run.usage?.context) label += ' · Context: ' + formatNumber(run.usage.context);
     dom.runBannerText.textContent = label;
     dom.btnRunDismiss.hidden = isActive;
 
@@ -1358,15 +1995,17 @@
   }
 
   async function sendPrompt(text, force) {
-    if (!state.selectedKey || !text.trim() || state.authExpired) return;
+    if (!state.selectedKey || !text.trim() || state.authExpired || dom.btnSend.disabled) return;
     const key = state.selectedKey;
     const url = sessionBaseUrl(key.tool, key.scopedId) + '/prompt';
-    const body = force ? { text, force: true } : { text };
-
+    composerError();
     dom.btnSend.disabled = true;
     dom.btnForceSend.disabled = true;
 
     try {
+      const options = await requestOptions(false);
+      if (!options || !sameKey(key, state.selectedKey)) return;
+      const body = { text, force, ...options };
       const res = await apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1374,11 +2013,19 @@
       });
 
       const data = await readJsonSafe(res);
+      if (!sameKey(key, state.selectedKey)) {
+        if (res.ok) {
+          try {
+            if (sessionStorage.getItem(draftKey(key)) === text) saveDraft(key, '');
+          } catch {}
+        }
+        return;
+      }
 
       if (res.status === 409) {
         const reason =
           (data && (data.reason || data.send_block_reason || data.error || data.message)) ||
-          'Phiên đang chạy ở terminal khác.';
+          tr('Phiên đang chạy ở terminal khác.', 'Session already running in another terminal.');
         state.pendingConflict = {
           text, reason, forceAllowed: data?.force_allowed === true,
           terminal: ['terminal_required', 'terminal_active'].includes(data?.code),
@@ -1388,15 +2035,19 @@
       }
 
       if (!res.ok) {
-        const msg = (data && (data.error || data.message)) || ('Lỗi gửi yêu cầu (' + res.status + ').');
-        handleRunUpdate({ state: 'failed', error: msg });
+        const msg = (data && (data.error || data.message)) || (tr('Lỗi gửi yêu cầu (', 'Send failed (') + res.status + ').');
+        composerError(msg);
         return;
       }
 
       state.pendingConflict = null;
       renderConflictBanner();
-      dom.promptInput.value = '';
-      autoResizeTextarea(dom.promptInput);
+      if (dom.promptInput.value === text) {
+        dom.promptInput.value = '';
+        saveDraft(key, '');
+        clearAttachments(false);
+        autoResizeTextarea(dom.promptInput);
+      }
 
       const runId = data && data.run_id ? data.run_id : null;
       handleRunUpdate({
@@ -1410,7 +2061,7 @@
       fetchSessions(true);
     } catch (err) {
       if (err && err.status === 401) return;
-      handleRunUpdate({ state: 'failed', error: 'Không thể gửi yêu cầu tới máy chủ.' });
+      if (sameKey(key, state.selectedKey)) composerError(err.message || tr('Không thể gửi yêu cầu tới máy chủ.', 'Cannot send request to server.'));
     } finally {
       dom.btnSend.disabled = false;
       dom.btnForceSend.disabled = false;
@@ -1438,20 +2089,39 @@
     }
   }
 
+  async function refreshPendingRuns() {
+    try {
+      const response = await apiFetch('/api/runs');
+      if (!response.ok) return;
+      const {runs, saved} = await response.json();
+      const panel = $('pending-runs');
+      panel.hidden = !runs.length && saved;
+      panel.querySelector('summary').textContent = saved
+        ? tr('Chưa liên kết phiên', 'Unlinked runs') + ' · ' + runs.length
+        : tr('Không thể lưu bản khôi phục', 'Recovery storage unavailable');
+      $('pending-links').replaceChildren(...runs.map(run => {
+        const link = document.createElement('a');
+        link.href = '#run/' + run.run_id;
+        link.textContent = [TOOL_LABELS[run.tool], RUN_STATE_LABELS[run.state] || run.state,
+          new Date(run.time).toLocaleString()].join(' · ');
+        return link;
+      }));
+    } catch { /* The session list reports connection errors. */ }
+  }
+
   function closeNewRunWatchers() {
-    if (newRunEventSource) {
-      newRunEventSource.close();
-      newRunEventSource = null;
-    }
-    if (newRunPollTimer) {
-      clearInterval(newRunPollTimer);
-      newRunPollTimer = null;
-    }
+    runWatch++;
+    clearTimeout(newRunPollTimer);
+    newRunPollTimer = null;
   }
 
   function openNewSessionModal() {
     setNewError('');
     state.newRun = null;
+    renderNewRunControls(null);
+    dom.newSessionForm.classList.remove('watching');
+    $('new-modal-title').textContent = tr('Phiên mới', 'New session');
+    $('btn-new-cancel').textContent = tr('Hủy', 'Cancel');
     closeNewRunWatchers();
     dom.newRunPanel.hidden = true;
     dom.newRunOutput.hidden = true;
@@ -1463,6 +2133,8 @@
       dom.newCwd.value = state.selectedSession.project_dir;
     }
 
+    if (!dom.newPrompt.value) restoreDraft(null, dom.newPrompt);
+    buildComposer(true);
     dom.viewNew.hidden = false;
     loadFolders(dom.newCwd.value.trim());
   }
@@ -1470,7 +2142,8 @@
   function closeNewSessionModal() {
     closeNewRunWatchers();
     dom.viewNew.hidden = true;
-    if (window.location.hash === '#new') {
+    state.newRun = null;
+    if (window.location.hash === '#new' || location.hash.startsWith('#run/')) {
       window.location.hash = state.selectedKey
         ? '#session/' + encodeURIComponent(state.selectedKey.tool) + '/' + encodeURIComponent(state.selectedKey.scopedId)
         : '#sessions';
@@ -1497,14 +2170,14 @@
   async function loadFolders(pathQuery) {
     if (state.authExpired) return;
     dom.folderStatus.hidden = false;
-    dom.folderStatus.textContent = 'Đang tải danh sách thư mục…';
+    dom.folderStatus.textContent = tr('Đang tải danh sách thư mục…', 'Loading folders…');
 
     try {
       const url = '/api/folders?path=' + encodeURIComponent(pathQuery || '');
       const res = await apiFetch(url);
       const data = await readJsonSafe(res);
       if (!res.ok) {
-        dom.folderStatus.textContent = (data && (data.error || data.message)) || 'Không đọc được thư mục.';
+        dom.folderStatus.textContent = (data && (data.error || data.message)) || tr('Không đọc được thư mục.', 'Cannot read folder.');
         dom.folderList.replaceChildren();
         renderRecentFolders(collectRecentDirs([]));
         return;
@@ -1533,7 +2206,7 @@
       renderFolderBrowser();
     } catch (err) {
       if (err && err.status === 401) return;
-      dom.folderStatus.textContent = 'Lỗi kết nối khi duyệt thư mục.';
+      dom.folderStatus.textContent = tr('Lỗi kết nối khi duyệt thư mục.', 'Lost connection while browsing folders.');
     }
   }
 
@@ -1561,13 +2234,13 @@
 
   function renderFolderBrowser() {
     const { current, parent, folders } = state.folderBrowser;
-    dom.folderCurrent.textContent = current || '(Thư mục gốc)';
+    dom.folderCurrent.textContent = current || tr('(Thư mục gốc)', '(Root)');
     dom.btnFolderUp.disabled = !parent && !parentPath(current);
     dom.folderList.replaceChildren();
 
     if (!folders || folders.length === 0) {
       dom.folderStatus.hidden = false;
-      dom.folderStatus.textContent = 'Không có thư mục con.';
+      dom.folderStatus.textContent = tr('Không có thư mục con.', 'No subfolders.');
       return;
     }
 
@@ -1595,133 +2268,129 @@
 
   async function startNewSession(e) {
     e.preventDefault();
-    if (state.authExpired) return;
+    if (state.authExpired || dom.btnNewStart.disabled) return;
     setNewError('');
 
+    const watch = runWatch;
     const tool = state.newTool;
     const cwd = dom.newCwd.value.trim();
     const text = dom.newPrompt.value.trim();
+    if (localCommand(true, text)) return;
 
     if (!cwd) {
-      setNewError('Vui lòng chọn hoặc nhập thư mục làm việc.');
+      setNewError(tr('Vui lòng chọn hoặc nhập thư mục làm việc.', 'Select or enter a working directory.'));
       return;
     }
     if (!text) {
-      setNewError('Vui lòng nhập yêu cầu đầu tiên.');
+      setNewError(tr('Vui lòng nhập yêu cầu đầu tiên.', 'Enter the first prompt.'));
       return;
     }
 
     dom.btnNewStart.disabled = true;
 
     try {
+      const options = await requestOptions(true);
+      if (watch !== runWatch) return;
+      if (!options) { dom.btnNewStart.disabled = false; return; }
       const res = await apiFetch('/api/sessions/new', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tool, cwd, text }),
+        body: JSON.stringify({ tool, cwd, text, ...options }),
       });
 
       const data = await readJsonSafe(res);
       if (!res.ok) {
-        setNewError((data && (data.error || data.message)) || ('Không tạo được phiên (' + res.status + ').'));
+        setNewError((data && (data.error || data.message)) || (tr('Không tạo được phiên (', 'Cannot start session (') + res.status + ').'));
         dom.btnNewStart.disabled = false;
-        return;
-      }
-
-      const immediateId = data && (data.scoped_id || data.session_id);
-      if (immediateId) {
-        dom.newPrompt.value = '';
-        closeNewSessionModal();
-        await fetchSessions(true);
-        openSession({ tool, scopedId: immediateId });
         return;
       }
 
       const runId = data && data.run_id;
       if (!runId) {
-        setNewError('Máy chủ không trả về run_id.');
+        setNewError(tr('Máy chủ không trả về run_id.', 'Server did not return a run ID.'));
         dom.btnNewStart.disabled = false;
         return;
       }
 
-      state.newRun = { run_id: runId, tool, state: 'running', output: '' };
-      dom.newRunPanel.hidden = false;
-      dom.newRunStatus.textContent = 'Đang khởi chạy phiên mới…';
-      dom.btnNewStop.hidden = false;
-      watchNewSessionRun(runId, tool);
+      if (watch !== runWatch) {
+        refreshPendingRuns();
+        return;
+      }
+      if (dom.newPrompt.value.trim() === text) {
+        dom.newPrompt.value = '';
+        saveDraft(null, '');
+        clearAttachments(true);
+      }
+      if (!dom.viewNew.hidden) {
+        history.replaceState(null, '', '#run/' + runId);
+        watchNewSessionRun(runId);
+      }
+      refreshPendingRuns();
     } catch (err) {
       if (err && err.status === 401) return;
-      setNewError('Không thể kết nối tới máy chủ.');
+      setNewError(err.message || tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
       dom.btnNewStart.disabled = false;
     }
   }
 
-  function watchNewSessionRun(runId, tool) {
+  function watchNewSessionRun(runId) {
     closeNewRunWatchers();
+    const watch = runWatch;
+    state.newRun = { run_id: runId };
+    dom.newSessionForm.classList.add('watching');
+    dom.btnNewStart.disabled = true;
+    dom.viewNew.hidden = false;
+    dom.newRunPanel.hidden = false;
+    dom.newRunOutput.hidden = true;
+    dom.btnNewStop.hidden = true;
+    $('new-modal-title').textContent = tr('Theo dõi phiên', 'Session progress');
+    $('btn-new-cancel').textContent = tr('Đóng', 'Close');
+    dom.newRunStatus.textContent = tr('Đang đồng bộ…', 'Syncing…');
+    setNewError('');
+    renderNewRunControls(null);
 
-    const applyRunData = async (data) => {
-      if (!data) return;
-      if (data.output || data.stderr) {
-        const text = data.output || data.stderr;
-        dom.newRunOutput.hidden = false;
-        dom.newRunOutput.textContent = text;
-      }
-
-      const detectedId = data.scoped_id || data.session_id;
-      if (detectedId) {
-        closeNewRunWatchers();
-        dom.newPrompt.value = '';
-        closeNewSessionModal();
-        await fetchSessions(true);
-        openSession({ tool, scopedId: detectedId });
-        return;
-      }
-
-      if (data.state && TERMINAL_RUN_STATES.has(data.state)) {
-        closeNewRunWatchers();
-        dom.btnNewStop.hidden = true;
-        dom.btnNewStart.disabled = false;
-        dom.newRunStatus.textContent = RUN_STATE_LABELS[data.state] || data.state;
-        if (data.state === 'failed') {
-          setNewError(data.error || 'Khởi chạy phiên mới thất bại.');
-        } else if (data.state === 'done') {
-          await fetchSessions(true);
-          closeNewSessionModal();
-        }
-      } else if (data.state) {
-        dom.newRunStatus.textContent = (RUN_STATE_LABELS[data.state] || data.state) + '…';
-      }
-    };
-
-    const es = new EventSource('/api/runs/' + encodeURIComponent(runId) + '/stream');
-    newRunEventSource = es;
-    es.onmessage = (ev) => {
-      try {
-        applyRunData(JSON.parse(ev.data));
-      } catch (_e) {
-        if (ev.data) {
-          dom.newRunOutput.hidden = false;
-          dom.newRunOutput.textContent += ev.data;
-        }
-      }
-    };
-
-    const pollRun = async () => {
-      if (state.authExpired) {
-        closeNewRunWatchers();
-        return;
-      }
+    const poll = async () => {
       try {
         const res = await apiFetch('/api/runs/' + encodeURIComponent(runId));
-        if (!res.ok) return;
         const data = await readJsonSafe(res);
-        await applyRunData(data);
-      } catch (_err) {
-        // ignore transient poll errors
+        if (watch !== runWatch) return;
+        if (res.status === 404) {
+          setNewError(tr('Không tìm thấy lượt chạy. Hãy kiểm tra danh sách phiên.', 'Run not found. Check your sessions.'));
+          return;
+        }
+        if (!res.ok || !data) throw new Error();
+        state.newRun = data;
+        const id = data.scoped_id || data.session_id;
+        if (id) {
+          closeNewRunWatchers();
+          dom.viewNew.hidden = true;
+          state.newRun = null;
+          const key = { tool: data.tool, scopedId: id };
+          history.replaceState(null, '', '#session/' + encodeURIComponent(key.tool) + '/' + encodeURIComponent(id));
+          openSession(key);
+          handleRunUpdate(data);
+          if (ACTIVE_RUN_STATES.has(data.state)) fetchSessions(true);
+          return;
+        }
+        setNewError('');
+        renderNewRunControls(data);
+        dom.btnNewStop.hidden = !ACTIVE_RUN_STATES.has(data.state);
+        dom.newRunStatus.textContent = TOOL_LABELS[data.tool] + ' · ' + (RUN_STATE_LABELS[data.state] || data.state);
+        dom.newRunOutput.textContent = [data.prompt, data.output].filter(Boolean).join('\n\n');
+        dom.newRunOutput.hidden = !dom.newRunOutput.textContent;
+        if (!ACTIVE_RUN_STATES.has(data.state)) {
+          setNewError(data.error || tr('Chưa nhận được ID phiên gốc. Kết quả vẫn ở đây, không tự gửi lại.',
+            'No native session ID. The result stays here; nothing was resubmitted.'));
+          return;
+        }
+        if (data.saved === false) setNewError(tr('Không thể lưu bản khôi phục.', 'Recovery data could not be saved.'));
+      } catch {
+        if (watch !== runWatch || state.authExpired) return;
+        dom.newRunStatus.textContent = tr('Đang kết nối lại…', 'Reconnecting…');
       }
+      if (watch === runWatch) newRunPollTimer = setTimeout(poll, 1000);
     };
-
-    newRunPollTimer = setInterval(pollRun, 1500);
-    pollRun();
+    poll();
   }
 
   /* -------------------- Shared Helpers for Desktop Pages -------------------- */
@@ -1733,13 +2402,13 @@
 
   function providerDisplayName(slug) {
     const norm = normTool(slug);
-    return PROVIDER_NAMES[norm] || String(slug || 'Công cụ');
+    return PROVIDER_NAMES[norm] || String(slug || tr('Công cụ', 'Tool'));
   }
 
   function formatNumber(val) {
     const num = Number(val);
     if (!Number.isFinite(num)) return String(val);
-    return num.toLocaleString('vi-VN');
+    return num.toLocaleString(document.documentElement.lang);
   }
 
   function formatResetTime(iso) {
@@ -1753,29 +2422,29 @@
       date.getMonth() === now.getMonth() &&
       date.getDate() === now.getDate();
 
-    const clock = date.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+    const clock = date.toLocaleTimeString(document.documentElement.lang, { hour: '2-digit', minute: '2-digit' });
     const dayStr = sameDay
       ? clock
-      : date.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }) + ' ' + clock;
+      : date.toLocaleDateString(document.documentElement.lang, { day: '2-digit', month: '2-digit' }) + ' ' + clock;
 
     const diffMs = date.getTime() - Date.now();
-    if (diffMs <= 0) return dayStr + ' (đã qua)';
+    if (diffMs <= 0) return dayStr + tr(' (đã qua)', ' (elapsed)');
 
     const totalMin = Math.floor(diffMs / 60000);
-    if (totalMin < 1) return dayStr + ' (còn < 1 phút)';
+    if (totalMin < 1) return dayStr + tr(' (còn < 1 phút)', ' (< 1 min remaining)');
     const days = Math.floor(totalMin / (60 * 24));
     const hours = Math.floor((totalMin % (60 * 24)) / 60);
     const mins = totalMin % 60;
 
     let rel = '';
     if (days > 0) {
-      rel = days + ' ngày' + (hours > 0 ? ' ' + hours + ' giờ' : '');
+      rel = days + tr(' ngày', ' d') + (hours > 0 ? ' ' + hours + tr(' giờ', ' h') : '');
     } else if (hours > 0) {
-      rel = hours + ' giờ' + (mins > 0 ? ' ' + mins + ' phút' : '');
+      rel = hours + tr(' giờ', ' h') + (mins > 0 ? ' ' + mins + tr(' phút', ' min') : '');
     } else {
-      rel = mins + ' phút';
+      rel = mins + tr(' phút', ' min');
     }
-    return dayStr + ' (còn ' + rel + ')';
+    return dayStr + tr(' (còn ', ' (remaining: ') + rel + ')';
   }
 
   function showPageBanner(el, message, kind) {
@@ -1786,6 +2455,7 @@
       return;
     }
     el.hidden = false;
+    window.RemoteUI.toast(message);
     el.className = 'banner page-banner' + (kind ? ' banner-' + kind : '');
     el.replaceChildren();
     const msg = document.createElement('span');
@@ -1831,16 +2501,16 @@
       const res = await apiFetch('/api/overview');
       const data = await readJsonSafe(res);
       if (res.status === 503) {
-        setStatusPill('Đang khởi động', 'err');
+        setStatusPill(tr('Đang khởi động', 'Starting'), 'err');
         if (!silent) {
-          showPageBanner(dom.overviewBanner, 'Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'warning');
+          showPageBanner(dom.overviewBanner, tr('Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'Desktop is starting or data is unavailable (503).'), 'warning');
         }
         return;
       }
       if (!res.ok) {
-        setStatusPill('Lỗi tải', 'err');
+        setStatusPill(tr('Lỗi tải', 'Load failed'), 'err');
         if (!silent) {
-          showPageBanner(dom.overviewBanner, (data && data.error) || ('Không tải được tổng quan (' + res.status + ').'));
+          showPageBanner(dom.overviewBanner, (data && data.error) || (tr('Không tải được tổng quan (', 'Cannot load overview (') + res.status + ').'));
         }
         return;
       }
@@ -1851,13 +2521,13 @@
         state.profilesLoadedOnce = true;
       }
       updateSessionsNavBadge(data && data.running);
-      setStatusPill('Trực tuyến', 'ok');
+      setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
       if (!silent) showPageBanner(dom.overviewBanner, '');
       renderOverview();
     } catch (err) {
       if (err && err.status === 401) return;
-      setStatusPill('Mất kết nối', 'err');
-      if (!silent) showPageBanner(dom.overviewBanner, 'Không thể kết nối tới máy chủ.');
+      setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
+      if (!silent) showPageBanner(dom.overviewBanner, tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
     }
   }
 
@@ -1867,28 +2537,28 @@
       const res = await apiFetch('/api/profiles');
       const data = await readJsonSafe(res);
       if (res.status === 503) {
-        setStatusPill('Đang khởi động', 'err');
+        setStatusPill(tr('Đang khởi động', 'Starting'), 'err');
         if (!silent) {
-          showPageBanner(dom.accountsBanner, 'Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'warning');
+          showPageBanner(dom.accountsBanner, tr('Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'Desktop is starting or data is unavailable (503).'), 'warning');
         }
         return;
       }
       if (!res.ok) {
-        setStatusPill('Lỗi tải', 'err');
+        setStatusPill(tr('Lỗi tải', 'Load failed'), 'err');
         if (!silent) {
-          showPageBanner(dom.accountsBanner, (data && data.error) || ('Không tải được danh sách tài khoản (' + res.status + ').'));
+          showPageBanner(dom.accountsBanner, (data && data.error) || (tr('Không tải được danh sách tài khoản (', 'Cannot load accounts (') + res.status + ').'));
         }
         return;
       }
       state.profiles = data || {};
       state.profilesLoadedOnce = true;
-      setStatusPill('Trực tuyến', 'ok');
+      setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
       if (!silent) showPageBanner(dom.accountsBanner, '');
       renderAccounts();
     } catch (err) {
       if (err && err.status === 401) return;
-      setStatusPill('Mất kết nối', 'err');
-      if (!silent) showPageBanner(dom.accountsBanner, 'Không thể kết nối tới máy chủ.');
+      setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
+      if (!silent) showPageBanner(dom.accountsBanner, tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
     }
   }
 
@@ -1900,7 +2570,7 @@
     if (!ov) {
       const empty = document.createElement('div');
       empty.className = 'list-empty';
-      empty.textContent = state.overviewLoadedOnce ? 'Chưa có dữ liệu tổng quan.' : 'Đang tải tổng quan…';
+      empty.textContent = state.overviewLoadedOnce ? tr('Chưa có dữ liệu tổng quan.', 'No overview yet.') : tr('Đang tải tổng quan…', 'Loading overview…');
       dom.overviewProviders.appendChild(empty);
       return;
     }
@@ -1922,29 +2592,29 @@
 
     const kpis = [
       {
-        label: 'Phiên đang chạy',
+        label: tr('Phiên đang chạy', 'Running sessions'),
         value: formatNumber(ov.running ?? 0),
-        sub: 'Nhấn để mở danh sách phiên',
+        sub: tr('Nhấn để mở danh sách phiên', 'Open session list'),
         accent: Number(ov.running) > 0 ? 'accent-success' : '',
         onClick: () => switchPage('sessions'),
       },
       {
-        label: 'Cần chú ý',
+        label: tr('Cần chú ý', 'Needs attention'),
         value: formatNumber(ov.attention ?? 0),
-        sub: Number(ov.attention) > 0 ? 'Có mục cần kiểm tra' : 'Không có cảnh báo',
+        sub: Number(ov.attention) > 0 ? tr('Có mục cần kiểm tra', 'Check pending items') : tr('Không có cảnh báo', 'No alerts'),
         accent: Number(ov.attention) > 0 ? 'accent-warning' : '',
         warn: Number(ov.attention) > 0,
       },
       {
-        label: 'Tài khoản đang dùng',
+        label: tr('Tài khoản đang dùng', 'Active accounts'),
         value: formatNumber(activeCount) + ' / ' + formatNumber(providerCount),
-        sub: 'Theo công cụ có hồ sơ',
+        sub: tr('Theo công cụ có hồ sơ', 'Across configured tools'),
         accent: 'accent-cyan',
       },
       {
-        label: 'Tổng hồ sơ AI',
+        label: tr('Tổng hồ sơ AI', 'AI profiles'),
         value: formatNumber(totalProfiles),
-        sub: 'Đã lưu (không gồm lưu trữ)',
+        sub: tr('Đã lưu (không gồm lưu trữ)', 'Excludes archived profiles'),
         accent: '',
       },
     ];
@@ -1977,6 +2647,7 @@
       dom.overviewKpi.appendChild(card);
     }
 
+    window.RemoteUI.quotaSummary(providersMap, ov.low_quota_threshold);
     renderProviderGroups(dom.overviewProviders, providersMap, { provider: '', q: '' }, dom.overviewBanner);
   }
 
@@ -1985,7 +2656,7 @@
     if (!state.profiles) {
       const empty = document.createElement('div');
       empty.className = 'list-empty';
-      empty.textContent = state.profilesLoadedOnce ? 'Chưa có dữ liệu tài khoản.' : 'Đang tải danh sách tài khoản…';
+      empty.textContent = state.profilesLoadedOnce ? tr('Chưa có dữ liệu tài khoản.', 'No account data.') : tr('Đang tải danh sách tài khoản…', 'Loading accounts…');
       dom.accountsList.appendChild(empty);
       return;
     }
@@ -2053,7 +2724,7 @@
 
       const countEl = document.createElement('span');
       countEl.className = 'provider-count';
-      countEl.textContent = sorted.length + ' tài khoản';
+      countEl.textContent = sorted.length + tr(' tài khoản', ' accounts');
 
       titleWrap.append(badge, heading, countEl);
 
@@ -2061,8 +2732,9 @@
       const checkBtn = document.createElement('button');
       checkBtn.type = 'button';
       checkBtn.className = 'btn btn-xs';
-      checkBtn.disabled = state.quotaBusy.has(providerBusyKey) || sorted.length === 0;
-      checkBtn.textContent = state.quotaBusy.has(providerBusyKey) ? 'Đang kiểm tra…' : 'Kiểm tra quota';
+      checkBtn.disabled = state.quotaBusy.has(providerBusyKey) ||
+        !sorted.some(p => !p.checking && !p.blocked_until && p.eligible !== false);
+      checkBtn.textContent = state.quotaBusy.has(providerBusyKey) ? tr('Đang kiểm tra…', 'Checking…') : tr('Kiểm tra quota', 'Check quota');
       checkBtn.addEventListener('click', () => {
         triggerQuotaCheck({ provider: normSlug }, bannerEl);
       });
@@ -2073,7 +2745,7 @@
       if (sorted.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'quota-empty';
-        empty.textContent = 'Chưa có hồ sơ nào cho công cụ này.';
+        empty.textContent = tr('Chưa có hồ sơ nào cho công cụ này.', 'No profiles for this tool.');
         group.appendChild(empty);
       } else {
         const grid = document.createElement('div');
@@ -2092,8 +2764,8 @@
       const empty = document.createElement('div');
       empty.className = 'list-empty';
       empty.textContent = query
-        ? 'Không tìm thấy tài khoản nào khớp từ khóa.'
-        : 'Chưa có tài khoản AI nào được lưu.';
+        ? tr('Không tìm thấy tài khoản nào khớp từ khóa.', 'No accounts match your search.')
+        : tr('Chưa có tài khoản AI nào được lưu.', 'No accounts saved yet.');
       container.appendChild(empty);
       return;
     }
@@ -2114,7 +2786,7 @@
 
     const labelEl = document.createElement('div');
     labelEl.className = 'profile-label';
-    labelEl.textContent = profile.label || profile.id || 'Tài khoản';
+    labelEl.textContent = profile.label || profile.id || tr('Tài khoản', 'Account');
     labelWrap.appendChild(labelEl);
 
     const badges = document.createElement('div');
@@ -2123,7 +2795,7 @@
     if (profile.active) {
       const activeBadge = document.createElement('span');
       activeBadge.className = 'badge badge-active';
-      activeBadge.textContent = 'Đang dùng';
+      activeBadge.textContent = tr('Đang dùng', 'Active');
       badges.appendChild(activeBadge);
     }
 
@@ -2137,7 +2809,7 @@
     if (profile.stale) {
       const staleBadge = document.createElement('span');
       staleBadge.className = 'badge badge-stale';
-      staleBadge.textContent = 'Cũ';
+      staleBadge.textContent = tr('Cũ', 'Stale');
       badges.appendChild(staleBadge);
     }
 
@@ -2145,10 +2817,17 @@
     card.appendChild(top);
 
     // Profile error (if any)
-    if (profile.error) {
+    if (profile.error || profile.blocked_until) {
       const errEl = document.createElement('div');
       errEl.className = 'profile-error';
-      errEl.textContent = String(profile.error);
+      const reasons = {
+        rate_limited: tr('Nhà cung cấp giới hạn yêu cầu.', 'Rate limited by provider.'),
+        inactive: tr('Cần chuyển sang tài khoản này để kiểm tra.', 'Switch to this account to check quota.'),
+        expired: tr('Phiên đăng nhập đã hết hạn.', 'Login expired.'),
+      };
+      errEl.textContent = profile.blocked_until
+        ? tr('Tạm dừng kiểm tra đến ', 'Checks paused until ') + new Date(profile.blocked_until).toLocaleString(document.documentElement.lang)
+        : reasons[profile.error] || tr('Kiểm tra quota thất bại.', 'Quota check failed.');
       card.appendChild(errEl);
     }
 
@@ -2160,7 +2839,9 @@
     if (buckets.length === 0) {
       const emptyQuota = document.createElement('div');
       emptyQuota.className = 'quota-empty';
-      emptyQuota.textContent = 'Chưa có dữ liệu quota.';
+      emptyQuota.textContent = profile.eligible === false
+        ? tr('Kiểm tra quota cần tài khoản OAuth.', 'Quota checks require OAuth.')
+        : tr('Chưa có dữ liệu quota.', 'No quota data yet.');
       quotaList.appendChild(emptyQuota);
     } else {
       for (let i = 0; i < buckets.length; i += 1) {
@@ -2174,7 +2855,7 @@
 
         const qLabel = document.createElement('span');
         qLabel.className = 'quota-label';
-        qLabel.textContent = b.label || 'Hạn mức';
+        qLabel.textContent = b.label || tr('Hạn mức', 'Quota');
 
         const rawPct = Number(b.remaining_percent);
         const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
@@ -2182,7 +2863,7 @@
         const qPct = document.createElement('span');
         qPct.className = 'quota-pct';
         qPct.textContent = b.disabled
-          ? 'Đã tắt'
+          ? tr('Đã tắt', 'Disabled')
           : (Number.isFinite(rawPct) ? Math.round(clampedPct) + '%' : '—');
 
         head.append(qLabel, qPct);
@@ -2205,7 +2886,7 @@
         if (resetStr) {
           const resetEl = document.createElement('div');
           resetEl.className = 'quota-reset';
-          resetEl.textContent = 'Đặt lại: ' + resetStr;
+          resetEl.textContent = tr('Đặt lại: ', 'Resets: ') + resetStr;
           row.appendChild(resetEl);
         }
 
@@ -2222,7 +2903,7 @@
     const checkedEl = document.createElement('span');
     checkedEl.className = 'profile-checked';
     const relChecked = formatRelativeTime(profile.checked_at);
-    checkedEl.textContent = relChecked ? 'Kiểm tra: ' + relChecked : 'Chưa kiểm tra';
+    checkedEl.textContent = relChecked ? tr('Kiểm tra: ', 'Checked: ') + relChecked : tr('Chưa kiểm tra', 'Not checked');
 
     const actions = document.createElement('div');
     actions.className = 'profile-actions';
@@ -2231,8 +2912,9 @@
     const btnCheck = document.createElement('button');
     btnCheck.type = 'button';
     btnCheck.className = 'btn btn-xs';
-    btnCheck.disabled = state.quotaBusy.has(busyKey);
-    btnCheck.textContent = state.quotaBusy.has(busyKey) ? 'Đang kiểm tra…' : 'Kiểm tra quota';
+    const checking = profile.checking || state.quotaBusy.has(busyKey);
+    btnCheck.disabled = Boolean(checking || profile.blocked_until || profile.eligible === false);
+    btnCheck.textContent = checking ? tr('Đang kiểm tra…', 'Checking…') : tr('Kiểm tra quota', 'Check quota');
     btnCheck.addEventListener('click', () => {
       triggerQuotaCheck({ provider: providerSlug, profileId: profile.id }, bannerEl);
     });
@@ -2242,7 +2924,7 @@
       const btnSwitch = document.createElement('button');
       btnSwitch.type = 'button';
       btnSwitch.className = 'btn btn-primary btn-xs';
-      btnSwitch.textContent = 'Đổi tài khoản';
+      btnSwitch.textContent = tr('Đổi tài khoản', 'Switch account');
       btnSwitch.addEventListener('click', () => {
         openSwitchConfirm(providerSlug, profile);
       });
@@ -2284,18 +2966,18 @@
         const accepted = data && data.accepted;
         const msg =
           accepted === 'eligible profiles'
-            ? 'Đã gửi yêu cầu kiểm tra quota cho các tài khoản OAuth hợp lệ.'
-            : 'Đã gửi yêu cầu kiểm tra quota (' + formatNumber(accepted ?? 0) + ' tài khoản).';
+            ? tr('Đã gửi yêu cầu kiểm tra quota cho các tài khoản OAuth hợp lệ.', 'Requested quota checks for eligible OAuth accounts.')
+            : tr('Đã gửi yêu cầu kiểm tra quota (', 'Requested quota checks (') + formatNumber(accepted ?? 0) + tr(' tài khoản).', ' accounts).');
         showPageBanner(bannerEl, msg, 'info');
         scheduleQuotaRefreshes();
       } else if (res.status === 503) {
-        showPageBanner(bannerEl, 'Desktop không phản hồi kịp thời (503). Hãy kiểm tra lại sau.', 'warning');
+        showPageBanner(bannerEl, tr('Desktop không phản hồi kịp thời (503). Hãy kiểm tra lại sau.', 'Desktop timed out (503). Check again later.'), 'warning');
       } else {
-        showPageBanner(bannerEl, (data && data.error) || ('Không kiểm tra được quota (' + res.status + ').'));
+        showPageBanner(bannerEl, (data && data.error) || (tr('Không kiểm tra được quota (', 'Quota check failed (') + res.status + ').'));
       }
     } catch (err) {
       if (err && err.status === 401) return;
-      showPageBanner(bannerEl, 'Không thể kết nối tới máy chủ để kiểm tra quota.');
+      showPageBanner(bannerEl, tr('Không thể kết nối tới máy chủ để kiểm tra quota.', 'Cannot reach quota service.'));
     } finally {
       state.quotaBusy.delete(busyKey);
       if (state.currentPage === 'overview') renderOverview();
@@ -2333,7 +3015,7 @@
     const plan = m.profile && m.profile.plan ? ' (' + m.profile.plan + ')' : '';
 
     dom.confirmDesc.textContent =
-      'Bạn có muốn chuyển ' + toolName + ' sang tài khoản "' + label + '"' + plan + '?';
+      tr('Bạn có muốn chuyển ', 'Switch ') + toolName + tr(' sang tài khoản "', ' to account "') + label + '"' + plan + '?';
 
     if (m.conflictReason || m.error) {
       dom.confirmConflict.hidden = false;
@@ -2341,7 +3023,7 @@
       if (m.conflictReason && !m.forceAllowed) {
         dom.confirmConflictHint.hidden = false;
         dom.confirmConflictHint.textContent =
-          'Vui lòng xử lý đóng tiến trình đang chạy trên ứng dụng desktop nếu chính sách yêu cầu.';
+          tr('Vui lòng xử lý đóng tiến trình đang chạy trên ứng dụng desktop nếu chính sách yêu cầu.', 'Close running processes on the desktop if required by policy.');
       } else {
         dom.confirmConflictHint.hidden = true;
         dom.confirmConflictHint.textContent = '';
@@ -2360,12 +3042,12 @@
       dom.btnConfirmOk.hidden = true;
       dom.btnConfirmForce.hidden = !m.forceAllowed;
       dom.btnConfirmForce.disabled = m.pending;
-      dom.btnConfirmForce.textContent = m.pending ? 'Đang chuyển…' : 'Vẫn chuyển';
+      dom.btnConfirmForce.textContent = m.pending ? tr('Đang chuyển…', 'Switching…') : tr('Vẫn chuyển', 'Switch anyway');
     } else {
       dom.btnConfirmForce.hidden = true;
       dom.btnConfirmOk.hidden = false;
       dom.btnConfirmOk.disabled = m.pending;
-      dom.btnConfirmOk.textContent = m.pending ? 'Đang chuyển…' : 'Xác nhận chuyển';
+      dom.btnConfirmOk.textContent = m.pending ? tr('Đang chuyển…', 'Switching…') : tr('Xác nhận chuyển', 'Confirm switch');
     }
   }
 
@@ -2398,7 +3080,7 @@
         closeSwitchConfirm(true);
         showPageBanner(
           activeBanner,
-          'Đã chuyển ' + switchedTool + ' sang "' + switchedLabel + '".',
+          tr('Đã chuyển ', 'Switched ') + switchedTool + tr(' sang "', ' to "') + switchedLabel + '".',
           'success'
         );
         fetchOverview(true);
@@ -2409,7 +3091,7 @@
       if (res.status === 409) {
         m.pending = false;
         m.conflictReason =
-          (data && (data.reason || data.error)) || 'Không thể chuyển tài khoản ngay (409).';
+          (data && (data.reason || data.error)) || tr('Không thể chuyển tài khoản ngay (409).', 'Cannot switch accounts right now (409).');
         m.forceAllowed = Boolean(data && data.force_allowed);
         renderSwitchModal();
         return;
@@ -2418,7 +3100,7 @@
       if (res.status === 503) {
         m.pending = false;
         m.error =
-          'Desktop không phản hồi kịp thời (503). Đừng vội thử lại — đang tải lại trạng thái hiện tại.';
+          tr('Desktop không phản hồi kịp thời (503). Đừng vội thử lại — đang tải lại trạng thái hiện tại.', 'Desktop timed out (503). Checking current status before retrying.');
         renderSwitchModal();
         fetchOverview(true);
         fetchProfiles(true);
@@ -2426,7 +3108,7 @@
       }
 
       m.pending = false;
-      m.error = (data && (data.error || data.reason)) || ('Chuyển tài khoản thất bại (' + res.status + ').');
+      m.error = (data && (data.error || data.reason)) || (tr('Chuyển tài khoản thất bại (', 'Account switch failed (') + res.status + ').');
       renderSwitchModal();
     } catch (err) {
       if (err && err.status === 401) {
@@ -2434,411 +3116,75 @@
         return;
       }
       m.pending = false;
-      m.error = 'Không thể kết nối tới máy chủ để chuyển tài khoản.';
+      m.error = tr('Không thể kết nối tới máy chủ để chuyển tài khoản.', 'Cannot reach server to switch accounts.');
       renderSwitchModal();
     }
   }
 
   /* -------------------- Generic Statistics Page -------------------- */
 
-  const STATS_LABELS = {
-    today_tokens: 'Token hôm nay',
-    week: '7 ngày gần nhất',
-    month: '30 ngày gần nhất',
-    total_tokens: 'Tổng token',
-    input_tokens: 'Token đầu vào',
-    output_tokens: 'Token đầu ra',
-    cache_read_tokens: 'Đọc bộ nhớ đệm',
-    cache_write_tokens: 'Ghi bộ nhớ đệm',
-    sessions: 'Số phiên',
-    session_count: 'Tổng số phiên',
-    cost: 'Chi phí ước tính',
-    estimated_cost: 'Chi phí ước tính',
-    api_cost: 'Ước tính giá API',
-    total_cost: 'Tổng chi phí',
-    providers: 'Theo công cụ',
-    models: 'Theo mô hình',
-    accounts: 'Theo tài khoản',
-    profiles: 'Theo hồ sơ',
-    projects: 'Theo dự án',
-    daily: 'Theo ngày',
-    by_provider: 'Theo công cụ',
-    by_model: 'Theo mô hình',
-    by_account: 'Theo tài khoản',
-    by_day: 'Theo ngày',
-    updated_at: 'Cập nhật lúc',
-  };
-
-  function statsFieldLabel(key) {
-    if (Object.prototype.hasOwnProperty.call(STATS_LABELS, key)) {
-      return STATS_LABELS[key];
-    }
-    const cleaned = String(key || '').replace(/_/g, ' ').trim();
-    if (!cleaned) return '';
-    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  }
-
   function isPlainObject(v) {
     return Boolean(v && typeof v === 'object' && !Array.isArray(v));
   }
 
-  function isScalarValue(v) {
-    return v === null || v === undefined || typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean';
-  }
-
   function formatGenericScalar(v) {
-    if (v === null || v === undefined) return 'Chưa sẵn sàng';
-    if (typeof v === 'boolean') return v ? 'Có' : 'Không';
+    if (v === null || v === undefined) return tr('Chưa sẵn sàng', 'Not available');
+    if (typeof v === 'boolean') return v ? tr('Có', 'Yes') : tr('Không', 'No');
     if (typeof v === 'number') return formatNumber(v);
     return String(v);
   }
 
+  let statsRequest = 0;
+  let lastReport = 0;
   async function fetchStats(silent) {
-    if (state.authExpired) return;
+    if (state.authExpired || (silent && state.stats?.report && Date.now() - lastReport < 60000)) return;
+    const seq = ++statsRequest;
     try {
-      const res = await apiFetch('/api/stats');
+      const res = await apiFetch('/api/stats/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(window.RemoteUI.query()),
+      });
       const data = await readJsonSafe(res);
-      if (res.status === 503) {
-        setStatusPill('Đang khởi động', 'err');
-        if (!silent) {
-          showPageBanner(dom.statsBanner, 'Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'warning');
-        }
-        return;
-      }
-      if (!res.ok) {
-        setStatusPill('Lỗi tải', 'err');
-        if (!silent) {
-          showPageBanner(dom.statsBanner, (data && data.error) || ('Không tải được thống kê (' + res.status + ').'));
-        }
+      if (seq !== statsRequest) return;
+      if (!res.ok || !data || !Object.hasOwn(data, 'report')) {
+        state.stats = null;
+        dom.statsContent.replaceChildren();
+        setStatusPill(tr('Lỗi tải', 'Load failed'), 'err');
+        showPageBanner(dom.statsBanner, res.status === 503
+          ? tr('Desktop chưa sẵn sàng. Đang thử lại…', 'Desktop unavailable. Retrying…')
+          : tr('Không tải được thống kê. Thử đổi bộ lọc.', 'Cannot load usage. Try changing filters.'));
         return;
       }
       state.stats = data;
-      state.statsLoadedOnce = true;
-      setStatusPill('Trực tuyến', 'ok');
-      if (!silent) showPageBanner(dom.statsBanner, '');
-      renderStats();
+      lastReport = Date.now();
+      setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
+      showPageBanner(dom.statsBanner, '');
+      window.RemoteUI.renderReport(data.report);
     } catch (err) {
-      if (err && err.status === 401) return;
-      setStatusPill('Mất kết nối', 'err');
-      if (!silent) showPageBanner(dom.statsBanner, 'Không thể kết nối tới máy chủ.');
-    }
-  }
-
-  function renderStats() {
-    dom.statsContent.replaceChildren();
-    const stats = state.stats;
-
-    if (!stats || typeof stats !== 'object') {
-      const empty = document.createElement('div');
-      empty.className = 'list-empty';
-      empty.textContent = state.statsLoadedOnce ? 'Chưa có dữ liệu thống kê.' : 'Đang tải dữ liệu thống kê…';
-      dom.statsContent.appendChild(empty);
-      return;
-    }
-
-    const entries = Object.entries(stats);
-    if (entries.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'list-empty';
-      empty.textContent = 'API thống kê chưa trả về trường dữ liệu nào.';
-      dom.statsContent.appendChild(empty);
-      return;
-    }
-
-    const scalarEntries = [];
-    const complexEntries = [];
-    let allNull = true;
-
-    for (let i = 0; i < entries.length; i += 1) {
-      const [key, val] = entries[i];
-      if (val !== null && val !== undefined) allNull = false;
-      if (isScalarValue(val)) scalarEntries.push([key, val]);
-      else complexEntries.push([key, val]);
-    }
-
-    if (allNull) {
-      const note = document.createElement('div');
-      note.className = 'banner page-banner banner-info';
-      const txt = document.createElement('span');
-      txt.textContent = 'Chỉ mục Thống kê trên desktop đang được chuẩn bị hoặc chưa có dữ liệu.';
-      note.appendChild(txt);
-      dom.statsContent.appendChild(note);
-    }
-
-    if (scalarEntries.length > 0) {
-      const kpiGrid = document.createElement('div');
-      kpiGrid.className = 'kpi-grid';
-      for (let i = 0; i < scalarEntries.length; i += 1) {
-        const [key, val] = scalarEntries[i];
-        const card = document.createElement('div');
-        card.className = 'kpi-card';
-        card.title = key;
-
-        const lbl = document.createElement('div');
-        lbl.className = 'kpi-label';
-        lbl.textContent = statsFieldLabel(key);
-
-        const valEl = document.createElement('div');
-        valEl.className = 'kpi-value' + (typeof val === 'number' ? ' accent-cyan' : '');
-        valEl.textContent = formatGenericScalar(val);
-
-        const rawKey = document.createElement('div');
-        rawKey.className = 'kpi-sub';
-        rawKey.textContent = key;
-
-        card.append(lbl, valEl, rawKey);
-        kpiGrid.appendChild(card);
+      if (err?.status === 401 || seq !== statsRequest) return;
+      setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
+      if (!silent) {
+        state.stats = null;
+        dom.statsContent.replaceChildren();
+        showPageBanner(dom.statsBanner, tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
       }
-      dom.statsContent.appendChild(kpiGrid);
     }
-
-    for (let i = 0; i < complexEntries.length; i += 1) {
-      const [key, val] = complexEntries[i];
-      const section = document.createElement('section');
-      section.className = 'stats-section-card';
-
-      const head = document.createElement('div');
-      head.className = 'stats-section-head';
-
-      const title = document.createElement('h2');
-      title.className = 'stats-section-title';
-      title.textContent = statsFieldLabel(key);
-
-      const meta = document.createElement('span');
-      meta.className = 'stats-section-meta';
-      meta.textContent = key;
-
-      head.append(title, meta);
-      section.appendChild(head);
-      section.appendChild(renderGenericStatsValue(val, key, 0));
-      dom.statsContent.appendChild(section);
-    }
-  }
-
-  function renderGenericStatsValue(val, key, depth) {
-    if (isScalarValue(val)) {
-      const div = document.createElement('div');
-      div.className = 'stats-kv-val';
-      div.textContent = formatGenericScalar(val);
-      return div;
-    }
-
-    if (depth >= 4) {
-      const pre = document.createElement('pre');
-      pre.className = 'stats-pre';
-      pre.textContent = JSON.stringify(val, null, 2);
-      return pre;
-    }
-
-    if (Array.isArray(val)) {
-      if (val.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'quota-empty';
-        empty.textContent = 'Không có dữ liệu.';
-        return empty;
-      }
-
-      // Numeric array -> vertical bar chart
-      if (val.every((item) => typeof item === 'number' && Number.isFinite(item))) {
-        const max = Math.max(1, ...val);
-        const total = val.reduce((acc, n) => acc + n, 0);
-
-        const wrap = document.createElement('div');
-        const totalEl = document.createElement('div');
-        totalEl.className = 'quota-reset';
-        totalEl.textContent = 'Tổng cộng: ' + formatNumber(total);
-        wrap.appendChild(totalEl);
-
-        const chart = document.createElement('div');
-        chart.className = 'stats-bar-chart';
-        for (let i = 0; i < val.length; i += 1) {
-          const num = val[i];
-          const col = document.createElement('div');
-          col.className = 'stats-bar-col';
-
-          const valEl = document.createElement('div');
-          valEl.className = 'stats-bar-value';
-          valEl.textContent = formatNumber(num);
-
-          const track = document.createElement('div');
-          track.className = 'stats-bar-track';
-
-          const fill = document.createElement('div');
-          fill.className = 'stats-bar-fill';
-          const pct = Math.max(0, Math.min(100, (num / max) * 100));
-          fill.style.height = (num > 0 ? Math.max(4, pct) : 0) + '%';
-          track.appendChild(fill);
-
-          const lbl = document.createElement('div');
-          lbl.className = 'stats-bar-label';
-          if (key === 'week' && val.length === 7) {
-            lbl.textContent = i === 6 ? 'Hôm nay' : 'T-' + (6 - i);
-          } else {
-            lbl.textContent = '#' + (i + 1);
-          }
-
-          col.append(valEl, track, lbl);
-          chart.appendChild(col);
-        }
-        wrap.appendChild(chart);
-        return wrap;
-      }
-
-      // Array of objects -> table
-      if (val.every((item) => isPlainObject(item))) {
-        const colSet = [];
-        for (let i = 0; i < val.length; i += 1) {
-          const rowKeys = Object.keys(val[i]);
-          for (let j = 0; j < rowKeys.length; j += 1) {
-            if (!colSet.includes(rowKeys[j])) colSet.push(rowKeys[j]);
-          }
-        }
-        const wrap = document.createElement('div');
-        wrap.className = 'stats-table-wrap';
-        const table = document.createElement('table');
-        table.className = 'stats-table';
-
-        const thead = document.createElement('thead');
-        const headTr = document.createElement('tr');
-        for (let j = 0; j < colSet.length; j += 1) {
-          const th = document.createElement('th');
-          th.textContent = statsFieldLabel(colSet[j]);
-          th.title = colSet[j];
-          headTr.appendChild(th);
-        }
-        thead.appendChild(headTr);
-        table.appendChild(thead);
-
-        const tbody = document.createElement('tbody');
-        for (let i = 0; i < val.length; i += 1) {
-          const tr = document.createElement('tr');
-          for (let j = 0; j < colSet.length; j += 1) {
-            const td = document.createElement('td');
-            const cell = val[i][colSet[j]];
-            td.textContent = isScalarValue(cell) ? formatGenericScalar(cell) : JSON.stringify(cell);
-            tr.appendChild(td);
-          }
-          tbody.appendChild(tr);
-        }
-        table.appendChild(tbody);
-        wrap.appendChild(table);
-        return wrap;
-      }
-
-      // Array of mixed / string primitives
-      const list = document.createElement('div');
-      list.className = 'stats-pill-list';
-      for (let i = 0; i < val.length; i += 1) {
-        const pill = document.createElement('span');
-        pill.className = 'badge';
-        pill.textContent = isScalarValue(val[i]) ? formatGenericScalar(val[i]) : JSON.stringify(val[i]);
-        list.appendChild(pill);
-      }
-      return list;
-    }
-
-    if (isPlainObject(val)) {
-      const entries = Object.entries(val);
-      if (entries.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'quota-empty';
-        empty.textContent = 'Không có dữ liệu.';
-        return empty;
-      }
-
-      // Object of all numbers -> proportional horizontal bars
-      if (entries.every(([, v]) => typeof v === 'number' && Number.isFinite(v))) {
-        const max = Math.max(1, ...entries.map(([, v]) => v));
-        const hbars = document.createElement('div');
-        hbars.className = 'stats-hbars';
-        for (let i = 0; i < entries.length; i += 1) {
-          const [k, num] = entries[i];
-          const row = document.createElement('div');
-          row.className = 'stats-hbar-row';
-
-          const head = document.createElement('div');
-          head.className = 'stats-hbar-head';
-          const lbl = document.createElement('span');
-          lbl.className = 'quota-label';
-          lbl.textContent = statsFieldLabel(k);
-          const numEl = document.createElement('span');
-          numEl.className = 'quota-pct';
-          numEl.textContent = formatNumber(num);
-          head.append(lbl, numEl);
-
-          const track = document.createElement('div');
-          track.className = 'quota-track';
-          const fill = document.createElement('div');
-          fill.className = 'quota-fill high';
-          fill.style.width = Math.max(0, Math.min(100, (num / max) * 100)) + '%';
-          track.appendChild(fill);
-
-          row.append(head, track);
-          hbars.appendChild(row);
-        }
-        return hbars;
-      }
-
-      // Mixed object -> key-value rows for scalars + nested blocks for complex values
-      const wrap = document.createElement('div');
-      wrap.className = 'stats-nested';
-      const kvList = document.createElement('div');
-      kvList.className = 'stats-kv-list';
-      let hasKv = false;
-      const nestedComplex = [];
-
-      for (let i = 0; i < entries.length; i += 1) {
-        const [k, v] = entries[i];
-        if (isScalarValue(v)) {
-          hasKv = true;
-          const row = document.createElement('div');
-          row.className = 'stats-kv-row';
-          const kEl = document.createElement('span');
-          kEl.className = 'stats-kv-key';
-          kEl.textContent = statsFieldLabel(k);
-          kEl.title = k;
-          const vEl = document.createElement('span');
-          vEl.className = 'stats-kv-val';
-          vEl.textContent = formatGenericScalar(v);
-          row.append(kEl, vEl);
-          kvList.appendChild(row);
-        } else {
-          nestedComplex.push([k, v]);
-        }
-      }
-
-      if (hasKv) wrap.appendChild(kvList);
-      for (let i = 0; i < nestedComplex.length; i += 1) {
-        const [k, v] = nestedComplex[i];
-        const subHead = document.createElement('div');
-        subHead.className = 'setting-label';
-        subHead.textContent = statsFieldLabel(k);
-        subHead.title = k;
-        wrap.appendChild(subHead);
-        wrap.appendChild(renderGenericStatsValue(v, k, depth + 1));
-      }
-      return wrap;
-    }
-
-    const pre = document.createElement('pre');
-    pre.className = 'stats-pre';
-    pre.textContent = JSON.stringify(val, null, 2);
-    return pre;
   }
 
   /* -------------------- Settings Page (Only API-returned fields) -------------------- */
 
   const SETTINGS_SECTIONS = [
     {
-      title: 'Giao diện & Chung',
+      title: tr('Giao diện & Chung', 'General'),
       fields: [
         {
           key: 'language',
           type: 'select',
-          label: 'Ngôn ngữ (desktop)',
-          desc: 'Ngôn ngữ hiển thị của ứng dụng desktop',
+          label: tr('Ngôn ngữ (desktop)', 'Language (desktop)'),
+          desc: tr('Ngôn ngữ hiển thị của ứng dụng desktop', 'Desktop app language'),
           options: [
-            { value: 'auto', label: 'Tự động (Windows)' },
+            { value: 'auto', label: tr('Tự động (Windows)', 'Automatic (Windows)') },
             { value: 'en', label: 'English' },
             { value: 'vi', label: 'Tiếng Việt' },
           ],
@@ -2846,150 +3192,150 @@
         {
           key: 'theme',
           type: 'select',
-          label: 'Giao diện (desktop)',
-          desc: 'Chế độ sáng/tối trên ứng dụng desktop',
+          label: tr('Giao diện (desktop)', 'Theme (desktop)'),
+          desc: tr('Chế độ sáng/tối trên ứng dụng desktop', 'Desktop appearance'),
           options: [
-            { value: 'System', label: 'Theo hệ thống' },
-            { value: 'Light', label: 'Sáng' },
-            { value: 'Dark', label: 'Tối' },
+            { value: 'System', label: tr('Theo hệ thống', 'System') },
+            { value: 'Light', label: tr('Sáng', 'Light') },
+            { value: 'Dark', label: tr('Tối', 'Dark') },
           ],
         },
         {
           key: 'privacy',
           type: 'bool',
-          label: 'Chế độ riêng tư',
-          desc: 'Ẩn tên tài khoản và thông tin nhận diện',
+          label: tr('Chế độ riêng tư', 'Privacy mode'),
+          desc: tr('Ẩn tên tài khoản và thông tin nhận diện', 'Hide account names and identifying details'),
         },
         {
           key: 'compact',
           type: 'bool',
-          label: 'Giao diện thu gọn',
-          desc: 'Giảm khoảng cách các phần tử trên desktop',
+          label: tr('Giao diện thu gọn', 'Compact layout'),
+          desc: tr('Giảm khoảng cách các phần tử trên desktop', 'Reduce spacing on the desktop'),
         },
       ],
     },
     {
-      title: 'Kiểm tra quota & Cảnh báo',
+      title: tr('Kiểm tra quota & Cảnh báo', 'Quota checks & alerts'),
       fields: [
         {
           key: 'auto_check_quota',
           type: 'bool',
-          label: 'Tự động kiểm tra quota',
-          desc: 'Chạy kiểm tra định kỳ ở chế độ nền',
+          label: tr('Tự động kiểm tra quota', 'Automatic quota checks'),
+          desc: tr('Chạy kiểm tra định kỳ ở chế độ nền', 'Run periodic background checks'),
         },
         {
           key: 'quota_interval_minutes',
           type: 'select-number',
-          label: 'Chu kỳ kiểm tra quota',
-          desc: 'Khoảng thời gian giữa các lần kiểm tra',
+          label: tr('Chu kỳ kiểm tra quota', 'Check interval'),
+          desc: tr('Khoảng thời gian giữa các lần kiểm tra', 'Time between checks'),
           options: [
-            { value: 5, label: '5 phút' },
-            { value: 15, label: '15 phút' },
-            { value: 30, label: '30 phút' },
-            { value: 60, label: '60 phút' },
+            { value: 5, label: tr('5 phút', '5 min') },
+            { value: 15, label: tr('15 phút', '15 min') },
+            { value: 30, label: tr('30 phút', '30 min') },
+            { value: 60, label: tr('60 phút', '60 min') },
           ],
         },
         {
           key: 'quota_check_scope',
           type: 'select',
-          label: 'Phạm vi kiểm tra quota',
-          desc: 'Áp dụng khi kiểm tra tự động hoặc kiểm tra tất cả',
+          label: tr('Phạm vi kiểm tra quota', 'Check scope'),
+          desc: tr('Áp dụng khi kiểm tra tự động hoặc kiểm tra tất cả', 'Used for automatic and bulk checks'),
           options: [
-            { value: 'active_only', label: 'Chỉ tài khoản đang dùng' },
-            { value: 'all_oauth', label: 'Tất cả tài khoản OAuth' },
+            { value: 'active_only', label: tr('Chỉ tài khoản đang dùng', 'Active accounts only') },
+            { value: 'all_o_auth', label: tr('Tất cả tài khoản OAuth', 'All OAuth accounts') },
           ],
         },
         {
           key: 'low_quota_alert_enabled',
           type: 'bool',
-          label: 'Cảnh báo quota thấp',
-          desc: 'Thông báo khi hạn mức xuống dưới ngưỡng',
+          label: tr('Cảnh báo quota thấp', 'Low quota alert'),
+          desc: tr('Thông báo khi hạn mức xuống dưới ngưỡng', 'Notify when remaining quota is low'),
         },
         {
           key: 'low_quota_threshold_percent',
           type: 'number',
           min: 1,
           max: 95,
-          label: 'Ngưỡng cảnh báo quota thấp (%)',
-          desc: 'Giá trị hợp lệ từ 1 đến 95',
+          label: tr('Ngưỡng cảnh báo quota thấp (%)', 'Low quota threshold (%)'),
+          desc: tr('Giá trị hợp lệ từ 1 đến 95', 'Enter a value between 1 and 95'),
         },
       ],
     },
     {
-      title: 'Chuyển tài khoản',
+      title: tr('Chuyển tài khoản', 'Account switching'),
       fields: [
         {
           key: 'switch_policy',
           type: 'select',
-          label: 'Chính sách khi có tiến trình đang chạy',
-          desc: 'Cách xử lý tiến trình CLI khi đổi tài khoản',
+          label: tr('Chính sách khi có tiến trình đang chạy', 'Running processes'),
+          desc: tr('Cách xử lý tiến trình CLI khi đổi tài khoản', 'How to handle active CLI processes'),
           options: [
-            { value: 'ask', label: 'Hỏi trước khi chuyển' },
-            { value: 'close', label: 'Đóng tiến trình đang chạy' },
-            { value: 'now', label: 'Luôn chuyển ngay' },
+            { value: 'ask', label: tr('Hỏi trước khi chuyển', 'Ask first') },
+            { value: 'close', label: tr('Đóng tiến trình đang chạy', 'Close running processes') },
+            { value: 'now', label: tr('Luôn chuyển ngay', 'Always switch immediately') },
           ],
         },
       ],
     },
     {
-      title: 'Thông báo phiên',
+      title: tr('Thông báo phiên', 'Session alerts'),
       fields: [
         {
           key: 'session_notifications_enabled',
           type: 'bool',
-          label: 'Bật thông báo phiên',
-          desc: 'Thông báo trên desktop khi phiên thay đổi trạng thái',
+          label: tr('Bật thông báo phiên', 'Enable session alerts'),
+          desc: tr('Thông báo trên desktop khi phiên thay đổi trạng thái', 'Notify on desktop when session status changes'),
         },
       ],
       nestedKey: 'session_alerts',
       nestedFields: [
-        { key: 'background_only', type: 'bool', label: 'Chỉ báo khi chạy nền', desc: 'Không báo khi cửa sổ đang được mở' },
-        { key: 'hide_titles', type: 'bool', label: 'Ẩn tiêu đề phiên', desc: 'Che tiêu đề hội thoại trong thông báo' },
-        { key: 'completed', type: 'bool', label: 'Báo khi hoàn thành', desc: 'Thông báo khi phiên kết thúc' },
-        { key: 'stalled', type: 'bool', label: 'Báo khi nghi treo', desc: 'Thông báo khi phiên không có hoạt động mới' },
-        { key: 'errors', type: 'bool', label: 'Báo khi có lỗi', desc: 'Thông báo khi phiên ghi nhận lỗi' },
-        { key: 'waiting', type: 'bool', label: 'Báo khi chờ phản hồi', desc: 'Thông báo khi cần cấp quyền hoặc nhập liệu' },
-        { key: 'min_minutes', type: 'number', min: 0, max: 65535, label: 'Độ dài tối thiểu báo hoàn thành (phút)', desc: '0 = báo mọi phiên' },
-        { key: 'quiet_start', type: 'number', min: 0, max: 23, label: 'Giờ yên lặng bắt đầu (0–23)', desc: 'Giờ địa phương' },
-        { key: 'quiet_end', type: 'number', min: 0, max: 23, label: 'Giờ yên lặng kết thúc (0–23)', desc: 'Trùng giờ bắt đầu = tắt' },
+        { key: 'background_only', type: 'bool', label: tr('Chỉ báo khi chạy nền', 'Background only'), desc: tr('Không báo khi cửa sổ đang được mở', 'Suppress while desktop has focus') },
+        { key: 'hide_titles', type: 'bool', label: tr('Ẩn tiêu đề phiên', 'Hide titles'), desc: tr('Che tiêu đề hội thoại trong thông báo', 'Hide conversation names in notifications') },
+        { key: 'completed', type: 'bool', label: tr('Báo khi hoàn thành', 'On completion'), desc: tr('Thông báo khi phiên kết thúc', 'Notify when a session finishes') },
+        { key: 'stalled', type: 'bool', label: tr('Báo khi nghi treo', 'On possible stall'), desc: tr('Thông báo khi phiên không có hoạt động mới', 'Notify when sessions have no new activity') },
+        { key: 'errors', type: 'bool', label: tr('Báo khi có lỗi', 'On error'), desc: tr('Thông báo khi phiên ghi nhận lỗi', 'Notify when a session reports an error') },
+        { key: 'waiting', type: 'bool', label: tr('Báo khi chờ phản hồi', 'Awaiting response'), desc: tr('Thông báo khi cần cấp quyền hoặc nhập liệu', 'Notify when approval or input is needed') },
+        { key: 'min_minutes', type: 'number', min: 0, max: 65535, label: tr('Độ dài tối thiểu báo hoàn thành (phút)', 'Minimum session length (minutes)'), desc: tr('0 = báo mọi phiên', '0 = all sessions') },
+        { key: 'quiet_start', type: 'number', min: 0, max: 23, label: tr('Giờ yên lặng bắt đầu (0–23)', 'Quiet hours start (0–23)'), desc: tr('Giờ địa phương', 'Local time') },
+        { key: 'quiet_end', type: 'number', min: 0, max: 23, label: tr('Giờ yên lặng kết thúc (0–23)', 'Quiet hours end (0–23)'), desc: tr('Trùng giờ bắt đầu = tắt', 'Same as start = off') },
       ],
     },
     {
-      title: 'Điều khiển từ xa',
+      title: tr('Điều khiển từ xa', 'Remote access'),
       nestedKey: 'remote',
       nestedFields: [
         {
           key: 'claude_permission_mode',
           type: 'select',
-          label: 'Quyền Claude Code',
-          desc: 'Chế độ permission mặc định khi chạy từ xa',
+          label: tr('Quyền Claude Code', 'Claude Code permissions'),
+          desc: tr('Chế độ permission mặc định khi chạy từ xa', 'Default remote permission mode'),
           options: [
-            { value: 'default', label: 'Mặc định (default)' },
-            { value: 'acceptEdits', label: 'Chấp nhận sửa tệp (acceptEdits)' },
-            { value: 'plan', label: 'Lập kế hoạch (plan)' },
-            { value: 'bypassPermissions', label: 'Bỏ qua quyền (bypassPermissions)' },
+            { value: 'default', label: tr('Mặc định (default)', 'Default') },
+            { value: 'acceptEdits', label: tr('Chấp nhận sửa tệp (acceptEdits)', 'Accept edits') },
+            { value: 'plan', label: tr('Lập kế hoạch (plan)', 'Plan') },
+            { value: 'bypassPermissions', label: tr('Bỏ qua quyền (bypassPermissions)', 'Bypass permissions') },
           ],
         },
         {
           key: 'codex_sandbox',
           type: 'select',
           label: 'Codex sandbox',
-          desc: 'Mức giới hạn sandbox của Codex khi chạy từ xa',
+          desc: tr('Mức giới hạn sandbox của Codex khi chạy từ xa', 'Codex sandbox level for remote runs'),
           options: [
-            { value: 'read-only', label: 'Chỉ đọc (read-only)' },
-            { value: 'workspace-write', label: 'Ghi trong workspace (workspace-write)' },
-            { value: 'danger-full-access', label: 'Toàn quyền (danger-full-access)' },
+            { value: 'read-only', label: tr('Chỉ đọc (read-only)', 'Read only') },
+            { value: 'workspace-write', label: tr('Ghi trong workspace (workspace-write)', 'Write to workspace') },
+            { value: 'danger-full-access', label: tr('Toàn quyền (danger-full-access)', 'Full access') },
           ],
         },
         {
           key: 'agy_mode',
           type: 'select',
-          label: 'Chế độ Antigravity',
-          desc: 'Chế độ thực thi của Antigravity khi chạy từ xa',
+          label: tr('Chế độ Antigravity', 'Antigravity mode'),
+          desc: tr('Chế độ thực thi của Antigravity khi chạy từ xa', 'Default remote execution mode'),
           options: [
-            { value: 'accept-edits', label: 'Chấp nhận sửa tệp (accept-edits)' },
-            { value: 'auto', label: 'Tự động (auto)' },
-            { value: 'plan', label: 'Lập kế hoạch (plan)' },
+            { value: 'accept-edits', label: tr('Chấp nhận sửa tệp (accept-edits)', 'Accept edits') },
+            { value: 'auto', label: tr('Tự động (auto)', 'Automatic') },
+            { value: 'plan', label: tr('Lập kế hoạch (plan)', 'Plan') },
           ],
         },
       ],
@@ -3005,34 +3351,36 @@
   }
 
   async function fetchSettings(silent) {
-    if (state.authExpired) return;
+    if (state.authExpired || state.settingsSaving) return;
+    const draft = JSON.stringify(state.settingsDraft);
     try {
       const res = await apiFetch('/api/settings');
       const data = await readJsonSafe(res);
+      if (state.settingsSaving || JSON.stringify(state.settingsDraft) !== draft) return;
       if (res.status === 503) {
-        setStatusPill('Đang khởi động', 'err');
+        setStatusPill(tr('Đang khởi động', 'Starting'), 'err');
         if (!silent) {
-          showPageBanner(dom.settingsBanner, 'Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'warning');
+          showPageBanner(dom.settingsBanner, tr('Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'Desktop is starting or data is unavailable (503).'), 'warning');
         }
         return;
       }
       if (!res.ok || !isPlainObject(data)) {
-        setStatusPill('Lỗi tải', 'err');
+        setStatusPill(tr('Lỗi tải', 'Load failed'), 'err');
         if (!silent) {
-          showPageBanner(dom.settingsBanner, (data && data.error) || ('Không tải được cài đặt (' + res.status + ').'));
+          showPageBanner(dom.settingsBanner, (data && data.error) || (tr('Không tải được cài đặt (', 'Cannot load settings (') + res.status + ').'));
         }
         return;
       }
       state.settings = deepClone(data);
       state.settingsDraft = deepClone(data);
       state.settingsDirty = false;
-      setStatusPill('Trực tuyến', 'ok');
+      setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
       if (!silent) showPageBanner(dom.settingsBanner, '');
       renderSettings();
     } catch (err) {
       if (err && err.status === 401) return;
-      setStatusPill('Mất kết nối', 'err');
-      if (!silent) showPageBanner(dom.settingsBanner, 'Không thể kết nối tới máy chủ.');
+      setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
+      if (!silent) showPageBanner(dom.settingsBanner, tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
     }
   }
 
@@ -3070,8 +3418,10 @@
     dom.btnSettingsSave.disabled = disableSave;
     dom.btnSettingsSubmit.disabled = disableSave;
     dom.btnSettingsReset.disabled = !state.settingsDirty || state.settingsSaving;
-    dom.btnSettingsSave.textContent = state.settingsSaving ? 'Đang lưu…' : 'Lưu thay đổi';
-    dom.btnSettingsSubmit.textContent = state.settingsSaving ? 'Đang lưu…' : 'Lưu thay đổi';
+    dom.btnSettingsRefresh.disabled = state.settingsSaving;
+    dom.settingsSections.inert = state.settingsSaving;
+    dom.btnSettingsSave.textContent = state.settingsSaving ? tr('Đang lưu…', 'Saving…') : tr('Lưu thay đổi', 'Save changes');
+    dom.btnSettingsSubmit.textContent = state.settingsSaving ? tr('Đang lưu…', 'Saving…') : tr('Lưu thay đổi', 'Save changes');
   }
 
   function createSettingControlRow(spec, targetObj, key) {
@@ -3172,7 +3522,7 @@
       dom.settingsActions.hidden = true;
       const empty = document.createElement('div');
       empty.className = 'list-empty';
-      empty.textContent = 'Đang tải cài đặt…';
+      empty.textContent = tr('Đang tải cài đặt…', 'Loading settings…');
       dom.settingsSections.appendChild(empty);
       syncSettingsActionButtons();
       return;
@@ -3234,7 +3584,7 @@
       card.className = 'settings-section';
       const h2 = document.createElement('h2');
       h2.className = 'settings-section-title';
-      h2.textContent = 'Trường khác từ API';
+      h2.textContent = tr('Trường khác từ API', 'Other API fields');
       const list = document.createElement('div');
       list.className = 'settings-rows';
       for (let i = 0; i < extraKeys.length; i += 1) {
@@ -3252,22 +3602,22 @@
 
   function validateSettingsPatch(patch) {
     if (hasOwn(patch, 'quota_interval_minutes') && ![5, 15, 30, 60].includes(patch.quota_interval_minutes)) {
-      return 'Chu kỳ kiểm tra quota phải là 5, 15, 30 hoặc 60 phút.';
+      return tr('Chu kỳ kiểm tra quota phải là 5, 15, 30 hoặc 60 phút.', 'Select a quota check interval of 5, 15, 30 or 60 minutes.');
     }
     if (hasOwn(patch, 'low_quota_threshold_percent')) {
       const v = patch.low_quota_threshold_percent;
       if (!Number.isInteger(v) || v < 1 || v > 95) {
-        return 'Ngưỡng cảnh báo quota thấp phải là số nguyên từ 1 đến 95.';
+        return tr('Ngưỡng cảnh báo quota thấp phải là số nguyên từ 1 đến 95.', 'Enter an integer between 1 and 95 for the quota threshold.');
       }
     }
     if (isPlainObject(patch.session_alerts)) {
       const sa = patch.session_alerts;
       if (hasOwn(sa, 'min_minutes') && (!Number.isInteger(sa.min_minutes) || sa.min_minutes < 0 || sa.min_minutes > 65535)) {
-        return 'Độ dài tối thiểu báo hoàn thành phải là số nguyên >= 0.';
+        return tr('Độ dài tối thiểu báo hoàn thành phải là số nguyên >= 0.', 'Minimum session length must be a non-negative integer.');
       }
       for (const hk of ['quiet_start', 'quiet_end']) {
         if (hasOwn(sa, hk) && (!Number.isInteger(sa[hk]) || sa[hk] < 0 || sa[hk] > 23)) {
-          return 'Giờ yên lặng phải là số nguyên từ 0 đến 23.';
+          return tr('Giờ yên lặng phải là số nguyên từ 0 đến 23.', 'Quiet hours must be integers from 0 to 23.');
         }
       }
     }
@@ -3285,6 +3635,9 @@
       return;
     }
 
+    if ((patch.remote?.claude_permission_mode === 'bypassPermissions' || patch.remote?.codex_sandbox === 'danger-full-access')
+        && !window.confirm(tr('Chế độ này cho phép AI chạy lệnh với ít hạn chế hơn trên máy tính. Bạn có muốn tiếp tục?', 'This lets AI run commands with fewer restrictions on your computer. Continue?'))) return;
+
     state.settingsSaving = true;
     syncSettingsActionButtons();
     showPageBanner(dom.settingsBanner, '');
@@ -3298,14 +3651,12 @@
       const data = await readJsonSafe(res);
 
       if (res.status === 503) {
-        showPageBanner(dom.settingsBanner, 'Desktop không phản hồi kịp thời (503). Đang tải lại cài đặt hiện tại…', 'warning');
-        state.settingsSaving = false;
-        await fetchSettings(true);
+        showPageBanner(dom.settingsBanner, tr('Desktop chưa xác nhận lưu (503). Bản nháp vẫn được giữ. Tải lại để kiểm tra cài đặt trên máy tính.', 'Desktop has not confirmed the save (503). Your draft is preserved. Reload to verify settings.'), 'warning');
         return;
       }
 
       if (!res.ok) {
-        showPageBanner(dom.settingsBanner, (data && data.error) || ('Lưu cài đặt thất bại (' + res.status + ').'));
+        showPageBanner(dom.settingsBanner, (data && data.error) || (tr('Lưu cài đặt thất bại (', 'Save failed (') + res.status + ').'));
         return;
       }
 
@@ -3317,10 +3668,10 @@
       }
       state.settingsDirty = false;
       renderSettings();
-      showPageBanner(dom.settingsBanner, 'Đã lưu cài đặt.', 'success');
+      showPageBanner(dom.settingsBanner, tr('Đã lưu cài đặt.', 'Settings saved.'), 'success');
     } catch (err) {
       if (err && err.status === 401) return;
-      showPageBanner(dom.settingsBanner, 'Không thể kết nối tới máy chủ để lưu cài đặt.');
+      showPageBanner(dom.settingsBanner, tr('Không thể kết nối tới máy chủ để lưu cài đặt.', 'Cannot reach server to save settings.'));
     } finally {
       state.settingsSaving = false;
       syncSettingsActionButtons();
@@ -3350,6 +3701,7 @@
         : '#' + target;
       if (window.location.hash !== desiredHash) {
         window.location.hash = desiredHash;
+        return; // hashchange loads the target page.
       }
     }
 
@@ -3360,7 +3712,7 @@
     } else if (target === 'sessions') {
       fetchSessions(state.sessionsLoadedOnce);
     } else if (target === 'stats') {
-      fetchStats(state.statsLoadedOnce);
+      fetchStats(false);
     } else if (target === 'settings') {
       if (!state.settingsDirty) {
         fetchSettings(Boolean(state.settings));
@@ -3394,6 +3746,13 @@
 
   function applyHashRoute() {
     const hash = window.location.hash || '';
+    const run = /^#run\/([0-9a-f-]{36})$/i.exec(hash);
+    if (run) {
+      switchPage('sessions', { skipHash: true });
+      watchNewSessionRun(run[1]);
+      return;
+    }
+    if (!dom.viewNew.hidden && hash !== '#new') closeNewSessionModal();
     if (hash === '#new') {
       switchPage('sessions', { skipHash: true });
       openNewSessionModal();
@@ -3403,9 +3762,12 @@
       const rest = hash.slice('#session/'.length);
       const slashIdx = rest.indexOf('/');
       if (slashIdx > 0) {
-        const tool = normTool(decodeURIComponent(rest.slice(0, slashIdx)));
-        const scopedId = decodeURIComponent(rest.slice(slashIdx + 1));
-        if (tool && scopedId) {
+        let tool, scopedId;
+        try {
+          tool = normTool(decodeURIComponent(rest.slice(0, slashIdx)));
+          scopedId = decodeURIComponent(rest.slice(slashIdx + 1));
+        } catch { /* Invalid deep link; fall back to overview. */ }
+        if (PROVIDER_ORDER.includes(tool) && scopedId) {
           switchPage('sessions', { skipHash: true });
           openSession({ tool, scopedId });
           return;
@@ -3485,7 +3847,13 @@
     dom.btnStatsRefresh.addEventListener('click', () => fetchStats(false));
 
     // Settings actions
-    dom.btnSettingsRefresh.addEventListener('click', () => fetchSettings(false));
+    dom.btnSettingsRefresh.addEventListener('click', () => {
+      if (!state.settingsDirty || window.confirm(tr('Bỏ các thay đổi chưa lưu và tải lại cài đặt?', 'Discard unsaved changes and reload settings?'))) fetchSettings(false);
+    });
+    document.querySelector('#logout').addEventListener('submit', (event) => {
+      if (state.settingsDirty && !window.confirm(tr('Bỏ các thay đổi chưa lưu và đăng xuất?', 'Discard unsaved changes and sign out?'))) event.preventDefault();
+      else clearDrafts();
+    });
     dom.btnSettingsSave.addEventListener('click', () => saveSettings());
     dom.settingsForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -3499,6 +3867,8 @@
       renderSettings();
     });
 
+    setupSessionList();
+
     // Filter chips (Sessions)
     document.querySelectorAll('[data-filter-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -3506,35 +3876,31 @@
         document.querySelectorAll('[data-filter-tool]').forEach((b) => {
           b.classList.toggle('active', b === btn);
         });
-        fetchSessions(false);
+        refreshFirstPage();
       });
     });
 
-    document.querySelectorAll('[data-filter-status]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.filters.status = btn.getAttribute('data-filter-status') || '';
-        document.querySelectorAll('[data-filter-status]').forEach((b) => {
-          b.classList.toggle('active', b === btn);
-        });
-        fetchSessions(false);
-      });
+    $('session-status').addEventListener('change', event => {
+      state.filters.status = event.target.value;
+      refreshFirstPage();
     });
 
     // Search (Sessions)
     dom.searchInput.addEventListener('input', () => {
-      const val = dom.searchInput.value;
+      const val = dom.searchInput.value.trim();
       dom.btnClearSearch.hidden = !val;
       state.filters.q = val;
       renderSessionList();
       clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = setTimeout(() => fetchSessions(true), 250);
+      searchDebounceTimer = setTimeout(refreshFirstPage, 250);
     });
 
     dom.btnClearSearch.addEventListener('click', () => {
+      clearTimeout(searchDebounceTimer);
       dom.searchInput.value = '';
       dom.btnClearSearch.hidden = true;
       state.filters.q = '';
-      fetchSessions(false);
+      refreshFirstPage();
       dom.searchInput.focus();
     });
 
@@ -3591,7 +3957,11 @@
       if (!cwd) { dom.newCwd.reportValidity(); return; }
       openTerminal(event.currentTarget, { tool: state.newTool, cwd }, dom.newPrompt.value.trim(), setNewError);
     });
-    dom.promptInput.addEventListener('input', () => autoResizeTextarea(dom.promptInput));
+    dom.newPrompt.addEventListener('input', () => saveDraft(null, dom.newPrompt.value));
+    dom.promptInput.addEventListener('input', () => {
+      autoResizeTextarea(dom.promptInput);
+      if (state.selectedKey) saveDraft(state.selectedKey, dom.promptInput.value);
+    });
     dom.promptInput.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -3603,11 +3973,14 @@
       e.preventDefault();
       const text = dom.promptInput.value;
       if (!text.trim()) return;
+      if (localCommand(false, text.trim())) return;
       if (text.trim() === '/new') {
         const tool = state.selectedKey && state.selectedKey.tool;
         const option = dom.newToolGroup.querySelector('[data-tool="' + tool + '"]');
         if (option) option.click();
         if (state.selectedSession && state.selectedSession.project_dir) dom.newCwd.value = state.selectedSession.project_dir;
+        dom.promptInput.value = '';
+        if (state.selectedKey) saveDraft(state.selectedKey, '');
         dom.newPrompt.value = '';
         openNewSessionModal();
         return;
@@ -3646,6 +4019,7 @@
     dom.newToolGroup.querySelectorAll('.tool-option').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.newTool = btn.getAttribute('data-tool') || 'claude';
+        buildComposer(true);
         dom.newToolGroup.querySelectorAll('.tool-option').forEach((b) => {
           const active = b === btn;
           b.classList.toggle('active', active);
@@ -3690,6 +4064,7 @@
   }
 
   function init() {
+    window.RemoteUI.setup(apiFetch, state, fetchStats);
     bindEvents();
     fetchStatus();
     applyHashRoute();

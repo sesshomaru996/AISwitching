@@ -4,17 +4,19 @@ use crate::sessions::SessionSummary;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::SessionControl;
+use super::{auth, SessionControl};
 
 pub struct RemoteServer {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     pub address: SocketAddr,
+    pub pairing: Arc<Mutex<Option<auth::Pairing>>>,
     terminal_link: Arc<Mutex<Option<TerminalLink>>>,
 }
 
 struct TerminalLink {
     id: Uuid,
+    authenticated: bool,
     created: Instant,
     session: SessionSummary,
     draft: String,
@@ -27,32 +29,34 @@ impl RemoteServer {
         let address = server.server_addr().to_ip().ok_or("not an IP socket")?;
         let stop = Arc::new(AtomicBool::new(false));
         let failures = Arc::new(Mutex::new(super::auth::Failures::default()));
+        let pairing = Arc::new(Mutex::new(None));
         let terminal_link = Arc::new(Mutex::new(None));
         let mut threads = Vec::new();
         for _ in 0..4 {
             let (server, stop, control, failures, token) = (server.clone(), stop.clone(), control.clone(), failures.clone(), token.clone());
             let link = terminal_link.clone();
+            let pairing = pairing.clone();
             threads.push(thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(200)) {
-                        handle(request, &token, &control, &failures, stop.clone(), &link);
+                        handle(request, &token, &control, &failures, stop.clone(), &link, &pairing);
                     }
                 }
             }));
         }
-        Ok(Self { stop, threads, address, terminal_link })
+        Ok(Self { stop, threads, address, terminal_link, pairing })
     }
 
-    pub fn terminal_url(&self, token: &str, session: &SessionSummary, draft: &str) -> String {
+    pub fn terminal_url(&self, session: &SessionSummary, draft: &str) -> String {
         let id = Uuid::new_v4();
         *self.terminal_link.lock().unwrap() = Some(TerminalLink {
-            id, created: Instant::now(), session: session.clone(), draft: draft.into(),
+            id, authenticated: false, created: Instant::now(), session: session.clone(), draft: draft.into(),
         });
         let mut addr = self.address;
         if addr.ip().is_unspecified() {
             addr.set_ip(if addr.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
         }
-        format!("http://{addr}/terminal?token={token}#ticket={id}")
+        format!("http://{addr}/login?terminal#ticket={id}")
     }
 }
 impl Drop for RemoteServer {
@@ -90,39 +94,89 @@ fn respond(request: Request, status: u16, content_type: &str, body: String, extr
     for (name, value) in extra { response.add_header(Header::from_bytes(*name, *value).unwrap()); }
     let _ = request.respond(response);
 }
-fn handle(mut request: Request, token: &str, control: &SessionControl, failures: &Mutex<super::auth::Failures>, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>) {
+fn same_origin(request: &Request) -> bool {
+    if header(request, "Sec-Fetch-Site").is_some_and(|site| matches!(site.as_str(), "cross-site" | "same-site")) {
+        return false;
+    }
+    // Non-browser API clients may omit Origin.
+    let Some(origin) = header(request, "Origin") else { return true; };
+    let Some(host) = header(request, "Host") else { return false; };
+    origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
+        .is_some_and(|authority| authority.eq_ignore_ascii_case(&host))
+}
+
+fn handle(mut request: Request, token: &str, control: &SessionControl, failures: &Mutex<auth::Failures>, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>, pairing: &Mutex<Option<auth::Pairing>>) {
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let method = request.method().clone();
-    let login_token = if method == Method::Post && path == "/login" {
+    if method != Method::Get && !same_origin(&request) {
+        respond(request, 403, "text/plain", "Cross-origin request blocked".into(), &[]);
+        return;
+    }
+    if method == Method::Post && path == "/logout" {
+        respond(request, 303, "text/plain", String::new(), &[
+            ("Set-Cookie", "aisw_token=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/"),
+            ("Location", "/login"),
+        ]);
+        return;
+    }
+    let terminal = path == "/terminal" || (path == "/login" && query == "terminal");
+    let mut pair_login = false;
+    let login = if method == Method::Post && path == "/login" {
         let mut body = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 4096), &mut body);
-        param(&body, "token").and_then(decode)
+        if std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 4097), &mut body)
+            .is_err() || body.len() > 4096 {
+            respond(request, 400, "text/plain", "Invalid login request".into(), &[]);
+            return;
+        }
+        let field = |name| param(&body, name).and_then(decode);
+        if let Some(code) = field("pair") {
+            pair_login = true;
+            Some(auth::Pairing::redeem(&mut pairing.lock().unwrap(), code.trim(), Instant::now()))
+        } else if let Some(ticket) = field("ticket").and_then(|id| Uuid::parse_str(&id).ok()) {
+            Some(terminal && terminal_link.lock().unwrap().as_mut().is_some_and(|link| {
+                if link.authenticated || link.id != ticket || link.created.elapsed() >= Duration::from_secs(120) { return false; }
+                link.authenticated = true;
+                true
+            }))
+        } else {
+            Some(field("token").is_some_and(|candidate| auth::constant_time_eq(candidate.trim(), token)))
+        }
     } else if method == Method::Get && matches!(path, "/" | "/terminal") {
-        param(query, "token").and_then(decode)
+        param(query, "token").and_then(decode).map(|candidate| auth::constant_time_eq(candidate.trim(), token))
     } else { None };
-    if let Some(candidate) = login_token {
-        if super::auth::constant_time_eq(&candidate, token) {
-            let cookie = format!("aisw_token={token}; HttpOnly; SameSite=Strict; Max-Age=2592000; Path=/");
-            let target = if path == "/terminal" { path } else { "/" };
+    if let Some(valid) = login {
+        if valid {
+            let session = auth::browser_session(token, chrono::Utc::now().timestamp());
+            let cookie = format!("aisw_token={session}; HttpOnly; SameSite=Strict; Max-Age={}; Path=/", auth::LOGIN_SECONDS);
+            let target = if terminal { "/terminal" } else { "/" };
             respond(request, 303, "text/plain", String::new(), &[("Set-Cookie", &cookie), ("Location", target), ("Referrer-Policy", "no-referrer")]);
             return;
         }
-        reject(request, failures);
+        throttle_failure(&request, failures);
+        login_page(request, terminal, true, pair_login);
         return;
     }
     if method == Method::Get && path == "/login" {
-        respond(request, 200, "text/html; charset=utf-8", "<form method=post><input name=token type=password required><button>Login</button></form>".into(), &[]);
+        login_page(request, terminal, false, false);
         return;
     }
-    if path.starts_with("/api/") {
+    if path.starts_with("/api/") || (method == Method::Get && matches!(path, "/" | "/terminal")) {
         let authorization = header(&request, "Authorization");
         let cookie = header(&request, "Cookie");
         let candidate = super::auth::token_from_headers(authorization.as_deref(), cookie.as_deref());
-        if !candidate.is_some_and(|candidate| super::auth::constant_time_eq(candidate, token)) {
-            reject(request, failures);
+        if !candidate.is_some_and(|candidate| auth::authorized(candidate, token, chrono::Utc::now().timestamp())) {
+            if path.starts_with("/api/") {
+                throttle_failure(&request, failures);
+                respond(request, 401, "text/plain", "Unauthorized".into(), &[]);
+            } else {
+                let target = if terminal { "/login?terminal" } else { "/login" };
+                respond(request, 303, "text/plain", String::new(), &[("Location", target)]);
+            }
             return;
         }
+    }
+    if path.starts_with("/api/") {
         control.last_request.store(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(), Ordering::Relaxed);
         if path == "/api/pty" || path.starts_with("/api/pty/") {
             pty_api(request, path, control, stop, terminal_link);
@@ -138,15 +192,20 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 return;
             }
         }
-        if method == Method::Get && ["/api/overview", "/api/profiles", "/api/settings", "/api/stats"].contains(&path) {
-            let snapshot = control.desktop.snapshot.read().unwrap();
+        if method == Method::Get && ["/api/activity", "/api/overview", "/api/profiles", "/api/settings", "/api/stats"].contains(&path) {
             let key = path.trim_start_matches("/api/");
-            if let Some(value) = snapshot.get(key) { json(request, 200, value.clone()); }
+            let value = control.desktop.snapshot.read().unwrap().get(key).cloned();
+            if let Some(mut value) = value {
+                if key == "activity" { control.registry.overlay_activity(&mut value, &control.approvals()); }
+                json(request, 200, value);
+            }
             else { json(request, 503, serde_json::json!({"error":"desktop state unavailable"})); }
             return;
         }
         let command = if method == Method::Post && path == "/api/quota/check" {
             Some(super::desktop::Command::Quota(read_json(&mut request)))
+        } else if method == Method::Post && path == "/api/stats/report" {
+            Some(super::desktop::Command::Report(read_json(&mut request)))
         } else if method == Method::Put && path == "/api/settings" {
             Some(super::desktop::Command::Settings(read_json(&mut request)))
         } else if method == Method::Post && path.starts_with("/api/profiles/") && path.ends_with("/switch") {
@@ -175,16 +234,21 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 "cdn_error": t("terminal.cdn_error"), "missing": t("terminal.missing"), "list": t("terminal.list"),
                 "title": t("terminal.title"), "type": t("terminal.type"), "connecting": t("terminal.connecting"),
             });
-            json(request, 200, json!({"version": env!("CARGO_PKG_VERSION"), "providers": providers, "active_profiles": *control.status.read().unwrap(), "terminal": terminal}));
+            let private = control.desktop.snapshot.read().unwrap()["settings"]["privacy"] == true;
+            let profiles = if private { json!({}) } else { control.status.read().unwrap().clone() };
+            json(request, 200, json!({"version": env!("CARGO_PKG_VERSION"), "providers": providers, "capabilities": control.capabilities(), "active_profiles": profiles, "terminal": terminal}));
             return;
         }
         if method == Method::Post && path == "/api/sessions/new" {
-            let body = read_json(&mut request);
+            let body = match prompt_body(&mut request) {
+                Ok(body) => body,
+                Err(code) => { json(request, code, json!({"error":"invalid or oversized prompt"})); return; }
+            };
             let tool = body.get("tool").and_then(|v| v.as_str()).and_then(parse_tool);
             let cwd = body.get("cwd").and_then(|v| v.as_str());
             let prompt = body.get("text").and_then(|v| v.as_str());
             if let (Some(tool), Some(cwd), Some(prompt)) = (tool, cwd, prompt) {
-                match control.submit_new(tool, None, std::path::Path::new(cwd), prompt, &control.settings.read().unwrap()) {
+                match control.submit_new_with_options(tool, None, std::path::Path::new(cwd), prompt, &control.settings.read().unwrap(), &body) {
                     Ok(id) => json(request, 200, serde_json::json!({"run_id": id})),
                     Err(error) if error == super::runner::PTY_COMMAND => json(request, 409, json!({"code":"terminal_required", "error":crate::i18n::t("desktop.slash")})),
                     Err(error) => json(request, 409, serde_json::json!({"error": error})),
@@ -192,12 +256,35 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             } else { json(request, 400, serde_json::json!({"error":"invalid request"})); }
             return;
         }
+        if path == "/api/runs" && method == Method::Get {
+            json(request, 200, control.registry.pending());
+            return;
+        }
         if path.starts_with("/api/runs/") {
             let suffix = path.trim_start_matches("/api/runs/");
             let (id, action) = suffix.split_once('/').unwrap_or((suffix, ""));
             if let Ok(id) = uuid::Uuid::parse_str(id) {
                 if method == Method::Get && action.is_empty() {
-                    if let Some(run) = control.get_run(id) { json(request, 200, run_json(&run)); return; }
+                    if let Some(run) = control.get_run(id) {
+                        let mut data = run_json(&run);
+                        if run.session_id.is_none() && let Some(turn) = control.registry.lookup(id) {
+                            data["prompt"] = turn["prompt"].clone();
+                        }
+                        data["saved"] = json!(control.registry.synced());
+                        json(request, 200, data);
+                    } else if let Some(data) = control.registry.lookup(id) {
+                        json(request, 200, data);
+                    } else { json(request, 404, json!({"error":"run not found"})); }
+                    return;
+                } else if method == Method::Post && matches!(action, "approve" | "steer") {
+                    let body = read_json(&mut request);
+                    let result = if action == "approve" { control.respond(id, &body) }
+                        else { control.steer(id, body["text"].as_str().unwrap_or("")) };
+                    match result {
+                        Ok(()) => json(request, 200, json!({"accepted":true})),
+                        Err(error) => json(request, 409, json!({"error":error})),
+                    }
+                    return;
                 } else if method == Method::Post && action == "cancel" {
                     let status = if control.cancel(id) { 200 } else { 409 };
                     json(request, status, serde_json::json!({"cancelled": status == 200})); return;
@@ -207,10 +294,13 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         if method == Method::Post && path.starts_with("/api/sessions/") && path.ends_with("/prompt") {
             let key = path.trim_start_matches("/api/sessions/").trim_end_matches("/prompt");
             let summary = find_session(control, key);
-            let body = read_json(&mut request);
+            let body = match prompt_body(&mut request) {
+                Ok(body) => body,
+                Err(code) => { json(request, code, json!({"error":"invalid or oversized prompt"})); return; }
+            };
             if let (Some(summary), Some(prompt)) = (summary, body.get("text").and_then(|v| v.as_str())) {
                 let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                match control.submit(&summary, prompt, force, &control.settings.read().unwrap()) {
+                match control.submit_with_options(&summary, prompt, force, &control.settings.read().unwrap(), &body) {
                     Ok(id) => json(request, 200, serde_json::json!({"run_id": id})),
                     Err(error) if error == super::runner::PTY_COMMAND => json(request, 409, json!({"code":"terminal_required", "reason":crate::i18n::t("desktop.slash")})),
                     Err(error) if error == super::runner::PTY_SESSION => json(request, 409, json!({"code":"terminal_active", "reason":crate::i18n::t("terminal.in_use")})),
@@ -237,52 +327,58 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         }
         if method == Method::Get && path.starts_with("/api/sessions/") && path.ends_with("/transcript") {
             let key = path.trim_start_matches("/api/sessions/").trim_end_matches("/transcript");
-            if let Some((tool, encoded_id)) = key.split_once('/') {
-                let id = decode(encoded_id);
-                let summary = control.sessions.read().unwrap().iter().find(|s| {
-                    s.tool.slug() == tool && id.as_deref() == Some(s.scoped_id().as_ref())
-                }).cloned();
-                if let Some(summary) = summary {
-                    match crate::sessions::load_session_events(&summary) {
-                        Ok((events, truncated)) => {
-                            use sha2::{Digest, Sha256};
-                            let blocks = super::transcript::blocks(&events);
-                            let bytes = serde_json::to_vec(&blocks).unwrap();
-                            let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
-                            if header(&request, "If-None-Match").as_deref() == Some(&etag) {
-                                respond(request, 304, "application/json", String::new(), &[("ETag", &etag)]);
-                            } else {
-                                let body = serde_json::json!({"blocks": blocks, "truncated": truncated, "etag": etag}).to_string();
-                                respond(request, 200, "application/json", body, &[("ETag", &etag)]);
-                            }
-                            return;
-                        }
-                        Err(_) => {
-                            respond(request, 500, "text/plain", "Transcript unavailable".into(), &[]);
-                            return;
+            if let Some(summary) = find_session(control, key) {
+                match transcript(control, &summary) {
+                    Ok((blocks, truncated, syncing, etag)) => {
+                        if header(&request, "If-None-Match").as_deref() == Some(&etag) {
+                            respond(request, 304, "application/json", String::new(), &[("ETag", &etag)]);
+                        } else {
+                            let body = json!({"blocks":blocks,"truncated":truncated,"syncing":syncing,"etag":etag,"saved":control.registry.synced()});
+                            respond(request, 200, "application/json", body.to_string(), &[("ETag", &etag)]);
                         }
                     }
+                    Err(_) => json(request, 500, json!({"error":"Transcript unavailable"})),
                 }
+                return;
             }
         }
         if method == Method::Get && path == "/api/sessions" {
-            let sessions = control.sessions.read().unwrap();
-            let runs = control.list_runs();
+            let sessions = control.sessions.read().unwrap().clone();
+            let pending = control.registry.missing(&sessions);
+            let private = control.desktop.snapshot.read().unwrap()["settings"]["privacy"] == true;
             let terminals = control.terminals();
             let processes = crate::sessions::process::scan_processes();
             let filter = |name| param(query, name).and_then(decode).unwrap_or_default().to_lowercase();
             let tool = filter("tool"); let status = filter("status"); let q = filter("q");
             let limit = param(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).min(200);
-            let data: Vec<_> = sessions.iter().filter(|s| (tool.is_empty() || s.tool.slug() == tool) && (status.is_empty() || status == "recent" || format!("{:?}", s.status).to_lowercase() == status) && (q.is_empty() || format!("{} {}", s.title, s.project_dir.as_deref().unwrap_or("")).to_lowercase().contains(&q))).take(limit).map(|s| {
-                let owned = runs.iter().find(|r| r.tool == s.tool && r.instance == s.instance && r.session_id.as_deref() == Some(s.id.as_str()) && matches!(r.status, super::runner::RunStatus::Running | super::runner::RunStatus::Queued));
+            let recent = chrono::Utc::now() - chrono::Duration::hours(24);
+            let offset = param(query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let project = param(query, "project").and_then(decode).unwrap_or_default();
+            let ids = param(query, "ids").and_then(decode).unwrap_or_default();
+            let pinned: std::collections::HashSet<_> = ids.split(',').filter(|v| !v.is_empty()).collect();
+            let data: Vec<_> = pending.iter().chain(sessions.iter()).filter(|s| {
+                (tool.is_empty() || s.tool.slug() == tool)
+                    && (project.is_empty() || s.project_dir.as_deref() == Some(&project))
+                    && (pinned.is_empty() || pinned.contains(super::runner::session_key(s.tool, s.instance, &s.id).as_str()))
+                    && match status.as_str() {
+                        "" => true,
+                        "recent" => s.status == crate::sessions::SessionStatus::Running
+                            || s.last_activity.is_some_and(|time| time >= recent),
+                        _ => format!("{:?}", s.status).to_lowercase() == status,
+                    }
+                    && (q.is_empty() || format!("{} {} {} {} {} {}", s.title, s.project_dir.as_deref().unwrap_or(""),
+                        s.model.as_deref().unwrap_or(""), if private { "" } else { s.account_label.as_deref().unwrap_or("") }, s.id, s.scoped_id())
+                        .to_lowercase().contains(q.trim()))
+            }).skip(offset).take(limit).map(|s| {
+                let owned = control.session_run(s).filter(|r| matches!(r.status, super::runner::RunStatus::Running | super::runner::RunStatus::Queued));
                 let pty = terminals.iter().find(|pty| pty.holds(s, &super::runner::session_key(s.tool, s.instance, &s.id)));
                 let external = owned.is_none() && pty.is_none() && (s.status == crate::sessions::SessionStatus::Running || (s.status == crate::sessions::SessionStatus::Idle && s.pid.map_or_else(|| processes.has_tool(s.tool), |pid| processes.processes.iter().any(|p| p.pid == pid))));
                 let missing_dir = !s.project_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_dir());
                 serde_json::json!({
                 "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": s.title,
                 "project_dir": s.project_dir, "status": s.status, "last_activity": s.last_activity,
-                "model": s.model, "account_label": s.account_label, "tokens": {"total": s.tokens.effective_total()},
-                "owned_run": owned.map(run_json),
+                "model": s.model, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
+                "owned_run": owned.as_ref().map(run_json), "syncing":s.log_path.is_none() && s.partial_only,
                 "pty_id": pty.map(|pty| pty.id),
                 "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some("Session is running in another terminal") } else if missing_dir { Some("Session directory is unavailable") } else { None }
             }) }).collect();
@@ -291,15 +387,30 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         }
     }
     if method == Method::Get {
+        if matches!(path, "/icon-192.png" | "/icon-512.png") {
+            let icon: &[u8] = if path == "/icon-192.png" { include_bytes!("web/icon-192.png") }
+                else { include_bytes!("web/icon-512.png") };
+            let _ = request.respond(Response::from_data(icon).with_header(Header::from_bytes("Content-Type", "image/png").unwrap()));
+            return;
+        }
         let asset = match path {
             "/" => Some(("text/html; charset=utf-8", include_str!("web/index.html"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_str!("web/app.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_str!("web/app.css"))),
+            "/chat.css" => Some(("text/css; charset=utf-8", include_str!("web/chat.css"))),
+            "/xterm.js" => Some(("text/javascript; charset=utf-8", include_str!("web/xterm.js"))),
+            "/xterm.css" => Some(("text/css; charset=utf-8", include_str!("web/xterm.css"))),
+            "/xterm.LICENSE" => Some(("text/plain; charset=utf-8", include_str!("web/xterm.LICENSE"))),
+            "/dashboard.css" => Some(("text/css; charset=utf-8", include_str!("web/dashboard.css"))),
+            "/dashboard.js" => Some(("text/javascript; charset=utf-8", include_str!("web/dashboard.js"))),
+            "/sw.js" => Some(("text/javascript; charset=utf-8", include_str!("web/sw.js"))),
+            "/manifest.webmanifest" => Some(("application/manifest+json; charset=utf-8", include_str!("web/manifest.webmanifest"))),
+            "/icon.svg" => Some(("image/svg+xml; charset=utf-8", include_str!("web/icon.svg"))),
             "/terminal" => Some(("text/html; charset=utf-8", include_str!("web/terminal.html"))),
             "/terminal.js" => Some(("text/javascript; charset=utf-8", include_str!("web/terminal.js"))),
             _ => None,
         };
-        if let Some((mime, body)) = asset { respond(request, 200, mime, body.into(), &[("Referrer-Policy", "no-referrer")]); return; }
+        if let Some((mime, body)) = asset { respond(request, 200, mime, body.into(), &[("Referrer-Policy", "same-origin"), ("X-Frame-Options", "DENY")]); return; }
     }
     respond(request, 404, "text/plain", "Not found".into(), &[]);
 }
@@ -384,8 +495,7 @@ fn start_pty(control: &SessionControl, body: &Value, terminal_link: &Mutex<Optio
     let session = match body.get("resume_id") {
         Some(id) => {
             let id = id.as_str().ok_or((400, "invalid resume id".into()))?;
-            let session = control.sessions.read().unwrap().iter()
-                .find(|s| s.tool == tool && s.scoped_id() == id).cloned()
+            let session = lookup_session(control, tool, id)
                 .ok_or((404, "session not found".into()))?;
             Some(session)
         }
@@ -484,24 +594,23 @@ impl std::io::Read for EventStream {
             let n = std::io::Read::read(&mut self.pending, output)?;
             if n > 0 { return Ok(n); }
             if self.stop.load(Ordering::Relaxed) { return Ok(0); }
+            if !self.previous.is_empty() { thread::sleep(Duration::from_millis(if self.run.is_some() { 250 } else { 850 })); }
             let mut event = String::new();
             if let Some(id) = self.run {
-                if let Some(run) = self.control.get_run(id) { event = format!("data: {}\n\n", run_json(&run)); }
+                let Some(run) = self.control.get_run(id) else { return Ok(0); };
+                event = format!("data: {}\n\n", run_json(&run));
             } else if let Some(session) = &self.session {
-                if let Ok((events, _)) = crate::sessions::load_session_events(session) {
-                    use sha2::{Digest, Sha256};
-                    let blocks = super::transcript::blocks(&events);
-                    let tag = format!("\"{:x}\"", Sha256::digest(serde_json::to_vec(&blocks).unwrap()));
-                    event.push_str(&format!("event: transcript\ndata: {}\n\n", serde_json::json!({"etag":tag})));
+                let current = lookup_session(&self.control, session.tool, &session.scoped_id());
+                if let Ok((_, _, _, tag)) = transcript(&self.control, current.as_ref().unwrap_or(session)) {
+                    event.push_str(&format!("event: transcript\ndata: {}\n\n", json!({"etag":tag})));
                 }
-                if let Some(run) = self.control.list_runs().iter().find(|r| r.tool == session.tool && r.instance == session.instance && r.session_id.as_deref() == Some(session.id.as_str())) {
-                    event.push_str(&format!("event: run\ndata: {}\n\n", run_json(run)));
+                if let Some(run) = self.control.session_run(session) {
+                    event.push_str(&format!("event: run\ndata: {}\n\n", run_json(&run)));
                 }
             }
             if event == self.previous { event = ": keepalive\n\n".into(); } else { self.previous = event.clone(); }
             if event.is_empty() { event = ": keepalive\n\n".into(); }
             self.pending = std::io::Cursor::new(event.into_bytes());
-            thread::sleep(Duration::from_secs(1));
         }
     }
 }
@@ -514,32 +623,170 @@ fn parse_tool(tool: &str) -> Option<crate::providers::ProviderId> {
 }
 fn find_session(control: &SessionControl, key: &str) -> Option<SessionSummary> {
     let (tool, id) = key.split_once('/')?; let id = decode(id)?;
-    control.sessions.read().ok()?.iter().find(|s| s.tool.slug() == tool && s.scoped_id() == id).cloned()
+    lookup_session(control, parse_tool(tool)?, &id)
 }
-fn run_json(run: &super::runner::Run) -> serde_json::Value {
-    let state = match run.status { super::runner::RunStatus::Queued => "queued", super::runner::RunStatus::Running => "running", super::runner::RunStatus::Completed => "done", super::runner::RunStatus::Failed => "failed", super::runner::RunStatus::Cancelled => "cancelled" };
+fn lookup_session(control: &SessionControl, tool: crate::providers::ProviderId, id: &str) -> Option<SessionSummary> {
+    control.sessions.read().ok()?.iter().find(|s| s.tool == tool && s.scoped_id() == id).cloned()
+        .or_else(|| control.registry.summary(tool, id))
+}
+
+fn prompt_body(request: &mut Request) -> Result<Value, u16> {
+    use std::io::Read;
+    const LIMIT: usize = 12 * 1024 * 1024;
+    if request.body_length().is_some_and(|n| n > LIMIT) { return Err(413); }
+    let mut bytes = Vec::new();
+    request.as_reader().take((LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| 400u16)?;
+    if bytes.len() > LIMIT { return Err(413); }
+    serde_json::from_slice(&bytes).map_err(|_| 400)
+}
+
+fn transcript(control: &SessionControl, session: &SessionSummary) -> anyhow::Result<(Vec<super::transcript::Block>, bool, bool, String)> {
+    use sha2::{Digest, Sha256};
+    let events = crate::sessions::load_session_events(session);
+    let mut blocks = Vec::new();
+    let mut truncated = false;
+    if session.log_path.is_some() && let Ok((events, partial)) = &events && !events.is_empty() {
+        control.registry.indexed(session, events);
+        blocks = super::transcript::blocks(events);
+        truncated = *partial;
+    }
+    let mut syncing = false;
+    if blocks.is_empty() {
+        blocks = control.registry.fallback(session);
+        syncing = !blocks.is_empty();
+        if !syncing {
+            let (events, partial) = events?;
+            blocks = super::transcript::blocks(&events);
+            truncated = partial;
+        }
+    }
+    let etag = format!("\"{:x}\"", Sha256::digest(serde_json::to_vec(&(&blocks, truncated, syncing))?));
+    Ok((blocks, truncated, syncing, etag))
+}
+
+fn run_json(run: &super::runner::Run) -> Value {
     let scoped_id = run.session_id.as_ref().map(|id| match run.instance { Some(instance) => format!("@{instance}:{id}"), None => id.clone() });
-    serde_json::json!({"run_id":run.id, "tool":run.tool, "session_id":run.session_id, "scoped_id":scoped_id, "state":state, "error":run.reason, "output":run.output, "exit_code":run.exit_code})
+    json!({"run_id":run.id, "tool":run.tool, "session_id":run.session_id, "scoped_id":scoped_id,
+        "state":super::registry::state_name(run.status), "error":run.reason, "output":run.output, "exit_code":run.exit_code,
+        "model":run.model, "adapter":run.adapter, "approval":run.approval, "can_steer":run.can_steer, "usage":run.usage})
 }
-fn reject(request: Request, failures: &Mutex<super::auth::Failures>) {
+fn login_page(request: Request, terminal: bool, invalid: bool, pairing: bool) {
+    let body = include_str!("web/login.html")
+        .replace("{{action}}", if terminal { "/login?terminal" } else { "/login" })
+        .replace("{{pairing}}", if pairing { "true" } else { "false" })
+        .replace("{{visibility}}", if invalid { "" } else { "hidden" });
+    respond(request, if invalid { 401 } else { 200 }, "text/html; charset=utf-8", body,
+        &[("Referrer-Policy", "same-origin"), ("X-Frame-Options", "DENY")]);
+}
+fn throttle_failure(request: &Request, failures: &Mutex<super::auth::Failures>) {
     if let Some(ip) = request.remote_addr().map(|addr| addr.ip()) {
         let delay = failures.lock().unwrap().record(ip, Instant::now());
         if delay { thread::sleep(Duration::from_secs(1)); }
     }
-    respond(request, 401, "text/plain", "Unauthorized".into(), &[]);
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{Read, Write};
-    fn request(address: SocketAddr, data: &str) -> String {
+    pub(crate) fn request(address: SocketAddr, data: &str) -> String {
         let mut socket = std::net::TcpStream::connect(address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         socket.write_all(data.as_bytes()).unwrap();
         let mut result = String::new();
         socket.read_to_string(&mut result).unwrap();
         result
+    }
+
+    #[test]
+    fn remote_run_survives_restart_and_resolves_only_exact_native_session() {
+        use super::super::runner::{Run, RunStatus};
+        let root = crate::fsutil::TestDir::new();
+        let create = || Arc::new(SessionControl::new(crate::sessions::SessionScanPaths {
+            vault_root: root.0.clone(), codex_home: root.0.clone(), claude_config: root.0.clone(), gemini_dir: root.0.clone(),
+        }));
+        let old = create();
+        let instance = Uuid::new_v4();
+        let mut run = Run {
+            id: Uuid::new_v4(), tool: crate::providers::ProviderId::Codex, session_id: None, instance: Some(instance),
+            status: RunStatus::Running, reason: None, output: String::new(), exit_code: None, cwd: root.0.clone(),
+            model: None, adapter: "codex-app-server".into(), approval: None, can_steer: false, usage: None,
+        };
+        old.registry.begin(&run, "fixture question");
+        let interrupted = run.id;
+        run.id = Uuid::new_v4();
+        old.registry.begin(&run, "second question");
+        run.session_id = Some("native-123".into());
+        old.registry.record(&run);
+        let mut activity = json!({"sessions":[]});
+        old.registry.overlay_activity(&mut activity, &[run.id].into_iter().collect());
+        assert_eq!(activity["sessions"][0]["activity"],"Approval");
+        run.output = "fixture response".into();
+        run.status = RunStatus::Completed;
+        old.registry.record(&run);
+        assert!(old.registry.synced());
+        drop(old);
+        let encrypted = std::fs::read(root.0.join("remote-runs.dpapi")).unwrap();
+        assert!(!String::from_utf8_lossy(&encrypted).contains("fixture"));
+        let control = create();
+        let server = RemoteServer::start("127.0.0.1:0", "test-local".into(), control.clone()).unwrap();
+        let get = |path: &str| {
+            let response = request(server.address, &format!("GET /api/{path} HTTP/1.0\r\nAuthorization: Bearer test-local\r\n\r\n"));
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        assert_eq!(get("runs")["runs"][0]["run_id"], interrupted.to_string());
+        assert_eq!(get(&format!("runs/{interrupted}"))["state"], "interrupted");
+        let scoped = format!("@{instance}:native-123");
+        assert_eq!(get(&format!("runs/{}", run.id))["scoped_id"], scoped);
+        assert!(find_session(&control, "codex/native-123").is_none());
+        let path = format!("sessions/codex/%40{instance}%3Anative-123/transcript");
+        let body = get(&path);
+        assert_eq!(body["syncing"], true);
+        assert_eq!(body["blocks"][0]["text"], "second question");
+        assert_eq!(body["blocks"][1]["text"], "fixture response");
+        let list = get(&format!("sessions?ids=codex%3A%40{instance}%3Anative-123"));
+        assert_eq!(list[0]["scoped_id"], scoped);
+        assert_eq!(get("sessions?offset=1"), json!([]));
+        let mut native = control.registry.summary(run.tool, &scoped).unwrap();
+        native.title = "indexed".into();
+        native.partial_only = false;
+        native.last_activity = Some(chrono::Utc::now());
+        let log = root.0.join("rollout-fixture.jsonl");
+        let lines = [
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second question"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture response"}]}}),
+        ];
+        std::fs::write(&log, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+        native.log_path = Some(log);
+        *control.sessions.write().unwrap() = Arc::new(vec![native]);
+        let indexed = get(&path);
+        assert_eq!(indexed["syncing"], false);
+        assert_ne!(indexed["etag"], body["etag"]);
+        assert_eq!(get("sessions").as_array().unwrap().len(), 1);
+        assert_eq!(control.registry.lookup(run.id).unwrap()["output"], "");
+    }
+
+    #[test]
+    fn pairing_is_single_use_and_issues_a_browser_cookie_not_the_master_token() {
+        let temp = std::env::temp_dir();
+        let control = Arc::new(SessionControl::new(crate::sessions::SessionScanPaths {
+            vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp,
+        }));
+        let server = RemoteServer::start("127.0.0.1:0", "fixture-token".into(), control).unwrap();
+        let slot = auth::Pairing::new(&format!("http://{}/", server.address), Instant::now());
+        let body = format!("pair={}", slot.code);
+        *server.pairing.lock().unwrap() = Some(slot);
+        let login = |origin: &str| request(server.address, &format!(
+            "POST /login HTTP/1.0\r\nHost: {}\r\nOrigin: http://{origin}\r\nContent-Length: {}\r\n\r\n{body}",
+            server.address, body.len()));
+        assert!(login("other.invalid").starts_with("HTTP/1.0 403"));
+        let response = login(&server.address.to_string());
+        assert!(response.starts_with("HTTP/1.0 303") && !response.contains("fixture-token"));
+        let cookie = response.lines().find_map(|line| line.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
+        let page = request(server.address, &format!("GET / HTTP/1.0\r\nCookie: {cookie}\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.0 200"));
+        assert!(login(&server.address.to_string()).starts_with("HTTP/1.0 401"));
     }
 
     #[test]
@@ -568,8 +815,13 @@ mod tests {
         assert!(result.starts_with("HTTP/1.0 409") && result.contains("terminal_active"), "{result}");
         let result = post("/api/pty", json!({"tool":"codex", "resume_id":"pty-fixture"}));
         assert!(result.starts_with("HTTP/1.0 200") && result.contains(&terminal.id.to_string()), "{result}");
-        let link = server.terminal_url("fixture-token", &session, "/model");
+        let link = server.terminal_url(&session, "/model");
+        assert!(!link.contains("token="));
         let ticket = link.split_once("#ticket=").unwrap().1;
+        let ticket_login = format!("POST /login?terminal HTTP/1.0\r\nContent-Length: 43\r\n\r\nticket={ticket}");
+        let response = request(server.address, &ticket_login);
+        assert!(response.starts_with("HTTP/1.0 303") && response.contains("Location: /terminal\r\n"));
+        assert!(request(server.address, &ticket_login).starts_with("HTTP/1.0 401"));
         let login = request(server.address, "GET /terminal?token=fixture-token HTTP/1.0\r\n\r\n");
         assert!(login.starts_with("HTTP/1.0 303") && login.contains("Location: /terminal\r\n"), "{login}");
         let opened = post("/api/pty", json!({"ticket":ticket}));
@@ -622,12 +874,12 @@ mod tests {
             let body=response.split("\r\n\r\n").last().unwrap();
             assert!(!body.contains("fixture-secret-token") && !body.contains("credential") && !body.contains("snapshot"));
         }
-        for (method,path,body) in [("POST","/api/quota/check",r#"{"provider":"codex"}"#), ("POST","/api/profiles/00000000-0000-0000-0000-000000000001/switch",r#"{"force":true}"#), ("PUT","/api/settings",r#"{"theme":"Dark"}"#)] {
+        for (method,path,body) in [("POST","/api/stats/report",r#"{"span":"7d","group":"day"}"#), ("POST","/api/quota/check",r#"{"provider":"codex"}"#), ("POST","/api/profiles/00000000-0000-0000-0000-000000000001/switch",r#"{"force":true}"#), ("PUT","/api/settings",r#"{"theme":"Dark"}"#)] {
             let bridge=control.desktop.clone();
             let worker=std::thread::spawn(move || loop {
                 let commands=std::mem::take(&mut *bridge.commands.lock().unwrap());
                 if let Some((command,reply))=commands.into_iter().next() {
-                    let status=match command {Command::Quota(v) => {assert_eq!(v["provider"],"codex");202}, Command::Switch(_,v) => {assert_eq!(v["force"],true);409}, Command::Settings(v) => {assert_eq!(v["theme"],"Dark");200}};
+                    let status=match command {Command::Report(v) => {assert_eq!(v["span"],"7d");200}, Command::Quota(v) => {assert_eq!(v["provider"],"codex");202}, Command::Switch(_,v) => {assert_eq!(v["force"],true);409}, Command::Settings(v) => {assert_eq!(v["theme"],"Dark");200}};
                     reply.send((status,serde_json::json!({"ok":true}))).unwrap(); break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -644,7 +896,7 @@ mod tests {
         let fixture: SessionSummary = serde_json::from_value(serde_json::json!({
             "tool":"claude", "id":"fixture-session", "project_dir":std::env::temp_dir().to_string_lossy(), "started":null,
             "last_activity":null, "status":"Running", "account_label":null, "title":"fixture",
-            "model":null, "log_path":null, "file_size":0, "tokens":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":0}, "partial_only":false, "note":null
+            "model":"SampleModel", "log_path":null, "file_size":0, "tokens":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":0}, "partial_only":false, "note":null
         })).unwrap();
         *control.sessions.write().unwrap() = Arc::new(vec![fixture]);
         let server = RemoteServer::start("127.0.0.1:0", "fixture-token".into(), control).unwrap();
@@ -653,7 +905,7 @@ mod tests {
         let body = "token=fixture-token";
         let login = request(server.address, &format!("POST /login HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         assert!(login.starts_with("HTTP/1.0 303"), "{login}");
-        assert!(login.contains("aisw_token=fixture-token; HttpOnly; SameSite=Strict"));
+        assert!(login.contains("aisw_token=") && login.contains("HttpOnly; SameSite=Strict") && !login.contains("fixture-token"));
         let sessions = request(server.address, "GET /api/sessions HTTP/1.0\r\nCookie: aisw_token=fixture-token\r\n\r\n");
         assert!(sessions.starts_with("HTTP/1.0 200"), "{sessions}");
         assert!(sessions.contains("fixture-session"));
@@ -663,8 +915,20 @@ mod tests {
         assert!(!body.contains("fixture-token") && !body.contains("credential") && !body.contains("snapshot"));
         let bearer = request(server.address, "GET /api/sessions HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\n\r\n");
         assert!(bearer.starts_with("HTTP/1.0 200"));
+        let search = request(server.address, "GET /api/sessions?q=samplemodel HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\n\r\n");
+        assert!(search.contains("fixture-session"));
+        let recent = request(server.address, "GET /api/sessions?status=recent HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\n\r\n");
+        assert!(recent.contains("fixture-session"));
         let static_page = request(server.address, "GET / HTTP/1.0\r\n\r\n");
-        assert!(static_page.starts_with("HTTP/1.0 200") && static_page.contains("AISwitching"));
+        assert!(static_page.starts_with("HTTP/1.0 303") && static_page.contains("Location: /login\r\n"));
+        let form = request(server.address, "GET /login HTTP/1.0\r\n\r\n");
+        assert!(form.contains("/app.css") && form.contains("type=\"password\"") && form.contains("role=\"alert\" hidden") && !form.contains("{{"));
+        let bad = request(server.address, "POST /login HTTP/1.0\r\nContent-Length: 11\r\n\r\ntoken=wrong");
+        assert!(bad.starts_with("HTTP/1.0 401") && bad.contains("role=\"alert\" >") && !bad.contains("wrong"));
+        let terminal = request(server.address, "GET /terminal HTTP/1.0\r\n\r\n");
+        assert!(terminal.contains("Location: /login?terminal"));
+        let logout = request(server.address, "POST /logout HTTP/1.0\r\nContent-Length: 0\r\n\r\n");
+        assert!(logout.contains("Max-Age=0") && logout.contains("Location: /login"));
         let transcript = request(server.address, "GET /api/sessions/claude/fixture-session/transcript HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\n\r\n");
         assert!(transcript.starts_with("HTTP/1.0 200"), "{transcript}");
         let etag = transcript.lines().find_map(|line| line.strip_prefix("ETag: ").or_else(|| line.strip_prefix("Etag: "))).unwrap().trim();
