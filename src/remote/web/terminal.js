@@ -1,0 +1,196 @@
+'use strict';
+
+(async function () {
+  const status = document.querySelector('#terminal-status');
+  const close = document.querySelector('#terminal-close');
+  const view = document.querySelector('#terminal-view');
+  const keyboard = document.querySelector('#terminal-keys');
+  if (window.visualViewport) {
+    const fitViewport = () => document.body.style.setProperty('--terminal-height', window.visualViewport.height + 'px');
+    window.visualViewport.addEventListener('resize', fitViewport);
+    fitViewport();
+  }
+  const page = new URLSearchParams(location.hash.slice(1));
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  let labels = {};
+  let id = page.get('id');
+  let draft = '';
+  let ended = false;
+  let connected = false;
+  let input = '';
+  let timer = 0;
+  let sending = false;
+  const label = (key, fallback) => labels[key] || fallback;
+
+  async function api(path, method = 'GET', body) {
+    const res = await fetch(path, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (res.status === 401) {
+      location.replace('/login');
+      throw new Error('Login required');
+    }
+    const data = await res.json();
+    if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
+    return data;
+  }
+
+  try {
+    labels = (await api('/api/status')).terminal || {};
+    status.textContent = label('connecting', 'Connecting…');
+    document.title = label('title', 'Live terminal');
+    close.textContent = label('close', 'End terminal');
+    if (typeof Terminal !== 'function' || !document.querySelector('#xterm-css').sheet) {
+      throw new Error(label('cdn_error', 'Could not load xterm.js from the CDN.'));
+    }
+    if (uuid.test(page.get('ticket') || '')) {
+      const started = await api('/api/pty', 'POST', { ticket: page.get('ticket') });
+      id = started.pty_id;
+      draft = started.draft || '';
+      history.replaceState(null, '', '/terminal#id=' + id);
+    }
+    if (!uuid.test(id || '')) throw new Error(label('missing', 'Terminal not found or expired.'));
+    const draftKey = 'terminal-draft:' + id;
+    draft ||= sessionStorage.getItem(draftKey) || '';
+    sessionStorage.removeItem(draftKey);
+
+    const base = '/api/pty/' + id;
+    const fontFamily = 'Consolas, monospace';
+    const fontSize = 14;
+    const term = new Terminal({
+      cols: 120, rows: 32, cursorBlink: true, fontFamily, fontSize,
+      theme: { background: '#10141c', foreground: '#e6edf3' },
+    });
+    term.open(view);
+    close.disabled = false;
+
+    function queue(data) {
+      if (ended || !connected) return;
+      input += data;
+      if (!timer && !sending) timer = setTimeout(flush, 30);
+    }
+
+    async function flush() {
+      timer = 0;
+      if (ended || !input) return;
+      // Bound UTF-8 payloads and avoid slicing a surrogate pair between requests.
+      let size = Math.min(input.length, 16000);
+      if (size < input.length && /[\uD800-\uDBFF]/.test(input[size - 1])) size--;
+      const data = input.slice(0, size);
+      input = input.slice(size);
+      sending = true;
+      let delay = 30;
+      try {
+        await api(base + '/input', 'POST', { data });
+      } catch (error) {
+        if (error.status === 429) {
+          input = data + input;
+          delay = 120;
+        } else {
+          status.textContent = error.message;
+        }
+      } finally {
+        sending = false;
+        if (input && !ended) timer = setTimeout(flush, delay);
+      }
+    }
+
+    term.onData(queue);
+    const keys = { Escape: '\x1b', Tab: '\t', Interrupt: '\x03', Enter: '\r' };
+    const arrows = { ArrowLeft: 'D', ArrowUp: 'A', ArrowDown: 'B', ArrowRight: 'C' };
+    keyboard.addEventListener('pointerdown', (event) => {
+      if (term.element.contains(document.activeElement)) event.preventDefault();
+    });
+    keyboard.addEventListener('click', (event) => {
+      const key = event.target.closest('button')?.dataset.key;
+      if (!key) return;
+      const arrow = arrows[key];
+      queue(arrow ? '\x1b' + (term.modes.applicationCursorKeys ? 'O' : '[') + arrow : keys[key] || key);
+    });
+
+    // Match xterm's monospace cell measurements without another CDN dependency.
+    const measure = document.createElement('span');
+    measure.className = 'terminal-measure';
+    measure.style.fontFamily = fontFamily;
+    measure.style.fontSize = fontSize + 'px';
+    measure.textContent = 'W'.repeat(100);
+    view.append(measure);
+    const viewport = term.element.querySelector('.xterm-viewport');
+    let resizing = false;
+    let lastSize = '';
+    async function resize() {
+      if (resizing || !connected || ended) return;
+      const cell = measure.getBoundingClientRect();
+      const cols = Math.max(2, Math.min(1000, Math.floor(viewport.clientWidth / (cell.width / 100))));
+      const rows = Math.max(2, Math.min(1000, Math.floor(view.clientHeight / Math.ceil(cell.height))));
+      const size = cols + 'x' + rows;
+      if (size === lastSize) return;
+      resizing = true;
+      try {
+        await api(base + '/resize', 'POST', { cols, rows });
+        lastSize = size;
+        term.resize(cols, rows);
+      } catch (error) {
+        status.textContent = error.message;
+        return;
+      } finally {
+        resizing = false;
+      }
+      resize();
+    }
+    const observer = new ResizeObserver(resize);
+    observer.observe(view);
+
+    const stream = new EventSource(base + '/stream');
+    function finish(message) {
+      ended = true;
+      input = '';
+      clearTimeout(timer);
+      stream.close();
+      observer.disconnect();
+      close.disabled = true;
+      keyboard.querySelectorAll('button').forEach(button => { button.disabled = true; });
+      status.textContent = message;
+    }
+
+    stream.onopen = () => {
+      connected = true;
+      status.textContent = '';
+      lastSize = '';
+      resize();
+    };
+    stream.onmessage = (event) => {
+      const bytes = Uint8Array.from(atob(event.data), character => character.charCodeAt(0));
+      term.write(bytes);
+      if (draft) {
+        // Prefill only; control characters (including Enter) must never execute the draft.
+        const text = draft.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+        draft = '';
+        setTimeout(() => queue(text), 350);
+      }
+    };
+    stream.addEventListener('end', () => finish(label('ended', 'Terminal ended.')));
+    stream.onerror = () => {
+      connected = false;
+      status.textContent = label('disconnected', 'Disconnected. Reconnecting…');
+      if (stream.readyState === EventSource.CLOSED && !ended) {
+        finish(label('missing', 'Terminal not found or expired.'));
+      }
+    };
+    close.addEventListener('click', async () => {
+      close.disabled = true;
+      try {
+        await api(base, 'DELETE');
+        finish(label('ended', 'Terminal ended.'));
+      } catch (error) {
+        status.textContent = error.message;
+        if (!ended) close.disabled = false;
+      }
+    });
+    if (matchMedia('(pointer: fine)').matches) term.focus();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+})();

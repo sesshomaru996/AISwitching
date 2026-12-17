@@ -9,12 +9,7 @@ pub struct Invocation {
 
 pub fn build_args(tool: ProviderId, id: Option<&str>, text: &str, settings: &RemoteSettings) -> Result<Invocation, &'static str> {
     if text.contains('\0') { return Err("prompt contains NUL"); }
-    if let Some(id) = id {
-        // All three providers use the existing shared session ID character rules.
-        if sessions::resume_command(ProviderId::Claude, id).is_none() || id != id.trim() {
-            return Err("invalid session id");
-        }
-    }
+    if let Some(id) = id { validate_id(id)?; }
     let mut args: Vec<String> = Vec::new();
     let stdin = match tool {
         ProviderId::Claude => {
@@ -49,6 +44,14 @@ pub fn build_args(tool: ProviderId, id: Option<&str>, text: &str, settings: &Rem
         }
     };
     Ok(Invocation { args, stdin })
+}
+
+pub(super) fn validate_id(id: &str) -> Result<(), &'static str> {
+    // All three providers use the existing shared session ID character rules.
+    if sessions::resume_command(ProviderId::Claude, id).is_none() || id != id.trim() {
+        return Err("invalid session id");
+    }
+    Ok(())
 }
 
 pub fn validate_cwd(path: &Path, allowed_roots: &[String]) -> std::io::Result<PathBuf> {
@@ -96,7 +99,7 @@ mod tests {
         assert!(validate_cwd(path, &[path.join("nonexistent").to_string_lossy().into_owned()]).is_err());
     }
 }
-use std::{collections::{HashMap, HashSet, VecDeque}, io::{Read, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, process::{Command, Stdio}, sync::{Arc, Mutex, RwLock, atomic::{AtomicUsize, AtomicU64}}, thread, time::{Duration, Instant, SystemTime}};
+use std::{collections::{HashMap, HashSet, VecDeque}, io::{Read, Write}, os::windows::{io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle}, process::CommandExt}, process::{Command, Stdio}, sync::{Arc, Mutex, RwLock, atomic::{AtomicUsize, AtomicU64}}, thread, time::{Duration, Instant, SystemTime}};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -122,23 +125,55 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
     fn TerminateJobObject(job: *mut std::ffi::c_void, code: u32) -> i32;
 }
-struct Job(*mut std::ffi::c_void);
+pub(super) struct Job(OwnedHandle);
 impl Job {
-    fn new() -> std::io::Result<Self> {
+    pub(super) fn new() -> std::io::Result<Self> {
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() { return Err(std::io::Error::last_os_error()); }
-        let job = Self(handle);
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
         let mut limits = ExtendedLimits::default();
         limits.basic.flags = 0x2000;
         if unsafe { SetInformationJobObject(handle, 9, &limits as *const _ as _, std::mem::size_of_val(&limits) as u32) } == 0 { return Err(std::io::Error::last_os_error()); }
         Ok(job)
     }
-    fn assign(&self, child: &std::process::Child) -> std::io::Result<()> {
-        if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as _) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    pub(super) fn assign(&self, child: RawHandle) -> std::io::Result<()> {
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     }
-    fn kill(&self) { unsafe { TerminateJobObject(self.0, 1); } }
+    pub(super) fn kill(&self) { unsafe { TerminateJobObject(self.0.as_raw_handle(), 1); } }
 }
-impl Drop for Job { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+
+pub(super) fn resolve_cli(tool: ProviderId) -> Option<PathBuf> {
+    let search = crate::login::CliSearchEnv::from_system();
+    match tool {
+        ProviderId::Codex => crate::login::find_codex_cli(&search),
+        ProviderId::Claude => crate::login::find_claude_cli(&search),
+        ProviderId::Agy => search.path_dirs.iter().map(|d| d.join("agy.exe")).find(|p| p.is_absolute() && p.is_file()),
+    }
+}
+
+pub(super) fn is_shim(exe: &Path) -> bool {
+    exe.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("cmd") || x.eq_ignore_ascii_case("bat"))
+}
+
+pub(super) fn safe_shim(exe: &Path) -> bool {
+    exe.is_absolute() && !exe.to_string_lossy().contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n'])
+}
+
+pub(super) const SCOPED_ENV_REMOVE: &[&str] = &[
+    "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+pub(super) fn scoped_config(tool: ProviderId, paths: &sessions::SessionScanPaths, instance: Option<Uuid>) -> Result<Option<(&'static str, PathBuf)>, &'static str> {
+    let Some(instance) = instance else { return Ok(None) };
+    let key = match tool {
+        ProviderId::Codex => "CODEX_HOME",
+        ProviderId::Claude => "CLAUDE_CONFIG_DIR",
+        ProviderId::Agy => return Err("agy does not support scoped instances"),
+    };
+    Ok(Some((key, paths.vault_root.join("instances").join(instance.to_string()))))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,13 +192,22 @@ pub struct Run {
 struct Entry { run: Run, buffer: VecDeque<u8>, cancel: bool }
 struct Pending { id: Uuid, key: String, tool: ProviderId, instance: Option<Uuid>, cwd: PathBuf, invocation: Invocation, timeout: Duration, is_new: bool, #[cfg(test)] command: Option<(PathBuf, Vec<String>)> }
 #[derive(Default)]
-struct State { entries: HashMap<Uuid, Entry>, pending: VecDeque<Pending>, active: HashSet<String>, running: usize }
+struct State { entries: HashMap<Uuid, Entry>, pending: VecDeque<Pending>, active: HashSet<String>, running: usize, terminals: Vec<Arc<super::pty::Terminal>> }
 
-fn session_key(tool: ProviderId, instance: Option<Uuid>, id: &str) -> String {
+pub(super) fn session_key(tool: ProviderId, instance: Option<Uuid>, id: &str) -> String {
     match instance { Some(instance) => format!("{}:@{instance}:{id}", tool.slug()), None => format!("{}:{id}", tool.slug()) }
 }
 
 pub const EXTERNAL_SESSION: &str = "\u{111}ang ch\u{1ea1}y \u{1edf} terminal kh\u{e1}c";
+pub const PTY_SESSION: &str = "Session is open in a live terminal";
+pub const PTY_COMMAND: &str = "Slash command requires the terminal";
+
+fn external_session(session: &sessions::SessionSummary) -> bool {
+    session.status == sessions::SessionStatus::Running || (session.status == sessions::SessionStatus::Idle && {
+        let processes = sessions::process::scan_processes();
+        session.pid.map_or_else(|| processes.has_tool(session.tool), |pid| processes.processes.iter().any(|p| p.pid == pid))
+    })
+}
 
 /// Shared process manager. Construct one instance and share it between callers.
 #[derive(Clone)]
@@ -174,18 +218,79 @@ impl SessionControl {
         let cwd = session.project_dir.as_deref().ok_or("session has no project directory")?;
         let cwd = validate_cwd(Path::new(cwd), &[]).map_err(|e| format!("invalid session directory: {e}"))?;
         if session.instance.is_some() && session.tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
+        if self.requires_terminal(session.tool, session.instance, Some(&cwd), text) { return Err(PTY_COMMAND.into()); }
         let invocation = build_args(session.tool, Some(&session.id), text, settings).map_err(str::to_owned)?;
-        let key = format!("{}:{}", session.tool.slug(), session.scoped_id());
+        let key = session_key(session.tool, session.instance, &session.id);
         let mut state = self.state.lock().unwrap();
+        if state.terminals.iter().any(|pty| pty.holds(session, &key)) { return Err(PTY_SESSION.into()); }
         let owned = state.active.contains(&key) || state.pending.iter().any(|p| p.key == key);
-        if !force && !owned && (session.status == sessions::SessionStatus::Running || (session.status == sessions::SessionStatus::Idle && { let processes = sessions::process::scan_processes(); session.pid.map_or_else(|| processes.has_tool(session.tool), |pid| processes.processes.iter().any(|p| p.pid == pid)) })) {
+        if !force && !owned && external_session(session) {
             return Err(EXTERNAL_SESSION.into());
         }
         self.enqueue(&mut state, Pending { id: Uuid::new_v4(), key, tool: session.tool, instance: session.instance, cwd, invocation, timeout: Duration::from_secs(u64::from(settings.turn_timeout_minutes) * 60), is_new: false, #[cfg(test)] command: None }, Some(session.id.clone()))
     }
+    pub fn open_terminal(&self, tool: ProviderId, cwd: &Path, session: Option<&sessions::SessionSummary>) -> Result<Uuid, String> {
+        let roots = if session.is_some() { Vec::new() } else { self.settings.read().unwrap().allowed_roots.clone() };
+        let mut state = self.state.lock().unwrap();
+        if let Some(session) = session {
+            let key = session_key(tool, session.instance, &session.id);
+            if let Some(pty) = state.terminals.iter().find(|pty| pty.holds(session, &key)) {
+                return if pty.is_closing() { Err("Terminal is closing".into()) } else { Ok(pty.id) };
+            }
+            if state.active.contains(&key) || state.pending.iter().any(|p| p.key == key) {
+                return Err("Session has a running or queued headless turn".into());
+            }
+            if external_session(session) { return Err(EXTERNAL_SESSION.into()); }
+        }
+        state.terminals.retain(|pty| !pty.expired());
+        if state.terminals.iter().filter(|pty| pty.is_live()).count() >= MAX_RUNNING {
+            return Err("Too many live terminals".into());
+        }
+        let cwd = validate_cwd(cwd, &roots).map_err(|e| format!("invalid terminal directory: {e}"))?;
+        let terminal = super::pty::Terminal::launch(tool, cwd, session, &self.paths)?;
+        let id = terminal.id;
+        state.terminals.push(terminal);
+        Ok(id)
+    }
+
+    pub fn terminals(&self) -> Vec<Arc<super::pty::Terminal>> {
+        self.state.lock().unwrap().terminals.iter().filter(|pty| pty.is_live()).cloned().collect()
+    }
+
+    pub fn has_terminal(&self, session: &sessions::SessionSummary) -> bool {
+        let key = session_key(session.tool, session.instance, &session.id);
+        self.state.lock().unwrap().terminals.iter().any(|pty| pty.holds(session, &key))
+    }
+
+    pub fn terminal(&self, id: Uuid) -> Option<Arc<super::pty::Terminal>> {
+        self.state.lock().unwrap().terminals.iter().find(|pty| pty.id == id && !pty.expired()).cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_terminal(&self, session: &sessions::SessionSummary) -> Arc<super::pty::Terminal> {
+        let terminal = super::pty::Terminal::test_cmd(session);
+        self.state.lock().unwrap().terminals.push(terminal.clone());
+        terminal
+    }
+
+    pub fn requires_terminal(&self, tool: ProviderId, instance: Option<Uuid>, cwd: Option<&Path>, text: &str) -> bool {
+        let Some(slash) = text.trim_start().strip_prefix('/') else { return false; };
+        let Some(name) = slash.split_whitespace().next() else { return true; };
+        if tool != ProviderId::Claude || name == "new" || name.split(':').any(|part| {
+            part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) { return true; }
+        let command = name.replace(':', "/") + ".md";
+        let home = scoped_config(tool, &self.paths, instance).ok().flatten()
+            .map(|(_, path)| path).unwrap_or_else(|| self.paths.claude_config.clone());
+        let project = cwd.map(|dir| dir.join(".claude"));
+        !std::iter::once(home).chain(project).any(|root| {
+            root.join("commands").join(&command).is_file() || root.join("skills").join(name).join("SKILL.md").is_file()
+        })
+    }
     pub fn submit_new(&self, tool: ProviderId, instance: Option<Uuid>, cwd: &Path, text: &str, settings: &RemoteSettings) -> Result<Uuid, String> {
         let cwd = validate_cwd(cwd, &settings.allowed_roots).map_err(|e| format!("invalid directory: {e}"))?;
         if instance.is_some() && tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
+        if self.requires_terminal(tool, instance, Some(&cwd), text) { return Err(PTY_COMMAND.into()); }
         let invocation = build_args(tool, None, text, settings).map_err(str::to_owned)?;
         let id = Uuid::new_v4();
         let mut state = self.state.lock().unwrap();
@@ -245,33 +350,26 @@ impl SessionControl {
     fn run_process(&self, p: &Pending) -> Result<RunStatus, String> {
         let before = if p.is_new { self.scan_ids(p) } else { HashSet::new() };
         let started = SystemTime::now();
-        let search = crate::login::CliSearchEnv::from_system();
         #[cfg(test)]
         let fake = p.command.clone();
         #[cfg(not(test))]
         let fake: Option<(PathBuf, Vec<String>)> = None;
         let (exe, args) = if let Some(fake) = fake { fake } else {
-            let exe = match p.tool {
-                ProviderId::Codex => crate::login::find_codex_cli(&search),
-                ProviderId::Claude => crate::login::find_claude_cli(&search),
-                ProviderId::Agy => search.path_dirs.iter().map(|d| d.join("agy.exe")).find(|p| p.is_absolute() && p.is_file()),
-            }.ok_or("CLI executable not found")?;
+            let exe = resolve_cli(p.tool).ok_or("CLI executable not found")?;
             (exe, p.invocation.args.clone())
         };
-        let shim = exe.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("cmd") || x.eq_ignore_ascii_case("bat"));
-        let mut cmd = if shim {
-            if p.invocation.stdin.is_none() || exe.to_string_lossy().contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')']) { return Err("unsafe command shim".into()); }
+        let mut cmd = if is_shim(&exe) {
+            if p.invocation.stdin.is_none() || !safe_shim(&exe) { return Err("unsafe command shim".into()); }
             let mut cmd = Command::new("cmd.exe"); cmd.args(["/d", "/c"]).arg(&exe); cmd
         } else { Command::new(&exe) };
         cmd.args(args).current_dir(&p.cwd).creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(instance) = p.instance {
-            if p.tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
-            for key in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] { cmd.env_remove(key); }
-            cmd.env(if p.tool == ProviderId::Codex { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }, self.paths.vault_root.join("instances").join(instance.to_string()));
+        if let Some((key, path)) = scoped_config(p.tool, &self.paths, p.instance)? {
+            for key in SCOPED_ENV_REMOVE { cmd.env_remove(key); }
+            cmd.env(key, path);
         }
         let job = Job::new().map_err(|e| format!("job creation: {e}"))?;
         let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
-        if let Err(e) = job.assign(&child) { let _ = child.kill(); let _ = child.wait(); return Err(format!("job assignment: {e}")); }
+        if let Err(e) = job.assign(child.as_raw_handle()) { let _ = child.kill(); let _ = child.wait(); return Err(format!("job assignment: {e}")); }
         let mut readers = Vec::new();
         for mut pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
             let state = self.state.clone(); let id = p.id;

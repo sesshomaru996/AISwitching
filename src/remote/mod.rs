@@ -4,6 +4,7 @@ pub mod auth;
 
 pub mod api;
 pub mod desktop;
+pub mod pty;
 pub use runner::SessionControl;
 
 pub fn ipv4_addresses() -> Vec<std::net::Ipv4Addr> {

@@ -547,6 +547,10 @@
       const data = await readJsonSafe(res);
       if (data) {
         state.statusInfo = data;
+        $('btn-session-terminal').textContent = terminalLabel('open', 'Open terminal');
+        $('btn-new-terminal').textContent = terminalLabel('open', 'Open terminal');
+        $('btn-type-terminal').textContent = terminalLabel('type', 'Type in terminal');
+        $('live-terminals-title').textContent = terminalLabel('list', 'Live terminals');
         setStatusPill('Sẵn sàng', 'ok');
       }
     } catch (_err) {
@@ -579,6 +583,7 @@
       setStatusPill('Trực tuyến', 'ok');
       renderSessionList();
       syncSelectedSessionSummary();
+      refreshLiveTerminals();
     } catch (err) {
       if (err && err.status === 401) return;
       setStatusPill('Mất kết nối', 'err');
@@ -1253,13 +1258,64 @@
 
   /* -------------------- Composer, Send, 409 Force, Cancel -------------------- */
 
+  function terminalLabel(key, fallback) {
+    return state.statusInfo?.terminal?.[key] || fallback;
+  }
+
+  async function refreshLiveTerminals() {
+    try {
+      const res = await apiFetch('/api/pty');
+      if (!res.ok) return;
+      const terminals = await res.json();
+      $('live-terminals').hidden = terminals.length === 0;
+      $('live-terminal-links').replaceChildren(...terminals.map(({ pty_id, session }) => {
+        const link = document.createElement('a');
+        link.href = '/terminal#id=' + encodeURIComponent(pty_id);
+        link.textContent = toolLabel(session.tool) + ' · ' + (folderBasename(session.cwd) || session.cwd);
+        link.title = session.cwd;
+        return link;
+      }));
+    } catch (_err) {
+      // Terminal listing is independent of transcript refresh.
+    }
+  }
+
+  async function openTerminal(button, body, draft, onError) {
+    button.disabled = true;
+    try {
+      const res = await apiFetch('/api/pty', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.pty_id) throw new Error(data?.error || 'Could not open terminal');
+      if (draft) sessionStorage.setItem('terminal-draft:' + data.pty_id, draft);
+      location.assign('/terminal#id=' + encodeURIComponent(data.pty_id));
+    } catch (error) {
+      if (error?.status !== 401) onError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function openSessionTerminal(button, draft) {
+    const key = state.selectedKey;
+    if (!key) return;
+    openTerminal(button, { tool: key.tool, resume_id: key.scopedId }, draft,
+      error => handleRunUpdate({ state: 'failed', error }));
+  }
+
   function renderConflictBanner() {
-    if (!state.pendingConflict) {
+    const conflict = state.pendingConflict;
+    if (!conflict) {
       dom.conflictBanner.hidden = true;
       return;
     }
     dom.conflictBanner.hidden = false;
-    dom.conflictReason.textContent = state.pendingConflict.reason || 'Phiên đang chạy ở terminal khác.';
+    dom.conflictReason.textContent = conflict.reason || 'Phiên đang chạy ở terminal khác.';
+    dom.btnForceSend.hidden = !conflict.forceAllowed;
+    $('btn-type-terminal').hidden = !conflict.terminal;
   }
 
   function renderRunState() {
@@ -1323,7 +1379,10 @@
         const reason =
           (data && (data.reason || data.send_block_reason || data.error || data.message)) ||
           'Phiên đang chạy ở terminal khác.';
-        state.pendingConflict = { text, reason };
+        state.pendingConflict = {
+          text, reason, forceAllowed: data?.force_allowed === true,
+          terminal: ['terminal_required', 'terminal_active'].includes(data?.code),
+        };
         renderConflictBanner();
         return;
       }
@@ -3525,6 +3584,13 @@
     dom.btnScrollBottom.addEventListener('click', scrollTranscriptToBottom);
 
     // Composer
+    $('btn-session-terminal').addEventListener('click', (event) => openSessionTerminal(event.currentTarget, ''));
+    $('btn-type-terminal').addEventListener('click', (event) => openSessionTerminal(event.currentTarget, state.pendingConflict?.text));
+    $('btn-new-terminal').addEventListener('click', (event) => {
+      const cwd = dom.newCwd.value.trim();
+      if (!cwd) { dom.newCwd.reportValidity(); return; }
+      openTerminal(event.currentTarget, { tool: state.newTool, cwd }, dom.newPrompt.value.trim(), setNewError);
+    });
     dom.promptInput.addEventListener('input', () => autoResizeTextarea(dom.promptInput));
     dom.promptInput.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -3542,12 +3608,8 @@
         const option = dom.newToolGroup.querySelector('[data-tool="' + tool + '"]');
         if (option) option.click();
         if (state.selectedSession && state.selectedSession.project_dir) dom.newCwd.value = state.selectedSession.project_dir;
+        dom.newPrompt.value = '';
         openNewSessionModal();
-        return;
-      }
-      if (text.trimStart().startsWith('/') && state.selectedKey && state.selectedKey.tool !== 'claude') {
-        dom.runBanner.hidden = false;
-        dom.runBannerText.textContent = 'Lệnh này cần terminal; tính năng terminal sẽ được bổ sung sau.';
         return;
       }
       sendPrompt(text, false);

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="referrer" content="no-referrer">
+  <title>Live terminal</title>
+  <link rel="stylesheet" href="/app.css">
+  <link id="xterm-css" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css"
+        integrity="sha384-8Xk9wy/gzEDUKrXtrmCFa2bBuK3BpjpDuL/p0SeKQX19Khl/M+lHOgD/CyYf7efP" crossorigin="anonymous">
+  <script defer src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"
+          integrity="sha384-M169f14mRZOXm3hD/v2Ti0ThIT/RnAQagXA9nlE15yHAtrW19gdePJh/HaTzUOe/" crossorigin="anonymous"></script>
+  <script defer src="/terminal.js"></script>
+</head>
+<body class="terminal-page">
+  <header class="terminal-toolbar">
+    <a class="btn btn-ghost" href="/#sessions" aria-label="Sessions">← Sessions</a>
+    <span id="terminal-status" role="status">Connecting…</span>
+    <button id="terminal-close" type="button" class="btn btn-danger" disabled>End terminal</button>
+  </header>
+  <main id="terminal-view" aria-label="Live terminal"></main>
+  <nav id="terminal-keys" aria-label="Terminal keys">
+    <button data-key="Escape">Esc</button><button data-key="Tab">Tab</button>
+    <button data-key="Interrupt">Ctrl+C</button>
+    <button data-key="ArrowLeft" aria-label="Left">←</button><button data-key="ArrowUp" aria-label="Up">↑</button>
+    <button data-key="ArrowDown" aria-label="Down">↓</button><button data-key="ArrowRight" aria-label="Right">→</button>
+    <button data-key="Enter">Enter</button>
+    <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+  </nav>
+</body>
+</html>

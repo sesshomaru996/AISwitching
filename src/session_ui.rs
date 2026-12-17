@@ -1197,18 +1197,26 @@ impl App {
         }
         let runs: Vec<_> = self.session_control.list_runs().into_iter().filter(|r|
             r.tool == s.tool && r.instance == s.instance && r.session_id.as_deref() == Some(&s.id)).collect();
+        let terminal_active = self.session_control.has_terminal(s);
+        let server = self.remote_server.as_ref();
         ui.separator();
-        ui.add(egui::TextEdit::multiline(&mut ws.composer).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("desktop.prompt")));
+        if ui.add(egui::TextEdit::multiline(&mut ws.composer).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("desktop.prompt"))).changed() {
+            ws.send_confirm = false;
+        }
+        let text = ws.composer.trim();
+        let has_text = !text.is_empty();
+        let new = text == "/new";
+        let slash_terminal = !new && self.session_control.requires_terminal(s.tool, s.instance, s.project_dir.as_deref().map(Path::new), text);
+        if terminal_active || slash_terminal {
+            ui.label(t(if terminal_active { "terminal.in_use" } else { "desktop.slash" }));
+        }
         ui.horizontal_wrapped(|ui| {
             let queued = runs.iter().filter(|r| r.status == RunStatus::Queued).count();
             ui.label(format!("{}: {queued}", t("desktop.queued")));
             if runs.iter().any(|r| r.status == RunStatus::Running) { ui.strong(t("desktop.running")); }
-            if ui.add_enabled(!ws.composer.trim().is_empty(), egui::Button::new(t("desktop.send"))).clicked() {
-                let text = ws.composer.trim();
-                if text == "/new" {
+            if ui.add_enabled(has_text && (new || (!terminal_active && !slash_terminal)), egui::Button::new(t("desktop.send"))).clicked() {
+                if new {
                     ws.new_open = true; ws.new_tool = Some(s.tool); ws.new_dir = s.project_dir.clone().unwrap_or_default(); ws.new_prompt.clear(); ws.composer.clear();
-                } else if text.starts_with('/') && s.tool != ProviderId::Claude {
-                    ws.run_error = Some(t("desktop.slash").into());
                 } else {
                     let settings = self.core.lock().unwrap().settings.remote.clone();
                     match self.session_control.submit(s, &ws.composer, false, &settings) {
@@ -1218,11 +1226,23 @@ impl App {
                     }
                 }
             }
+            let prefill = (slash_terminal || terminal_active) && !new && !ws.composer.trim().is_empty();
+            if ui.button(t(if prefill { "terminal.type" } else { "terminal.live" })).clicked() {
+                match server {
+                    Some(server) => {
+                        let draft = if prefill { ws.composer.trim() } else { "" };
+                        let url = server.terminal_url(&self.core.lock().unwrap().settings.remote.token, s, draft);
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        ws.run_error = None;
+                    }
+                    None => ws.run_error = Some(t("terminal.enable_remote").into()),
+                }
+            }
             for run in runs.iter().filter(|r| matches!(r.status, RunStatus::Running | RunStatus::Queued)) {
                 if ui.button(format!("{} {}", t("desktop.stop"), &run.id.to_string()[..8])).clicked() { self.session_control.cancel(run.id); }
             }
         });
-        if ws.send_confirm {
+        if ws.send_confirm && !terminal_active && !slash_terminal {
             ui.horizontal_wrapped(|ui| {
                 ui.label(t("desktop.external"));
                 if ui.button(t("desktop.send_anyway")).clicked() {
@@ -1275,6 +1295,7 @@ impl App {
                 let settings = self.core.lock().unwrap().settings.remote.clone();
                 match self.session_control.submit_new(*tool, None, Path::new(&ws.new_dir), &ws.new_prompt, &settings) {
                     Ok(_) => { ws.new_open = false; ws.new_prompt.clear(); ws.run_error = None; let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow); }
+                    Err(e) if e == remote::runner::PTY_COMMAND => ws.run_error = Some(t("desktop.slash").into()),
                     Err(e) => ws.run_error = Some(e),
                 }
             }

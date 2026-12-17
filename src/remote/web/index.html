@@ -196,6 +196,10 @@
 
           <div id="pull-indicator" class="pull-indicator" hidden>Kéo xuống để làm mới…</div>
           <div id="list-banner" class="banner" hidden></div>
+          <details id="live-terminals" class="live-terminals" hidden>
+            <summary id="live-terminals-title">Terminal đang mở</summary>
+            <div id="live-terminal-links"></div>
+          </details>
 
           <div id="session-list" class="session-list" role="list">
             <div class="list-empty">Đang tải danh sách phiên…</div>
@@ -221,6 +225,7 @@
                 <h2 id="session-title" class="session-title">Phiên làm việc</h2>
                 <div id="session-meta" class="session-meta"></div>
               </div>
+              <button id="btn-session-terminal" type="button" class="btn btn-ghost btn-sm">Mở terminal</button>
               <div id="sse-status" class="sse-badge" title="Kết nối trực tiếp">Đang chờ</div>
             </header>
 
@@ -249,6 +254,7 @@
                   <span id="conflict-reason">Phiên đang chạy ở terminal khác.</span>
                 </div>
                 <div class="conflict-actions">
+                  <button id="btn-type-terminal" type="button" class="btn btn-primary btn-sm" hidden>Gõ trong terminal</button>
                   <button id="btn-force-send" type="button" class="btn btn-warning btn-sm">Gửi vẫn gửi</button>
                   <button id="btn-cancel-conflict" type="button" class="btn btn-ghost btn-sm">Hủy</button>
                 </div>
@@ -392,6 +398,7 @@
 
           <div class="modal-actions">
             <button id="btn-new-cancel" type="button" class="btn btn-ghost">Hủy</button>
+            <button id="btn-new-terminal" type="button" class="btn btn-ghost">Mở terminal</button>
             <button id="btn-new-start" type="submit" class="btn btn-primary">Bắt đầu</button>
           </div>
         </form>
