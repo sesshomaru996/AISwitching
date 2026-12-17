@@ -163,6 +163,8 @@ fn session_key(tool: ProviderId, instance: Option<Uuid>, id: &str) -> String {
     match instance { Some(instance) => format!("{}:@{instance}:{id}", tool.slug()), None => format!("{}:{id}", tool.slug()) }
 }
 
+pub const EXTERNAL_SESSION: &str = "\u{111}ang ch\u{1ea1}y \u{1edf} terminal kh\u{e1}c";
+
 /// Shared process manager. Construct one instance and share it between callers.
 #[derive(Clone)]
 pub struct SessionControl { pub desktop: Arc<super::desktop::Bridge>, state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths, pub sessions: Arc<RwLock<Arc<Vec<sessions::SessionSummary>>>>, pub settings: Arc<RwLock<RemoteSettings>>, pub status: Arc<RwLock<serde_json::Value>>, pub clients: Arc<AtomicUsize>, pub last_request: Arc<AtomicU64> }
@@ -177,7 +179,7 @@ impl SessionControl {
         let mut state = self.state.lock().unwrap();
         let owned = state.active.contains(&key) || state.pending.iter().any(|p| p.key == key);
         if !force && !owned && (session.status == sessions::SessionStatus::Running || (session.status == sessions::SessionStatus::Idle && { let processes = sessions::process::scan_processes(); session.pid.map_or_else(|| processes.has_tool(session.tool), |pid| processes.processes.iter().any(|p| p.pid == pid)) })) {
-            return Err("\u{111}ang ch\u{1ea1}y \u{1edf} terminal kh\u{e1}c".into());
+            return Err(EXTERNAL_SESSION.into());
         }
         self.enqueue(&mut state, Pending { id: Uuid::new_v4(), key, tool: session.tool, instance: session.instance, cwd, invocation, timeout: Duration::from_secs(u64::from(settings.turn_timeout_minutes) * 60), is_new: false, #[cfg(test)] command: None }, Some(session.id.clone()))
     }

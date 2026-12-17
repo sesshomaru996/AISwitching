@@ -14,13 +14,13 @@ pub enum Block {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ToolItem {
-    name: String,
-    input_preview: String,
-    input: String,
-    result: Option<String>,
-    result_preview: String,
-    is_error: bool,
-    truncated: bool,
+    pub name: String,
+    pub input_preview: String,
+    pub input: String,
+    pub result: Option<String>,
+    pub result_preview: String,
+    pub is_error: bool,
+    pub truncated: bool,
 }
 
 fn preview(text: &str) -> String {

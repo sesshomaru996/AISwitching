@@ -83,6 +83,16 @@ pub(super) struct Workspace {
     page: usize,
     previous: Option<Key>,
     reveal_selected: Option<Key>,
+    composer: String,
+    composer_key: Option<Key>,
+    send_confirm: bool,
+    run_error: Option<String>,
+    run_states: HashMap<Uuid, remote::runner::RunStatus>,
+    new_open: bool,
+    new_tool: Option<ProviderId>,
+    new_dir: String,
+    new_prompt: String,
+    folder_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
 }
 
 fn is_key(s: &SessionSummary, key: &Key) -> bool {
@@ -299,6 +309,10 @@ impl App {
         };
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("ui.session_title"));
+            if !private && ui.button(t("desktop.new")).clicked() {
+                self.session_workspace.new_open = true;
+                self.session_workspace.new_tool = None;
+            }
             ui.strong(tr!("ui.running_sessions", count = running));
             ui.label(tr!("ui.idle_sessions", count = idle));
             ui.label(tr!("ui.total_sessions", count = all.len()));
@@ -313,6 +327,7 @@ impl App {
             )
             .on_hover_text(t("sx.inferred"));
         });
+        if !private { self.session_runs(ui, ctx); }
         let ws = &mut self.session_workspace;
         if ws.notes.is_none() {
             ws.notes = Notes::load(&path).ok();
@@ -752,7 +767,10 @@ impl App {
                         ui.colored_label(ui.visuals().error_fg_color, tr!("ui.log_error", err = err));
                     }
                     if self.session_workspace.tab < 2 {
-                        self.session_conversation(ui, s, &events);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 150.).max(100.)))), |ui| {
+                            self.session_conversation(ui, s, &events);
+                        });
+                        self.session_composer(ui, s);
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt(("sx.info", s.key(), self.session_workspace.tab))
@@ -773,6 +791,7 @@ impl App {
         }
         if !private {
             self.export_preview(ctx);
+            self.new_session_dialog(ctx, &all);
         }
     }
 
@@ -1075,8 +1094,10 @@ impl App {
                             .is_some_and(|n| n.to_lowercase().contains(&query)))
             })
             .collect();
+        let filtered: Vec<_> = matching.iter().map(|(_, event)| (*event).clone()).collect();
+        let blocks = remote::transcript::blocks(&filtered);
         const PAGE: usize = 50;
-        let last_page = matching.len().saturating_sub(1) / PAGE;
+        let last_page = blocks.len().saturating_sub(1) / PAGE;
         ws.page = ws.page.min(last_page);
         if last_page > 0 {
             ui.horizontal_wrapped(|ui| {
@@ -1095,8 +1116,8 @@ impl App {
                 }
             });
         }
-        let end = matching.len().saturating_sub(ws.page * PAGE);
-        let page = &matching[end.saturating_sub(PAGE)..end];
+        let end = blocks.len().saturating_sub(ws.page * PAGE);
+        let page = &blocks[end.saturating_sub(PAGE)..end];
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("sx.read", s.key(), ws.tab, ws.page))
             .auto_shrink([false, false])
@@ -1113,35 +1134,153 @@ impl App {
                 ui.label(t("ui.no_events"));
                 return;
             }
-            let mut rest = page;
-            while let Some(&(idx, ev)) = rest.first() {
-                if ws.tab == 0 && !ws.errors_only && query.is_empty() && !is_message(ev) && !is_error(ev) {
-                    let count = rest
-                        .iter()
-                        .take_while(|(_, e)| !is_message(e) && !is_error(e))
-                        .count();
-                    let calls = rest[..count]
-                        .iter()
-                        .filter(|(_, e)| e.kind == EventKind::ToolCall)
-                        .count();
-                    egui::CollapsingHeader::new(format!(
-                        "{} · {count} · {}: {calls}",
-                        t("sx.steps"),
-                        t("stats.calls")
-                    ))
-                    .id_salt((s.tool, &s.id, idx))
-                    .show(ui, |ui| {
-                        for (_, e) in &rest[..count] {
-                            render_event(ui, e);
-                        }
-                    });
-                    rest = &rest[count..];
-                } else {
-                    render_event(ui, ev);
-                    rest = &rest[1..];
+            for (index, block) in page.iter().enumerate() {
+                use remote::transcript::Block;
+                match block {
+                    Block::Tools { items, .. } => {
+                        egui::CollapsingHeader::new(format!("{} ({})", t("desktop.tools"), items.len()))
+                            .id_salt((s.key(), ws.page, index, "tools"))
+                            .show(ui, |ui| for (i, item) in items.iter().enumerate() {
+                                let label = if item.name.is_empty() { t("desktop.tool") } else { &item.name };
+                                egui::CollapsingHeader::new(format!("{}  {}", label, item.input_preview))
+                                    .id_salt((s.key(), ws.page, index, i))
+                                    .show(ui, |ui| {
+                                        if !item.input.is_empty() { ui.label(&item.input); }
+                                        if let Some(result) = &item.result { ui.separator(); ui.label(result); }
+                                        if item.truncated { ui.small(t("desktop.truncated")); }
+                                    });
+                            });
+                    }
+                    Block::User { text, time } | Block::Assistant { text, time } | Block::Thinking { text, time } | Block::System { text, time } => {
+                        let kind = match block { Block::User { .. } => EventKind::User, Block::Assistant { .. } => EventKind::Assistant, Block::Thinking { .. } => EventKind::Thinking, _ => EventKind::System };
+                        render_event(ui, &SessionEvent { kind, text: text.clone(), time: *time, tool_name: None });
+                    }
                 }
             }
         });
+    }
+
+    fn session_runs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use remote::runner::RunStatus;
+        let mut runs = self.session_control.list_runs();
+        runs.sort_by_key(|r| r.id);
+        let ws = &mut self.session_workspace;
+        let mut changed = false;
+        for run in &runs {
+            if ws.run_states.insert(run.id, run.status) != Some(run.status) { changed = true; }
+        }
+        if changed { let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow); }
+        if runs.iter().any(|r| matches!(r.status, RunStatus::Running | RunStatus::Queued)) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        if !runs.is_empty() {
+            egui::CollapsingHeader::new(format!("{} ({})", t("desktop.runs"), runs.len())).show(ui, |ui| {
+                for run in &runs {
+                    ui.horizontal_wrapped(|ui| {
+                        let state = match run.status { RunStatus::Queued => "desktop.queued", RunStatus::Running => "desktop.running", RunStatus::Completed => "desktop.completed", RunStatus::Failed => "desktop.failed", RunStatus::Cancelled => "desktop.cancelled" };
+                        ui.label(format!("{} ? {} ? {}", run.tool.display_name(), run.session_id.as_deref().unwrap_or(t("desktop.new")), t(state)));
+                        if matches!(run.status, RunStatus::Running | RunStatus::Queued) && ui.button(t("desktop.stop")).clicked() { self.session_control.cancel(run.id); }
+                    });
+                    if run.status == RunStatus::Failed {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("{}\n{}", run.reason.as_deref().unwrap_or(""), run.output.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")));
+                    }
+                }
+            });
+        }
+    }
+
+    fn session_composer(&mut self, ui: &mut egui::Ui, s: &SessionSummary) {
+        use remote::runner::RunStatus;
+        let ws = &mut self.session_workspace;
+        if ws.composer_key.as_ref() != Some(&s.key()) {
+            ws.composer_key = Some(s.key()); ws.composer.clear(); ws.send_confirm = false; ws.run_error = None;
+        }
+        let runs: Vec<_> = self.session_control.list_runs().into_iter().filter(|r|
+            r.tool == s.tool && r.instance == s.instance && r.session_id.as_deref() == Some(&s.id)).collect();
+        ui.separator();
+        ui.add(egui::TextEdit::multiline(&mut ws.composer).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("desktop.prompt")));
+        ui.horizontal_wrapped(|ui| {
+            let queued = runs.iter().filter(|r| r.status == RunStatus::Queued).count();
+            ui.label(format!("{}: {queued}", t("desktop.queued")));
+            if runs.iter().any(|r| r.status == RunStatus::Running) { ui.strong(t("desktop.running")); }
+            if ui.add_enabled(!ws.composer.trim().is_empty(), egui::Button::new(t("desktop.send"))).clicked() {
+                let text = ws.composer.trim();
+                if text == "/new" {
+                    ws.new_open = true; ws.new_tool = Some(s.tool); ws.new_dir = s.project_dir.clone().unwrap_or_default(); ws.new_prompt.clear(); ws.composer.clear();
+                } else if text.starts_with('/') && s.tool != ProviderId::Claude {
+                    ws.run_error = Some(t("desktop.slash").into());
+                } else {
+                    let settings = self.core.lock().unwrap().settings.remote.clone();
+                    match self.session_control.submit(s, &ws.composer, false, &settings) {
+                        Ok(_) => { ws.composer.clear(); ws.run_error = None; ws.send_confirm = false; }
+                        Err(e) if e == remote::runner::EXTERNAL_SESSION => { ws.send_confirm = true; ws.run_error = None; }
+                        Err(e) => ws.run_error = Some(e),
+                    }
+                }
+            }
+            for run in runs.iter().filter(|r| matches!(r.status, RunStatus::Running | RunStatus::Queued)) {
+                if ui.button(format!("{} {}", t("desktop.stop"), &run.id.to_string()[..8])).clicked() { self.session_control.cancel(run.id); }
+            }
+        });
+        if ws.send_confirm {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("desktop.external"));
+                if ui.button(t("desktop.send_anyway")).clicked() {
+                    let settings = self.core.lock().unwrap().settings.remote.clone();
+                    match self.session_control.submit(s, &ws.composer, true, &settings) {
+                        Ok(_) => { ws.composer.clear(); ws.run_error = None; ws.send_confirm = false; }
+                        Err(e) => ws.run_error = Some(e),
+                    }
+                }
+                if ui.button(t("ui.cancel")).clicked() { ws.send_confirm = false; }
+            });
+        }
+        if let Some(error) = &ws.run_error { ui.colored_label(ui.visuals().error_fg_color, error); }
+        for run in runs.iter().filter(|r| r.status == RunStatus::Failed) {
+            ui.colored_label(ui.visuals().error_fg_color, format!("{}: {}\n{}", t("desktop.failed"), run.reason.as_deref().unwrap_or(""), run.output.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")));
+        }
+    }
+
+    fn new_session_dialog(&mut self, ctx: &egui::Context, all: &[SessionSummary]) {
+        let ws = &mut self.session_workspace;
+        if let Some(rx) = &ws.folder_rx {
+            if let Ok(path) = rx.try_recv() { if let Some(path) = path { ws.new_dir = path; } ws.folder_rx = None; }
+        }
+        if !ws.new_open { return; }
+        let mut open = true;
+        egui::Window::new(t("desktop.new")).open(&mut open).show(ctx, |ui| {
+            let tool = ws.new_tool.get_or_insert(ProviderId::Codex);
+            egui::ComboBox::from_id_salt("desktop.new.tool").selected_text(tool.display_name()).show_ui(ui, |ui| {
+                for p in ALL_PROVIDERS { ui.selectable_value(tool, p, p.display_name()); }
+            });
+            let mut dirs = Vec::new();
+            for session in all { if let Some(dir) = &session.project_dir { if !dirs.contains(dir) { dirs.push(dir.clone()); } } }
+            egui::ComboBox::from_id_salt("desktop.new.dir").selected_text(if ws.new_dir.is_empty() { t("desktop.folder") } else { &ws.new_dir }).show_ui(ui, |ui| {
+                for dir in dirs { ui.selectable_value(&mut ws.new_dir, dir.clone(), dir); }
+            });
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut ws.new_dir);
+                if ui.add_enabled(ws.folder_rx.is_none(), egui::Button::new(t("desktop.browse"))).clicked() {
+                    let (tx, rx) = std::sync::mpsc::channel(); ws.folder_rx = Some(rx);
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let output = std::process::Command::new("powershell.exe").creation_flags(0x08000000)
+                            .args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }"]).output();
+                        let _ = tx.send(output.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).filter(|s| !s.is_empty())); ctx.request_repaint();
+                    });
+                }
+            });
+            ui.add(egui::TextEdit::multiline(&mut ws.new_prompt).desired_rows(4).desired_width(f32::INFINITY).hint_text(t("desktop.prompt")));
+            if ui.add_enabled(!ws.new_prompt.trim().is_empty() && !ws.new_dir.trim().is_empty(), egui::Button::new(t("desktop.start"))).clicked() {
+                let settings = self.core.lock().unwrap().settings.remote.clone();
+                match self.session_control.submit_new(*tool, None, Path::new(&ws.new_dir), &ws.new_prompt, &settings) {
+                    Ok(_) => { ws.new_open = false; ws.new_prompt.clear(); ws.run_error = None; let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow); }
+                    Err(e) => ws.run_error = Some(e),
+                }
+            }
+            if let Some(error) = &ws.run_error { ui.colored_label(ui.visuals().error_fg_color, error); }
+        });
+        ws.new_open &= open;
     }
 
     fn export_preview(&mut self, ctx: &egui::Context) {
@@ -1213,9 +1352,6 @@ impl App {
     }
 }
 
-fn is_message(ev: &SessionEvent) -> bool {
-    matches!(ev.kind, EventKind::Assistant | EventKind::User)
-}
 fn is_error(ev: &SessionEvent) -> bool {
     matches!(ev.kind, EventKind::System | EventKind::ToolResult)
         && ev.text.starts_with(&tr!("sessions.error", message = ""))
