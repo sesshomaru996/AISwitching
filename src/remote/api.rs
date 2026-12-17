@@ -134,10 +134,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             if session.is_some() || run.is_some() {
                 let stream = EventStream { control: control.clone(), stop, session, run, previous: String::new(), pending: std::io::Cursor::new(Vec::new()) };
                 stream.control.clients.fetch_add(1, Ordering::Relaxed);
-                thread::spawn(move || {
-                    let response = Response::new(200.into(), vec![Header::from_bytes("Content-Type", "text/event-stream").unwrap(), Header::from_bytes("Cache-Control", "no-cache").unwrap()], stream, None, None);
-                    let _ = request.respond(response);
-                });
+                thread::spawn(move || { let _ = stream.serve(request); });
                 return;
             }
         }
@@ -459,6 +456,26 @@ struct EventStream {
     run: Option<uuid::Uuid>,
     previous: String,
     pending: std::io::Cursor<Vec<u8>>,
+}
+impl EventStream {
+    // tiny_http buffers small chunked writes, so write and flush each event ourselves.
+    fn serve(mut self, request: Request) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let mut writer = request.into_writer();
+        writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        writer.flush()?;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let n = self.read(&mut buffer)?;
+            if n == 0 { break; }
+            write!(writer, "{n:x}\r\n")?;
+            writer.write_all(&buffer[..n])?;
+            writer.write_all(b"\r\n")?;
+            writer.flush()?;
+        }
+        writer.write_all(b"0\r\n\r\n")?;
+        writer.flush()
+    }
 }
 impl Drop for EventStream { fn drop(&mut self) { self.control.clients.fetch_sub(1, Ordering::Relaxed); } }
 impl std::io::Read for EventStream {
