@@ -12,6 +12,10 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg">
   <script src="/dashboard.js" defer></script>
+  <link rel="license" href="/markdown-it.LICENSE">
+  <link rel="license" href="/markdown-it-footnote.LICENSE">
+  <script src="/markdown-it.js" defer></script>
+  <script src="/markdown-it-footnote.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -203,7 +207,7 @@
                 <button type="button" class="chip active" data-filter-tool="" data-en="All">Tất cả</button>
                 <button type="button" class="chip" data-filter-tool="claude">Claude</button>
                 <button type="button" class="chip" data-filter-tool="codex">Codex</button>
-                <button type="button" class="chip" data-filter-tool="agy">agy</button>
+                <button type="button" class="chip" data-filter-tool="agy">Antigravity</button>
               </div>
             </div>
             <div class="session-tools">
@@ -270,7 +274,7 @@
                 Đang hiển thị phần cuối nhật ký (nội dung cũ hơn đã được cắt bớt).
               </div>
               <div id="transcript-blocks" class="transcript-blocks"></div>
-              <div id="stream-response" class="block-assistant" hidden></div>
+              <div id="stream-response" class="block-assistant md-body" hidden></div>
               <button id="btn-scroll-bottom" type="button" class="btn-scroll-bottom" hidden>
                 &#8595; Xuống cuối
               </button>
@@ -447,7 +451,7 @@
             <div id="new-tool-group" class="tool-selector" role="radiogroup" aria-label="Chọn công cụ" data-en-aria-label="Select tool">
               <button type="button" class="tool-option active" data-tool="claude" aria-checked="true">Claude</button>
               <button type="button" class="tool-option" data-tool="codex" aria-checked="false">Codex</button>
-              <button type="button" class="tool-option" data-tool="agy" aria-checked="false">agy</button>
+              <button type="button" class="tool-option" data-tool="agy" aria-checked="false">Antigravity</button>
             </div>
           </div>
 
@@ -495,7 +499,8 @@
               <span id="new-run-status" class="new-run-status" data-en="Starting session…">Đang khởi tạo phiên…</span>
               <button id="btn-new-stop" type="button" class="btn btn-danger btn-xs" hidden data-en="Stop">Dừng</button>
             </div>
-            <pre id="new-run-output" class="new-run-output" hidden></pre>
+            <div id="new-run-prompt" class="block-user-text" hidden></div>
+            <div id="new-run-output" class="new-run-output md-body" hidden></div>
             <div class="run-approval" id="new-approval" hidden></div>
             <div id="new-steer" hidden>
               <input class="text-input" aria-label="Chỉ dẫn bổ sung" data-en-aria-label="Additional instruction" placeholder="Chỉ dẫn bổ sung…" data-en-placeholder="Additional instruction…">

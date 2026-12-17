@@ -106,6 +106,7 @@
   "main.subtitle": "Manage and switch CLI accounts",
   "main.switch_error": "Could not switch accounts: {error}",
   "main.switched": "Switched to \"{name}\". Restart any running Codex, Claude Code or Antigravity sessions to use the new account.",
+  "main.agy_switched": "Selected \"{name}\" in local Antigravity credentials. Restart Antigravity and check quota to verify sign-in.",
   "main.title": "AISwitching — CLI account manager",
   "main.update_failed": "Update failed: {error}",
   "main.updated": "Updated \"{name}\" from the current sign-in.",

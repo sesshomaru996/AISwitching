@@ -54,7 +54,11 @@ impl AppCore {
         }
         let Ok(duplicate) = self.vault.duplicate(self.provider(pid), snapshot) else { return };
         let id = duplicate.or_else(|| {
-            self.vault.active(pid).filter(|&id| self.vault.snapshot(id).as_ref().ok() == Some(snapshot))
+            self.vault.active(pid).filter(|&id| {
+                self.vault.snapshot(id).is_ok_and(|saved| {
+                    &saved == snapshot || providers::agy::same_refresh_credential(snapshot, &saved)
+                })
+            })
         });
         let id = id.or_else(|| {
             let login = Codex::endpoint_login(snapshot)?;

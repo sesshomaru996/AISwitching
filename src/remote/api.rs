@@ -395,6 +395,10 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         }
         let asset = match path {
             "/" => Some(("text/html; charset=utf-8", include_str!("web/index.html"))),
+            "/markdown-it.js" => Some(("text/javascript; charset=utf-8", include_str!("web/markdown-it.js"))),
+            "/markdown-it.LICENSE" => Some(("text/plain; charset=utf-8", include_str!("web/markdown-it.LICENSE"))),
+            "/markdown-it-footnote.js" => Some(("text/javascript; charset=utf-8", include_str!("web/markdown-it-footnote.js"))),
+            "/markdown-it-footnote.LICENSE" => Some(("text/plain; charset=utf-8", include_str!("web/markdown-it-footnote.LICENSE"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_str!("web/app.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_str!("web/app.css"))),
             "/chat.css" => Some(("text/css; charset=utf-8", include_str!("web/chat.css"))),

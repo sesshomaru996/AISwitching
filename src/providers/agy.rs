@@ -53,6 +53,20 @@ pub fn claims(value: &Value) -> Value {
         .max_by_key(|c| token(&c["email"]).and_then(email_in).is_some()).unwrap_or_default()
 }
 
+// Legacy and unified snapshots can wrap the same credential in different metadata.
+pub(crate) fn same_refresh_credential(live: &Snapshot, saved: &Snapshot) -> bool {
+    let (
+        Snapshot::Agy { primary: live, possibly_stale: false, .. },
+        Snapshot::Agy { primary: saved, .. },
+    ) = (live, saved) else { return false };
+    let (Ok(live), Ok(saved)) = (parse(live), parse(saved)) else { return false };
+    let Some(refresh) = token(&live["token"]["refresh_token"]) else { return false };
+    let (live_claims, saved_claims) = (claims(&live), claims(&saved));
+    let subjects_conflict = token(&live_claims["sub"]).zip(token(&saved_claims["sub"]))
+        .is_some_and(|(live, saved)| live != saved);
+    !subjects_conflict && token(&saved["token"]["refresh_token"]) == Some(refresh)
+}
+
 pub fn resolve_email(value: &Value, local: Option<&str>, known: Option<&str>) -> Option<String> {
     [
         token(&claims(value)["email"]),

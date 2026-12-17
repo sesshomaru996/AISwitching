@@ -389,3 +389,32 @@ fn automatic_switch_rechecks_external_logins_and_terminal_ownership() {
     assert!(!quota_worker::eligible_auto(&c, pid, suggestion.from, suggestion.to));
     assert_eq!(c.vault.active(pid), Some(suggestion.from));
 }
+#[test]
+fn discovery_matches_active_agy_credential_across_legacy_and_unified_stores() {
+    use providers::agy::AgySource;
+    let dir = fsutil::TestDir::new();
+    let mut core = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    let snapshot = |source, refresh: &str, extra, possibly_stale| {
+        let primary = serde_json::to_vec(&serde_json::json!({
+            "token": {"refresh_token": refresh},
+            "id_token_email": "same@example.org",
+            "extra": extra,
+        })).unwrap();
+        Snapshot::Agy { primary, unified: None, source, possibly_stale }
+    };
+    let legacy = snapshot(AgySource::Legacy, "fixture", false, false);
+    let id = core.vault.save(&core.agy, None, "Fixture", legacy).unwrap();
+    let pid = ProviderId::Agy;
+    let live = snapshot(AgySource::Unified, "fixture", true, false);
+    assert_eq!(core.vault.duplicate(&core.agy, &live).unwrap(), None);
+    core.observe(pid, Some(&live));
+    assert_eq!(core.displayed_active_id(pid), Some(id));
+
+    for unverified in [
+        snapshot(AgySource::Unified, "different", true, false),
+        snapshot(AgySource::File, "fixture", true, true),
+    ] {
+        core.observe(pid, Some(&unverified));
+        assert_eq!(core.displayed_active_id(pid), None);
+    }
+}

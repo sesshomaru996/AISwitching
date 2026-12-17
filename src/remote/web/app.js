@@ -11,7 +11,7 @@
   const TOOL_LABELS = {
     claude: 'Claude',
     codex: 'Codex',
-    agy: 'agy',
+    agy: 'Antigravity',
   };
 
   const PROVIDER_ORDER = ['codex', 'claude', 'agy'];
@@ -191,182 +191,97 @@
     btnNewStart: $('btn-new-start'),
   };
 
-  /* -------------------- Escape HTML & Safe Markdown -------------------- */
+  /* -------------------- Safe Markdown -------------------- */
 
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
+  const markdown = window.markdownit({ html: false, linkify: true }).use(window.markdownitFootnote);
 
-  function isSafeUrl(url) {
-    const trimmed = String(url || '').trim();
-    if (!trimmed || /[\s"'<>]/.test(trimmed)) return false;
-    return /^(https?:\/\/|mailto:)/i.test(trimmed);
-  }
+  const renderImage = markdown.renderer.rules.image;
+  markdown.renderer.rules.image = (tokens, idx, options, env, renderer) => {
+    const token = tokens[idx];
+    const src = token.attrGet('src');
+    token.attrs = token.attrs.filter(([name]) => name !== 'src');
+    if (/^https?:\/\//i.test(src)) token.attrSet('data-src', src);
+    return renderImage(tokens, idx, options, env, renderer);
+  };
 
-  function renderInlineMarkdown(rawText) {
-    const parts = String(rawText || '').split(/(`[^`\n]+`)/g);
-    let out = '';
+  const markdownSources = new WeakMap();
+  let markdownDocumentId = 0;
 
-    for (let i = 0; i < parts.length; i += 1) {
-      const part = parts[i];
-      if (!part) continue;
-      if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
-        out += '<code>' + escapeHtml(part.slice(1, -1)) + '</code>';
-        continue;
-      }
+  function renderMarkdown(element, text) {
+    if (markdownSources.get(element) === text) return;
+    markdownSources.set(element, text);
+    element.innerHTML = markdown.render(text, { docId: ++markdownDocumentId });
 
-      let safe = escapeHtml(part);
-
-      // Links: [label](url) — `safe` is already HTML-escaped so attribute breakout cannot occur.
-      safe = safe.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (match, label, url) {
-        if (!isSafeUrl(url)) {
-          return label + ' (' + url + ')';
-        }
-        return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
-      });
-
-      // Bold (**text** or __text__)
-      safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      safe = safe.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-
-      // Italic (*text* or _text_)
-      safe = safe.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
-      safe = safe.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
-
-      out += safe;
-    }
-
-    return out;
-  }
-
-  function renderMarkdownLines(rawSegment) {
-    const lines = rawSegment.split('\n');
-    const html = [];
-    let i = 0;
-
-    while (i < lines.length) {
-      const line = lines[i];
-      const trimmed = line.trim();
-
-      if (!trimmed) {
-        i += 1;
-        continue;
-      }
-
-      if (/^([-*_])\1{2,}$/.test(trimmed)) {
-        html.push('<hr>');
-        i += 1;
-        continue;
-      }
-
-      const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
-      if (headingMatch) {
-        const level = headingMatch[1].length;
-        html.push('<h' + level + '>' + renderInlineMarkdown(headingMatch[2].trim()) + '</h' + level + '>');
-        i += 1;
-        continue;
-      }
-
-      if (trimmed.startsWith('>')) {
-        const quoteLines = [];
-        while (i < lines.length && lines[i].trim().startsWith('>')) {
-          quoteLines.push(renderInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')));
-          i += 1;
-        }
-        html.push('<blockquote><p>' + quoteLines.join('<br>') + '</p></blockquote>');
-        continue;
-      }
-
-      if (/^\s*[-*+]\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>');
-          i += 1;
-        }
-        html.push('<ul>' + items.join('') + '</ul>');
-        continue;
-      }
-
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push('<li>' + renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
-          i += 1;
-        }
-        html.push('<ol>' + items.join('') + '</ol>');
-        continue;
-      }
-
-      const paraLines = [];
-      while (i < lines.length) {
-        const cur = lines[i];
-        const curTrim = cur.trim();
-        if (
-          !curTrim ||
-          /^#{1,4}\s+/.test(cur) ||
-          /^([-*_])\1{2,}$/.test(curTrim) ||
-          curTrim.startsWith('>') ||
-          /^\s*[-*+]\s+/.test(cur) ||
-          /^\s*\d+\.\s+/.test(cur)
-        ) {
-          break;
-        }
-        paraLines.push(renderInlineMarkdown(cur));
-        i += 1;
-      }
-      if (paraLines.length > 0) {
-        html.push('<p>' + paraLines.join('<br>') + '</p>');
-      }
-    }
-
-    return html.join('');
-  }
-
-  function renderSafeMarkdown(rawText) {
-    const normalized = String(rawText || '').replace(/\r\n?/g, '\n');
-    const lines = normalized.split('\n');
-    const out = [];
-    let buffer = [];
-    let inFence = false;
-    let fenceLang = '';
-    let fenceLines = [];
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const fenceMatch = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
-      if (!inFence && fenceMatch) {
-        if (buffer.length > 0) {
-          out.push(renderMarkdownLines(buffer.join('\n')));
-          buffer = [];
-        }
-        inFence = true;
-        fenceLang = fenceMatch[1] || '';
-        fenceLines = [];
-      } else if (inFence && /^```\s*$/.test(line)) {
-        const cls = fenceLang ? ' data-lang="' + escapeHtml(fenceLang) + '"' : '';
-        out.push('<pre class="md-pre"><code' + cls + '>' + escapeHtml(fenceLines.join('\n')) + '</code></pre>');
-        inFence = false;
-        fenceLang = '';
-        fenceLines = [];
-      } else if (inFence) {
-        fenceLines.push(line);
+    for (const link of element.querySelectorAll('a[href]')) {
+      const href = link.getAttribute('href');
+      if (link.parentElement.classList.contains('footnote-ref') || link.classList.contains('footnote-backref')) {
+        link.onclick = event => {
+          event.preventDefault();
+          const target = document.getElementById(href.slice(1));
+          if (!target || !element.contains(target)) return;
+          target.tabIndex = -1;
+          target.focus();
+        };
+      } else if (/^(https?:\/\/|mailto:)/i.test(href)) {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
       } else {
-        buffer.push(line);
+        link.title = href;
+        link.removeAttribute('href');
       }
     }
 
-    if (inFence) {
-      out.push('<pre class="md-pre"><code>' + escapeHtml(fenceLines.join('\n')) + '</code></pre>');
-    } else if (buffer.length > 0) {
-      out.push(renderMarkdownLines(buffer.join('\n')));
+    for (const img of element.querySelectorAll('img')) {
+      const label = img.alt || tr('Hình ảnh', 'Image');
+      const src = img.dataset.src;
+      if (!src) {
+        img.replaceWith(label);
+        continue;
+      }
+      const preview = makeButton(tr('Hiện ảnh: ', 'Show image: ') + label, 'btn btn-sm', () => {
+        img.referrerPolicy = 'no-referrer';
+        img.src = src;
+        preview.replaceWith(img);
+      });
+      img.replaceWith(preview);
     }
 
-    return out.join('');
+    for (const table of element.querySelectorAll('table')) {
+      const scroll = document.createElement('div');
+      scroll.className = 'md-table';
+      scroll.tabIndex = 0;
+      scroll.setAttribute('role', 'region');
+      scroll.setAttribute('aria-label', tr('Bảng', 'Table'));
+      table.before(scroll);
+      scroll.appendChild(table);
+    }
+
+    for (const item of element.querySelectorAll('li')) {
+      const first = item.firstElementChild?.tagName === 'P' ? item.firstElementChild.firstChild : item.firstChild;
+      if (first?.nodeType !== Node.TEXT_NODE) continue;
+      const marker = /^\[([ xX])\][ \t]+/.exec(first.data);
+      if (!marker) continue;
+      first.deleteData(0, marker[0].length);
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.disabled = true;
+      checkbox.checked = marker[1] !== ' ';
+      checkbox.setAttribute('aria-label', checkbox.checked ? tr('Đã hoàn thành', 'Completed') : tr('Chưa hoàn thành', 'Not completed'));
+      item.classList.add('md-task');
+      first.before(checkbox);
+    }
+
+    for (const code of element.querySelectorAll('pre > code')) {
+      const raw = code.textContent;
+      const lang = [...code.classList].find(name => name.startsWith('language-'))?.slice(9) || '';
+      const pre = code.parentElement;
+      pre.classList.add('md-pre');
+      const header = document.createElement('div');
+      header.className = 'chat-code-head';
+      header.append(lang, copyButton(raw, tr('Sao chép mã', 'Copy code')));
+      pre.before(header);
+      highlightCode(code, raw, lang);
+    }
   }
 
   /* -------------------- Formatting & Path Helpers -------------------- */
@@ -1036,6 +951,8 @@
 
   function renderTranscript() {
     dom.transcriptTruncated.hidden = !state.transcriptTruncated;
+    const expanded = new Set([...dom.transcriptBlocks.querySelectorAll('.system-events[open]')]
+      .map(group => group.dataset.start));
     dom.transcriptBlocks.replaceChildren();
 
     if (state.transcriptBlocks.length === 0) {
@@ -1050,7 +967,28 @@
     for (let i = 0; i < state.transcriptBlocks.length; i += 1) {
       const block = state.transcriptBlocks[i];
       if (!block || !block.type) continue;
-      frag.appendChild(createBlockElement(block, i));
+      if (block.type !== 'system') {
+        frag.appendChild(createBlockElement(block, i));
+        continue;
+      }
+
+      const group = document.createElement('details');
+      const summary = document.createElement('summary');
+      group.className = 'system-events';
+      group.dataset.start = String(i);
+      group.open = expanded.has(group.dataset.start);
+      group.appendChild(summary);
+      let count = 0;
+      while (state.transcriptBlocks[i]?.type === 'system') {
+        const event = document.createElement('div');
+        event.className = 'block-system';
+        event.textContent = state.transcriptBlocks[i++].text || '';
+        group.appendChild(event);
+        count++;
+      }
+      i--;
+      summary.textContent = tr('Thông tin hệ thống', 'System activity') + ' · ' + count;
+      frag.appendChild(group);
     }
     dom.transcriptBlocks.appendChild(frag);
   }
@@ -1144,17 +1082,7 @@
       wrap.className = 'block-assistant';
       const md = document.createElement('div');
       md.className = 'md-body';
-      // Markdown renderer escapes all raw HTML before formatting and restricts links to http/https/mailto.
-      md.innerHTML = renderSafeMarkdown(block.text || '');
-      for (const code of md.querySelectorAll('.md-pre code')) {
-        const raw = code.textContent;
-        const lang = code.dataset.lang || '';
-        const header = document.createElement('div');
-        header.className = 'chat-code-head';
-        header.append(lang, copyButton(raw, tr('Sao chép mã', 'Copy code')));
-        code.parentNode.before(header);
-        highlightCode(code, raw, lang);
-      }
+      renderMarkdown(md, block.text || '');
       wrap.append(md, copyButton(block.text || '', tr('Sao chép phản hồi', 'Copy response')));
       const t = formatClockTime(block.time);
       if (t) {
@@ -1340,10 +1268,7 @@
       return wrap;
     }
 
-    const sys = document.createElement('div');
-    sys.className = 'block-system';
-    sys.textContent = block.text || '';
-    return sys;
+    return document.createTextNode(block.text || '');
   }
 
   /* -------------------- SSE Streams -------------------- */
@@ -1940,10 +1865,10 @@
     const text = run && ['running', 'done'].includes(run.state) ? run.output : '';
     const last = state.transcriptBlocks.findLast(block => block.type === 'assistant' || block.type === 'user');
     const showing = Boolean(text && !(last?.type === 'assistant' && last.text?.trim().endsWith(text.trim())));
-    if (stream.hidden === !showing && stream.textContent === (showing ? text : '')) return;
+    if (stream.hidden === !showing && markdownSources.get(stream) === (showing ? text : '')) return;
     const atBottom = isTranscriptNearBottom();
     stream.hidden = !showing;
-    stream.textContent = showing ? text : '';
+    renderMarkdown(stream, showing ? text : '');
     if (atBottom) scrollTranscriptToBottom();
     else if (showing) dom.btnScrollBottom.hidden = false;
   }
@@ -2125,7 +2050,8 @@
     closeNewRunWatchers();
     dom.newRunPanel.hidden = true;
     dom.newRunOutput.hidden = true;
-    dom.newRunOutput.textContent = '';
+    renderMarkdown(dom.newRunOutput, '');
+    $('new-run-prompt').hidden = true;
     dom.btnNewStop.hidden = true;
     dom.btnNewStart.disabled = false;
 
@@ -2342,6 +2268,7 @@
     dom.viewNew.hidden = false;
     dom.newRunPanel.hidden = false;
     dom.newRunOutput.hidden = true;
+    $('new-run-prompt').hidden = true;
     dom.btnNewStop.hidden = true;
     $('new-modal-title').textContent = tr('Theo dõi phiên', 'Session progress');
     $('btn-new-cancel').textContent = tr('Đóng', 'Close');
@@ -2376,8 +2303,11 @@
         renderNewRunControls(data);
         dom.btnNewStop.hidden = !ACTIVE_RUN_STATES.has(data.state);
         dom.newRunStatus.textContent = TOOL_LABELS[data.tool] + ' · ' + (RUN_STATE_LABELS[data.state] || data.state);
-        dom.newRunOutput.textContent = [data.prompt, data.output].filter(Boolean).join('\n\n');
-        dom.newRunOutput.hidden = !dom.newRunOutput.textContent;
+        const prompt = $('new-run-prompt');
+        prompt.hidden = !data.prompt;
+        prompt.textContent = data.prompt || '';
+        renderMarkdown(dom.newRunOutput, data.output || '');
+        dom.newRunOutput.hidden = !data.output;
         if (!ACTIVE_RUN_STATES.has(data.state)) {
           setNewError(data.error || tr('Chưa nhận được ID phiên gốc. Kết quả vẫn ở đây, không tự gửi lại.',
             'No native session ID. The result stays here; nothing was resubmitted.'));

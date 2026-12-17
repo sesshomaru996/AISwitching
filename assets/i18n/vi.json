@@ -106,6 +106,7 @@
   "main.subtitle": "Quản lý & chuyển đổi tài khoản CLI",
   "main.switch_error": "Chuyển tài khoản thất bại: {error}",
   "main.switched": "Đã chuyển sang \"{name}\". Khởi động lại phiên Codex/Claude/Antigravity đang chạy để dùng tài khoản mới.",
+  "main.agy_switched": "Đã chọn \"{name}\" trong thông tin xác thực Antigravity trên máy. Mở lại Antigravity và kiểm tra quota để xác minh đăng nhập.",
   "main.title": "AISwitching — Quản lý tài khoản CLI",
   "main.update_failed": "Cập nhật thất bại: {error}",
   "main.updated": "Đã cập nhật hồ sơ \"{name}\" từ phiên đăng nhập hiện tại.",

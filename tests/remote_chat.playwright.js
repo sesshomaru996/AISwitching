@@ -11,11 +11,21 @@ async page => {
   const id = '00000000-0000-4000-8000-000000000001';
   const capabilities = {model:true, effort:['low','high'], permissions:['read-only','workspace-write'],
     plan:true, attachments:true, commands:['status','compact']};
-  const run = {run_id:id, tool:'codex', state:'running', output:'Live text', can_steer:true,
+  const run = {run_id:id, tool:'codex', state:'running', output:'**Live text**', can_steer:true,
     approval:{request_id:'req', title:'Run command', detail:'cargo test', allow_session:true}};
   const rows = [{tool:'codex', id:'fixture', title:'Review changes', project_dir:'D:\\Project', status:'Running', owned_run:run}];
   const transcript = {etag:'a', blocks:[
-    {type:'assistant', text:"\x60\x60\x60js\nconst x = '<b>';\n\x60\x60\x60"},
+    {type:'assistant', text:[
+      "**Commit \x60abc123\x60 đã hoàn tất.**",
+      "| Phương thức | Trạng thái |\n| --- | --- |\n| QR | Hoạt động |",
+      "3. Mục ngoài\n   - Mục lồng\n   - [x] Hoàn tất",
+      "> Một trích dẫn có ~~gạch ngang~~.",
+      "Tham khảo [tài liệu][docs], [tệp cục bộ](D:/work/README.md) và chú thích[^note].\n\n[docs]: https://example.invalid/docs\n[^note]: Nội dung chú thích",
+      "[Unsafe](javascript:alert%281%29) <img src=x onerror=alert(1)>\n\n![Preview](https://example.invalid/image.png)",
+      "\x60\x60\x60js\nconst x = '<b>';\n\x60\x60\x60",
+    ].join('\n\n')},
+    {type:'system', text:'The following tools are no longer available.'},
+    {type:'system', text:'<model_instructions>Fixture metadata</model_instructions>'},
     {type:'tools',items:[{name:'Edit',input:'*** Update File: example.js\n-a\n+b',result:'done'}]},
   ]};
   const origin = 'http://127.0.0.1:49099';
@@ -53,7 +63,23 @@ async page => {
     await tab.click('.tool-item-btn');
     check(await tab.locator('.code-remove').count() === 1 && await tab.locator('.chat-copy').count() === 4, 'diff and copy');
     check(!await tab.locator('.md-pre b').count(), 'unsafe code HTML');
-    check(await tab.innerText('#stream-response') === 'Live text', 'stream output');
+    check(await tab.locator('#stream-response strong').innerText() === 'Live text', 'Markdown in stream output');
+    const markdown = tab.locator('#transcript-blocks .md-body');
+    check(await markdown.locator('strong code').innerText() === 'abc123', 'code inside emphasis');
+    check(await markdown.locator('tbody td').first().innerText() === 'QR', 'Markdown table');
+    check(await markdown.locator('ol[start="3"] ul input:checked:disabled').count() === 1, 'nested task list');
+    check(await markdown.locator('blockquote s').count() === 1, 'quoted strikethrough');
+    check(await markdown.locator('a[href="https://example.invalid/docs"]').count() === 1, 'reference link');
+    check(await markdown.locator('a:not([href])[title="D:/work/README.md"]').count() === 1, 'local file shown without remote navigation');
+    check(!await markdown.locator('[onerror], [href^="javascript:"], img[src]').count(), 'no HTML or automatic image requests');
+    const chatUrl = tab.url();
+    await markdown.locator('.footnote-ref a').click();
+    check(tab.url() === chatUrl && await markdown.locator('.footnote-item').getAttribute('tabindex') === '-1', 'footnote navigation');
+    const system = tab.locator('.system-events');
+    check(await system.count() === 1 && !await system.locator('.block-system').first().isVisible(), 'system messages grouped and collapsed');
+    await system.locator('summary').click();
+    check(await system.locator('.block-system').nth(1).isVisible(), 'expand system details');
+    check(await tab.locator('[data-filter-tool=agy]').innerText() === 'Antigravity', 'Antigravity filter label');
     await tab.click('#run-approval .btn-primary');
     await tab.fill('#prompt-input','draft');
     await tab.reload();
@@ -84,6 +110,7 @@ async page => {
     }
 
     await tab.click('#btn-new-session');
+    check(await tab.locator('[data-tool=agy]').innerText() === 'Antigravity', 'Antigravity picker label');
     await tab.click('[data-tool=codex]');
     await tab.fill('#new-cwd','D:\\Project');
     await tab.fill('#new-prompt','new task');
@@ -98,12 +125,12 @@ async page => {
     await tab.waitForSelector('#new-steer');
     check(posts.some(x => x.body.request_id === 'question' && x.body.answers.target === 'Two'), 'interactive question');
     run.state = 'done';
-    run.output = 'Recovered result';
+    run.output = '**Recovered result**';
     await tab.waitForSelector('#new-error');
-    check(await tab.innerText('#new-run-output') === run.output, 'unlinked result stays visible');
+    check(await tab.locator('#new-run-output strong').innerText() === 'Recovered result', 'unlinked result stays visible as Markdown');
     await tab.reload();
     await tab.waitForSelector('#new-error');
-    check(await tab.innerText('#new-run-output') === run.output, 'unlinked result survives reload');
+    check(await tab.locator('#new-run-output strong').innerText() === 'Recovered result', 'unlinked result survives reload');
     run.session_id = 'fixture';
     await tab.reload();
     await tab.waitForURL('**/#session/codex/fixture');
@@ -127,6 +154,7 @@ async page => {
     await tab.goto(origin + '/terminal.html#id=' + id);
     await tab.waitForFunction(() => document.querySelector('.xterm-rows')?.innerText.includes('Ready for input'));
     check((await tab.getAttribute('.terminal-toolbar a','href')).endsWith('#session/codex/fixture'), 'return to chat');
+    check(await tab.locator('.terminal-toolbar a').evaluate(el => getComputedStyle(el).textDecorationLine) === 'none', 'terminal back button is not underlined');
     await tab.click('[data-key=Ctrl]');
     await tab.keyboard.press('c');
     await tab.click('[data-key=Alt]');

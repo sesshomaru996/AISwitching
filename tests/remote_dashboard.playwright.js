@@ -24,7 +24,7 @@ async page => {
     plan:true, attachments:true, commands:['compact','status']};
   const route = async r => {
     const path = new URL(r.request().url()).pathname;
-    if (/^\/(app|chat|dashboard)\.(css|js)$/.test(path) || ['/', '/icon.svg', '/manifest.webmanifest'].includes(path)) {
+    if (/^\/(app|chat|dashboard|markdown-it|markdown-it-footnote)\.(css|js)$/.test(path) || ['/', '/icon.svg', '/manifest.webmanifest'].includes(path)) {
       return r.fulfill({path:'src/remote/web' + (path === '/' ? '/index.html' : path)});
     }
     if (path.endsWith('/stream')) return r.fulfill({status:204});

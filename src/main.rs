@@ -553,9 +553,14 @@ impl AppCore {
                 anyhow::bail!(t("desk.unverified_switch"))
             }
             Ok(()) => {
+                let message = if pid == ProviderId::Agy {
+                    tr!("main.agy_switched", name=&profile_name)
+                } else {
+                    tr!("main.switched", name=&profile_name)
+                };
                 self.set_notice(
                     NoticeKind::Success,
-                    tr!("main.switched", name=&profile_name),
+                    message,
                 );
                 Ok(profile_name)
             }
