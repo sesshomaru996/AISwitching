@@ -116,7 +116,8 @@ impl App {
             }).collect(); providers.insert(pid.slug().into(),json!(rows));
         }
         let profiles=Value::Object(providers);
-        *self.session_control.desktop.snapshot.write().unwrap()=json!({"overview":{"providers":profiles,"running":core.running_count,"attention":core.attention_count},"profiles":profiles,"settings":public_settings(&core.settings),"stats":{"today_tokens":self.stats.today_tokens(),"week":self.stats.week()}});
+        let stats=self.stats.remote_snapshot(&core.settings.prices, core.settings.privacy);
+        *self.session_control.desktop.snapshot.write().unwrap()=json!({"overview":{"providers":profiles,"running":core.running_count,"attention":core.attention_count},"profiles":profiles,"settings":public_settings(&core.settings),"stats":stats});
     }
 }
 

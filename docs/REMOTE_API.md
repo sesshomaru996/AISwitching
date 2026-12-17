@@ -20,7 +20,15 @@ JSON body `{"force":false}`. Returns `200 {"switched":true}` only after the exis
 
 ## GET /api/stats
 
-No body. Response: `{"today_tokens":123,"week":[1,2,3,4,5,6,7]}`. Either value is null until the desktop Statistics index is ready. **Incomplete:** the Statistics page's full aggregates, filters, dimensions and cost breakdown are not yet exposed; these values do not represent the full Statistics report.
+No body. `today_tokens` and `week` retain their original meaning; `week` is the last seven local calendar days, oldest first. Both are null until today's Statistics index is ready. `report` is null while the index is unavailable or the desktop's selected date range is invalid. Otherwise it contains:
+
+- `range` (`start`, `end`, inclusive local dates), `group_by` (`hour`, `day`, `week`, `month`, or `year`), `privacy`, and `skipped_files`.
+- `total` and `previous` summaries for the selected range and the immediately preceding equal-length range. The report uses the **current desktop Statistics filters** (including selected dimensions, account and session); the API does not change filters.
+- `series` and `previous_series`, arrays of `{ "name": "period", "summary": ... }`; previous periods are aligned to the current range. Weekly names are local Mondays.
+- `by_tool`, `by_account`, `by_model`, and `by_project`, arrays of `{ "name": "...", "summary": ... }`. Names match the desktop's localized attribution; they are not stable identifiers. When privacy is enabled the latter three fields are null.
+- `days` contains `{ "date": "YYYY-MM-DD", "summary": ... }`; `heatmap` contains `{ "weekday": 0, "hour": 0, "summary": ... }`, with Monday = 0. `active_seconds_by_hour` has 24 entries.
+
+A summary is `{ "sessions": 1, "metrics": { "turns": 1, "tools": 2, "input": 100, "output": 20, "read": 0, "write": 0, "reason": 0, "seconds": 30 }, "tokens": 120, "usd": 0.001, "priced_tokens": 120 }`. `tokens` sums input, output, cache read and cache write; reasoning is reported separately and is not added again. `usd` is an estimate using the same catalog and manual overrides as desktop, not billing; it is null when pricing is incomplete, no tokens are present, or the summary is empty. `priced_tokens` indicates coverage. Totals count distinct sessions within each group, so summing group session counts may double-count. Index refreshes and pricing changes appear after the desktop processes them; data can be incomplete when files were skipped.
 
 ## GET /api/settings
 

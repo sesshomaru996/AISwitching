@@ -303,6 +303,10 @@ struct Sum {
 }
 
 impl Sum {
+    fn remote(&self) -> Value {
+        serde_json::json!({"sessions":self.sessions.len(),"metrics":self.n,"tokens":self.n.tokens(),
+            "usd":self.value(COST),"priced_tokens":self.priced})
+    }
     fn add(&mut self, r: &Row, cost: Option<f64>) {
         self.sessions.insert(r.session);
         self.n.add(r.n);
@@ -498,6 +502,7 @@ pub struct Dashboard {
     data: Data,
     filter: Filter,
     cached: Option<(Filter, NaiveDate, Vec<Rate>)>,
+    remote_cached: Option<(Filter, NaiveDate, Vec<Rate>, bool, Value)>,
     report: Report,
     metric: usize,
     pub privacy: bool,
@@ -523,6 +528,7 @@ impl Dashboard {
             data: Data::default(),
             filter: default_filter(),
             cached: None,
+            remote_cached: None,
             report: Report::default(),
             metric: TOKENS,
             privacy: false,
@@ -577,6 +583,7 @@ impl Dashboard {
         let automatic_prices = core.lock().unwrap().settings.auto_refresh_prices;
         if self.pricing.poll(automatic_prices, &self.ctx) {
             self.cached = None;
+            self.remote_cached = None;
         }
         let due = self.last_attempt.is_none_or(|t| {
             t.elapsed().as_secs() >= 180
@@ -604,6 +611,7 @@ impl Dashboard {
                             self.indexed = Some(Local::now().date_naive());
                             self.data = data;
                             self.cached = None;
+                            self.remote_cached = None;
                             self.status = tr!(
                                 "stats.updated",
                                 time = Local::now().format("%H:%M:%S"),
@@ -656,6 +664,40 @@ impl Dashboard {
     }
     pub fn week(&self) -> Option<[u64;7]> {
         self.today_tokens().map(|_|self.data.week)
+    }
+
+    pub(crate) fn remote_snapshot(&mut self, rates: &[Rate], privacy: bool) -> Value {
+        let today = Local::now().date_naive();
+        let mut result = serde_json::json!({"today_tokens":self.today_tokens(),"week":self.week(),"report":null});
+        if self.indexed != Some(today) { return result; }
+        let Some(range) = self.filter.range(today) else { return result; };
+        if let Some((filter, date, prices, private, report)) = &self.remote_cached {
+            if filter == &self.filter && *date == today && prices == rates && *private == privacy {
+                result["report"] = report.clone();
+                return result;
+            }
+        }
+        let report = Report::build(&self.data, &self.filter, |model, n| self.pricing.price(rates, model, n), range);
+        let entries = |map: &BTreeMap<String, Sum>| -> Vec<Value> {
+            map.iter().map(|(name, sum)| serde_json::json!({"name":crate::logs::mask_secrets(name),"summary":sum.remote()})).collect()
+        };
+        let days: Vec<_> = report.days.iter().map(|(date, sum)| serde_json::json!({"date":date,"summary":sum.remote()})).collect();
+        let heat: Vec<_> = report.heat.iter().map(|(&(weekday, hour), sum)| serde_json::json!({"weekday":weekday,"hour":hour,"summary":sum.remote()})).collect();
+        let details: Vec<Value> = report.details.iter().enumerate().map(|(i, map)| {
+            if privacy && i != 0 { Value::Null } else { serde_json::json!(entries(map)) }
+        }).collect();
+        let value = serde_json::json!({
+            "range":{"start":range.0,"end":range.1},
+            "group_by":(["hour","day","week","month","year"][self.filter.by]),
+            "total":report.total.remote(),"previous":report.prior.remote(),
+            "series":entries(&report.series),"previous_series":entries(&report.prior_series),
+            "by_tool":details[0],"by_account":details[1],"by_model":details[2],"by_project":details[3],
+            "days":days,"heatmap":heat,"active_seconds_by_hour":report.active_hours,
+            "skipped_files":self.data.skipped,"privacy":privacy
+        });
+        self.remote_cached = Some((self.filter.clone(), today, rates.to_vec(), privacy, value.clone()));
+        result["report"] = value;
+        result
     }
 
     pub fn filter_day(&mut self, day:NaiveDate) {
@@ -720,6 +762,32 @@ fn default_filter() -> Filter {
 
 fn select(ui: &mut Ui, label: &str, i: &mut usize, list: &[&str]) {
     egui::ComboBox::from_label(label).selected_text(list[*i]).show_index(ui, i, list.len(), |j| list[j]);
+}
+
+#[cfg(test)]
+#[test]
+fn remote_report_matches_desktop_and_respects_privacy() {
+    let root = std::env::temp_dir();
+    let paths = SessionScanPaths { vault_root: root.clone(), codex_home: root.clone(), claude_config: root.clone(), gemini_dir: root.clone() };
+    let mut dash = Dashboard::new(paths, root, egui::Context::default());
+    let now = Local::now();
+    assert!(dash.remote_snapshot(&defaults(), false)["report"].is_null());
+    dash.indexed = Some(now.date_naive());
+    dash.data.rows.push(Row { time: now, session: 1, key: ["Codex".into(), "account".into(), "gpt-4o".into(), "project".into()], n: Counts { input: 1000, turns: 1, ..Default::default() } });
+    dash.data.rows.push(Row { time: now, session: 2, key: ["Codex".into(), "account".into(), "unknown-model".into(), "project".into()], n: Counts { input: 500, ..Default::default() } });
+    let value = dash.remote_snapshot(&defaults(), false);
+    let report = &value["report"];
+    assert_eq!(report["total"]["tokens"], 1500);
+    assert_eq!(report["total"]["priced_tokens"], 1000);
+    assert!(report["total"]["usd"].is_null());
+    assert_eq!(report["by_account"][0]["name"], "account");
+    assert_eq!(report["by_project"][0]["summary"]["sessions"], 2);
+    assert_eq!(report["series"][0]["summary"]["tokens"], 1500);
+    let private = dash.remote_snapshot(&defaults(), true);
+    assert!(private["report"]["by_account"].is_null());
+    assert!(private["report"]["by_model"].is_null());
+    assert!(private["report"]["by_project"].is_null());
+    assert!(!private.to_string().contains("\"account\""));
 }
 
 #[cfg(test)]
