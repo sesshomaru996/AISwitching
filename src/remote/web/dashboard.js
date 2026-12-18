@@ -5,7 +5,7 @@
   const pref = (name, fallback) => {
     try { return localStorage.getItem('aisw-' + name) || fallback; } catch { return fallback; }
   };
-  const lang = pref('language', 'vi') === 'en' ? 'en' : 'vi';
+  const lang = pref('language', 'en') === 'vi' ? 'vi' : 'en';
   const t = (vi, en) => lang === 'en' ? en : vi;
   const root = document.documentElement;
   root.lang = lang;

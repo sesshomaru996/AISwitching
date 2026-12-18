@@ -76,6 +76,11 @@ async page => {
     await tab.route('**/*', route);
     await tab.setViewportSize({width:320,height:690});
     await tab.goto('http://dashboard-test.invalid/');
+    assert(await tab.inputValue('#web-language') === 'en', 'Expected English by default');
+    await nav('settings');
+    await tab.selectOption('#web-language','vi');
+    await tab.waitForSelector('html[lang=vi]');
+    await nav('overview');
     await fit('#page-overview .page-body');
     await tab.waitForSelector('.quota-trend span');
     await tab.waitForSelector('#quick-sessions a');

@@ -28,6 +28,7 @@ async page => {
   try {
     template = await (await tab.goto(origin + '/template')).text();
     await tab.goto(origin + '/login');
+    if (await tab.innerText('h1') !== 'Remote access') throw Error('Expected English by default');
     await tab.click('[aria-controls="token"]');
     if (await tab.getAttribute('#token', 'type') !== 'text') throw Error('Show token');
     await tab.click('[aria-controls="pair-form"]');
