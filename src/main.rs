@@ -1552,10 +1552,10 @@ impl App {
                 for (label, id, value, choices) in [
                     ("Claude", "remote_claude", &mut remote.claude_permission_mode, &["default", "acceptEdits", "plan", "bypassPermissions"][..]),
                     ("Codex", "remote_codex", &mut remote.codex_sandbox, &["read-only", "workspace-write", "danger-full-access"][..]),
-                    ("agy", "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
+                    (ProviderId::Agy.display_name(), "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([72.0, ui.spacing().interact_size.y], egui::Label::new(RichText::new(label).strong()));
+                        ui.add_sized([96.0, ui.spacing().interact_size.y], egui::Label::new(RichText::new(label).strong()));
                         egui::ComboBox::from_id_salt(id)
                             .selected_text(value.as_str())
                             .show_ui(ui, |ui| {

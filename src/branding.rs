@@ -10,7 +10,6 @@ use windows_sys::Win32::{
 const APP_ID: windows_sys::core::PCWSTR = windows_sys::w!("AISwitching.App");
 pub const PRIMARY: Color32 = Color32::from_rgb(79, 70, 229);
 pub const VIOLET: Color32 = Color32::from_rgb(139, 92, 246);
-pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 
 pub fn init_taskbar() {
     unsafe { SetCurrentProcessExplicitAppUserModelID(APP_ID) };
