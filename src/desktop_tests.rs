@@ -432,3 +432,48 @@ fn discovery_matches_active_agy_credential_across_legacy_and_unified_stores() {
         assert_eq!(core.displayed_active_id(pid), None);
     }
 }
+
+#[test]
+fn settings_zones_and_remote_render_in_both_themes_at_minimum_size() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0),
+        MIN_WINDOW_SIZE,
+        Ok(Default::default()),
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    for theme in [settings::Theme::Dark, settings::Theme::Light] {
+        app.core.lock().unwrap().settings.theme = theme;
+        app.go(ActivePage::Remote);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_WINDOW_SIZE.into())),
+            ..Default::default()
+        };
+        let out = ctx.run(input.clone(), |ctx| app.update(ctx, &mut frame));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(label) if label.galley.text().ends_with(t("remote.server_title"))
+        )));
+
+        app.go(ActivePage::Settings);
+        for zone in [
+            cockpit::SettingsZone::All,
+            cockpit::SettingsZone::General,
+            cockpit::SettingsZone::Accounts,
+            cockpit::SettingsZone::Quota,
+            cockpit::SettingsZone::Notifications,
+            cockpit::SettingsZone::Data,
+        ] {
+            app.desk.settings_zone = zone;
+            let out = ctx.run(input.clone(), |ctx| app.update(ctx, &mut frame));
+            if zone == cockpit::SettingsZone::General {
+                assert!(out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Text(label) if label.galley.text().ends_with(t("settings.general_title"))
+                )));
+            }
+        }
+    }
+}

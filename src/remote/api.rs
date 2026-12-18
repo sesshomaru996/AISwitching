@@ -1085,6 +1085,14 @@ pub(super) mod tests {
         let blocked = request(server.address, &format!("POST /api/sessions/claude/fixture-session/prompt HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\nContent-Length: {}\r\n\r\n{prompt}", prompt.len()));
         assert!(blocked.starts_with("HTTP/1.0 409"), "{blocked}");
     }
+
+    #[test]
+    fn web_session_links_are_styled_without_underline() {
+        let css = include_str!("web/app.css");
+        assert!(css.contains("#live-terminal-links a"));
+        assert!(css.contains("#pending-links a"));
+        assert!(css.contains("text-decoration: none;"));
+    }
 }
 
 

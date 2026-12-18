@@ -181,16 +181,14 @@ fn title<'a>(s: &'a SessionSummary, note: Option<&'a Note>) -> &'a str {
 }
 
 fn status(ui: &mut egui::Ui, s: &SessionSummary) {
-    let (bg, fg) = if s.activity.attention() {
-        (Color32::from_rgb(77, 40, 26), Color32::from_rgb(255, 194, 150))
+    let tone = if s.activity.attention() || s.status == SessionStatus::Idle {
+        ui_theme::Tone::Warning
+    } else if s.status == SessionStatus::Running {
+        ui_theme::Tone::Success
     } else {
-        match s.status {
-            SessionStatus::Running => (Color32::from_rgb(28, 68, 48), Color32::from_rgb(125, 232, 170)),
-            SessionStatus::Idle => (Color32::from_rgb(66, 56, 26), Color32::from_rgb(245, 205, 100)),
-            SessionStatus::Finished => (Color32::from_rgb(38, 43, 54), Color32::from_rgb(190, 201, 221)),
-        }
+        ui_theme::Tone::Neutral
     };
-    badge(ui, s.activity.label(s.status), bg, fg);
+    ui_theme::status_pill(ui, tone, s.activity.label(s.status));
 }
 
 impl App {
@@ -264,15 +262,19 @@ impl App {
     pub(super) fn render_notification_options(&self, ui: &mut egui::Ui, settings: &mut AppSettings) {
         let prefs = &mut settings.session_alerts;
         ui.add_enabled_ui(settings.session_notifications_enabled, |ui| {
-            ui.collapsing(t("sx.notify"), |ui| {
+            crate::ui_theme::inset_box(ui, |ui| {
+                ui.strong(t("sx.notify"));
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut prefs.completed, t("sessions.complete"));
                     ui.checkbox(&mut prefs.stalled, t("sx.inactive"));
                     ui.checkbox(&mut prefs.errors, t("sx.error"));
                     ui.checkbox(&mut prefs.waiting, t("sx.waiting"));
                 });
-                ui.checkbox(&mut prefs.background_only, t("sx.background"));
-                ui.checkbox(&mut prefs.hide_titles, t("sx.hide"));
+                ui.add_space(4.0);
+                crate::ui_theme::toggle_row(ui, &mut prefs.background_only, t("sx.background"), None);
+                crate::ui_theme::toggle_row(ui, &mut prefs.hide_titles, t("sx.hide"), None);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(t("sx.minutes"));
                     ui.add(egui::DragValue::new(&mut prefs.min_minutes).range(0..=1440));

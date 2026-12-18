@@ -64,74 +64,54 @@ impl App {
             )
         };
         let private = settings.privacy;
-        ui.heading(display_name);
-        ui.small(format!("{} · {}", if installed { t("ui.installed") } else { t("ui.missing") }, local));
+        let p = ui_theme::palette(ui);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading(display_name);
+                ui.horizontal_wrapped(|ui| {
+                    ui_theme::status_pill(
+                        ui,
+                        if installed { ui_theme::Tone::Success } else { ui_theme::Tone::Warning },
+                        if installed { t("ui.installed") } else { t("ui.missing") },
+                    );
+                    ui.label(RichText::new(local).size(12.0).color(p.text_muted));
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!private, ui_theme::primary_button(t("ui.add_account"))).clicked() {
+                    self.login_session = None;
+                    self.login_handled = false;
+                    self.modal = Some(Modal::AddAccount { provider: pid });
+                }
+                if !profiles.is_empty() && ui.button(t("ui.check_all")).clicked() {
+                    for profile in profiles
+                        .iter()
+                        .filter(|p| !settings.archived.contains(&p.id) && p.info.auth_kind == "oauth")
+                    {
+                        self.start_quota_check(profile, ctx);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
         self.local_banner(ui, pid);
         self.suggest(ui, pid, ctx);
-        ui.horizontal_wrapped(|ui| {
-            if !profiles.is_empty() && ui.button(t("ui.check_all")).clicked() {
-                for profile in profiles
-                    .iter()
-                    .filter(|p| !settings.archived.contains(&p.id) && p.info.auth_kind == "oauth")
-                {
-                    self.start_quota_check(profile, ctx);
-                }
-            }
-            let add_btn = egui::Button::new(RichText::new(t("ui.add_account")).color(Color32::WHITE))
-                .fill(branding::PRIMARY)
-                .corner_radius(6.0);
-            if ui.add_enabled(!private, add_btn).clicked() {
-                self.login_session = None;
-                self.login_handled = false;
-                self.modal = Some(Modal::AddAccount { provider: pid });
-            }
-            if ui.selectable_label(settings.compact, t("desk.compact")).clicked() {
-                self.edit_preferences(|s| s.compact = !s.compact);
-            }
-            ui.toggle_value(&mut self.desk.archived, t("desk.archived"));
-            if !private {
-                let groups: std::collections::BTreeSet<_> =
-                    profiles.iter().filter_map(|p| settings.groups.get(&p.id)).collect();
-                if !groups.is_empty() || !self.desk.group.is_empty() {
-                    egui::ComboBox::from_id_salt("account_groups")
-                        .selected_text(if self.desk.group.is_empty() {
-                            t("desk.group")
-                        } else {
-                            &self.desk.group
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.desk.group, String::new(), t("desk.all"));
-                            for group in groups {
-                                ui.selectable_value(&mut self.desk.group, group.clone(), group);
-                            }
-                        });
-                }
-            }
-        });
 
         // Codex keyring/auto warning banner
         if pid == ProviderId::Codex {
             if let Some(mode @ ("keyring" | "auto")) = codex_mode.as_deref() {
                 ui.add_space(8.0);
                 let mut switch_to_file = false;
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(56, 44, 22))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(190, 145, 45)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(tr!("ui.storage_warning", mode = mode))
-                                    .color(Color32::from_rgb(252, 224, 150))
-                                    .size(12.5),
-                            );
-                            if ui.button(t("ui.use_file")).clicked() {
-                                switch_to_file = true;
-                            }
-                        });
-                    });
+                ui_theme::banner(
+                    ui,
+                    ui_theme::Tone::Warning,
+                    &tr!("ui.storage_warning", mode = mode),
+                    |ui| {
+                        if ui.button(t("ui.use_file")).clicked() {
+                            switch_to_file = true;
+                        }
+                    },
+                );
                 if switch_to_file {
                     self.action_switch_codex_to_file_mode();
                 }
@@ -144,59 +124,71 @@ impl App {
                 pid == ProviderId::Codex && matches!(codex_mode.as_deref(), Some("keyring" | "auto"));
             if !skip_dup && !private {
                 ui.add_space(8.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(56, 30, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(175, 70, 70)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("⚠ {warning}"))
-                                .color(Color32::from_rgb(250, 185, 185))
-                                .size(12.5),
-                        );
-                    });
+                ui_theme::banner(ui, ui_theme::Tone::Danger, &format!("⚠ {warning}"), |_| {});
             }
         }
 
         ui.add_space(10.0);
 
-        if !profiles.is_empty() || !self.filter.query.is_empty() || self.filter.color_tag.is_some() {
+        ui_theme::inset_box(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter.query)
-                        .desired_width(210.0)
-                        .hint_text(t("ui.search_profiles")),
-                );
-                if !self.filter.query.is_empty() && ui.button("×").clicked() {
-                    self.filter.query.clear();
-                }
+                if !profiles.is_empty() || !self.filter.query.is_empty() || self.filter.color_tag.is_some() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter.query)
+                            .desired_width(195.0)
+                            .hint_text(t("ui.search_profiles")),
+                    );
+                    if !self.filter.query.is_empty() && ui.button("×").clicked() {
+                        self.filter.query.clear();
+                    }
 
-                let tag_label = self.filter.color_tag.map(|t| t.label()).unwrap_or(t("ui.all_tags"));
-                egui::ComboBox::from_id_salt("filter_color_tag").selected_text(tag_label).show_ui(
-                    ui,
-                    |ui| {
-                        ui.selectable_value(&mut self.filter.color_tag, None, t("ui.all_tags"));
-                        for tag in ALL_COLOR_TAGS {
-                            if tag == ColorTag::None {
-                                continue;
+                    let tag_label = self.filter.color_tag.map(|t| t.label()).unwrap_or(t("ui.all_tags"));
+                    egui::ComboBox::from_id_salt("filter_color_tag").selected_text(tag_label).show_ui(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(&mut self.filter.color_tag, None, t("ui.all_tags"));
+                            for tag in ALL_COLOR_TAGS {
+                                if tag == ColorTag::None {
+                                    continue;
+                                }
+                                ui.selectable_value(&mut self.filter.color_tag, Some(tag), tag.label());
                             }
-                            ui.selectable_value(&mut self.filter.color_tag, Some(tag), tag.label());
-                        }
-                    },
-                );
+                        },
+                    );
 
-                egui::ComboBox::from_id_salt("sort_profiles")
-                    .selected_text(tr!("ui.sort", sort = self.filter.sort.label()))
-                    .show_ui(ui, |ui| {
-                        for sort in ProfileSort::ALL {
-                            ui.selectable_value(&mut self.filter.sort, sort, sort.label());
-                        }
-                    });
+                    egui::ComboBox::from_id_salt("sort_profiles")
+                        .selected_text(tr!("ui.sort", sort = self.filter.sort.label()))
+                        .show_ui(ui, |ui| {
+                            for sort in ProfileSort::ALL {
+                                ui.selectable_value(&mut self.filter.sort, sort, sort.label());
+                            }
+                        });
+                }
+                if ui.selectable_label(settings.compact, t("desk.compact")).clicked() {
+                    self.edit_preferences(|s| s.compact = !s.compact);
+                }
+                ui.toggle_value(&mut self.desk.archived, t("desk.archived"));
+                if !private {
+                    let groups: std::collections::BTreeSet<_> =
+                        profiles.iter().filter_map(|p| settings.groups.get(&p.id)).collect();
+                    if !groups.is_empty() || !self.desk.group.is_empty() {
+                        egui::ComboBox::from_id_salt("account_groups")
+                            .selected_text(if self.desk.group.is_empty() {
+                                t("desk.group")
+                            } else {
+                                &self.desk.group
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.desk.group, String::new(), t("desk.all"));
+                                for group in groups {
+                                    ui.selectable_value(&mut self.desk.group, group.clone(), group);
+                                }
+                            });
+                    }
+                }
             });
-            ui.add_space(8.0);
-        }
+        });
+        ui.add_space(10.0);
 
         let mut filtered_profiles: Vec<Profile> =
             store::filter_and_sort_profiles(&profiles, &self.filter, &quotas)
@@ -316,59 +308,56 @@ impl App {
                 });
                 continue;
             }
+            let (_, active_border, active_fg) = p.tone(ui_theme::Tone::Success);
             let border = if is_active {
-                Stroke::new(1.2_f32, Color32::from_rgb(76, 165, 118))
+                Stroke::new(1.25_f32, active_border)
             } else {
-                ui.visuals().widgets.noninteractive.bg_stroke
+                Stroke::new(1.0_f32, p.border)
             };
 
-            egui::Frame::NONE
-                .fill(ui.visuals().faint_bg_color.blend(cockpit::provider_color(ui, pid).gamma_multiply(0.07)))
+            let card_resp = egui::Frame::NONE
+                .fill(p.surface)
                 .stroke(border)
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(12))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::same(13))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
 
                     // Keep the name and badges separate from the action row.
                     ui.horizontal_wrapped(|ui| {
+                        if is_active {
+                            ui.add_space(4.0);
+                        }
                         if let Some((r, g, b)) = profile.color_tag.rgb() {
                             ui.colored_label(Color32::from_rgb(r, g, b), "●");
                         }
-                        ui.strong(&display);
+                        ui.label(RichText::new(&display).strong().color(p.text_strong));
                         if settings.favorites.contains(&profile.id) {
-                            ui.small(t("desk.pinned"));
+                            ui_theme::status_pill(ui, ui_theme::Tone::Warning, t("desk.pinned"));
                         }
                         if !private && let Some(group) = settings.groups.get(&profile.id) {
-                            ui.small(group);
+                            ui_theme::status_pill(ui, ui_theme::Tone::Neutral, group);
                         }
                         if !is_active && selected == Some(profile.id) {
-                            ui.small(t("desk.selected"));
+                            ui_theme::status_pill(ui, ui_theme::Tone::Neutral, t("desk.selected"));
                         }
                         if let Some((r, g, b)) = profile.color_tag.rgb() {
-                            badge(
-                                ui,
-                                profile.color_tag.label(),
-                                Color32::from_rgb(r / 4, g / 4, b / 4),
-                                Color32::from_rgb(r, g, b),
-                            );
+                            let tag_fg = Color32::from_rgb(r, g, b);
+                            let tag_bg = if p.dark {
+                                Color32::from_rgb(r / 4, g / 4, b / 4)
+                            } else {
+                                p.surface_subtle
+                            };
+                            badge(ui, profile.color_tag.label(), tag_bg, tag_fg);
                         }
                         if is_active {
-                            badge(
-                                ui,
-                                t("desk.in_use"),
-                                Color32::from_rgb(30, 74, 52),
-                                Color32::from_rgb(125, 232, 170),
-                            );
+                            ui_theme::status_pill(ui, ui_theme::Tone::Success, t("desk.in_use"));
                         }
-                        badge(ui, plan, Color32::from_rgb(40, 50, 74), Color32::from_rgb(156, 195, 255));
+                        ui_theme::status_pill(ui, ui_theme::Tone::Info, plan);
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        let switch_btn =
-                            egui::Button::new(RichText::new(t("ui.switch")).color(Color32::WHITE).strong())
-                                .fill(Color32::from_rgb(46, 118, 86))
-                                .corner_radius(5.0);
+                        let switch_btn = ui_theme::primary_button(t("ui.switch"));
                         if ui.add_enabled(!self.desk.archived, switch_btn).clicked() {
                             pending_switch = Some(profile.id);
                         }
@@ -396,7 +385,7 @@ impl App {
                                 profile.color_tag,
                             ));
                         }
-                        if ui.button(t("ui.delete")).clicked() {
+                        if ui.add(ui_theme::danger_button(ui, t("ui.delete"))).clicked() {
                             pending_delete = Some((profile.id, profile.name.clone()));
                         }
                     });
@@ -458,7 +447,13 @@ impl App {
                     if expanded {
                         ui.push_id(profile.id, |ui| self.details(ui, profile, quota_entry, &settings));
                     }
-                });
+                })
+                .response;
+            if is_active {
+                let r = card_resp.rect;
+                let stripe = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 3.5, r.max.y));
+                ui.painter().rect_filled(stripe, egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, active_fg);
+            }
             ui.add_space(8.0);
         }
 

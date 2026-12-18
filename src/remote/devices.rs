@@ -145,18 +145,24 @@ impl Devices {
         let mut change = None;
         for (&id, device) in &self.devices {
             if device.expires <= now { continue; }
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("{} · {:.8}", device.name, id.to_string()));
-                if let Some(time) = chrono::DateTime::from_timestamp(device.last_seen, 0) {
-                    ui.weak(time.with_timezone(&Local).format("%d/%m %H:%M").to_string());
-                }
-                let mut role = device.role;
-                role.select(ui, id);
-                if role != device.role {
-                    change = Some((id, Some(role)));
-                }
-                if ui.button(t("devices.revoke")).clicked() { change = Some((id, None)); }
+            crate::ui_theme::inset_box(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let p = crate::ui_theme::palette(ui);
+                    ui.strong(format!("{} · {:.8}", device.name, id.to_string()));
+                    if let Some(time) = chrono::DateTime::from_timestamp(device.last_seen, 0) {
+                        ui.label(egui::RichText::new(time.with_timezone(&Local).format("%d/%m %H:%M").to_string()).size(12.0).color(p.text_muted));
+                    }
+                    let mut role = device.role;
+                    role.select(ui, id);
+                    if role != device.role {
+                        change = Some((id, Some(role)));
+                    }
+                    if ui.add(crate::ui_theme::danger_button(ui, t("devices.revoke"))).clicked() {
+                        change = Some((id, None));
+                    }
+                });
             });
+            ui.add_space(4.0);
         }
         if let Some((id, role)) = change {
             self.failed = match role {

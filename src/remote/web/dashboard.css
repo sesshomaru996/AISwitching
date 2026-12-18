@@ -39,7 +39,8 @@
 }
 #remote-pull { top: calc(56px + env(safe-area-inset-top)); }
 #remote-toast { bottom: calc(80px + env(safe-area-inset-bottom)); }
-#remote-toast a { color: var(--text); }
+#remote-toast a { color: var(--text); text-decoration: none; display: block; }
+#remote-toast a:hover { color: var(--cyan); }
 .live-summary { display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
 .live-summary a { text-decoration:none; }
 .live-summary, .stats-content small, .stats-section-card small { font-size:13px; color:var(--text-muted); }

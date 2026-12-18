@@ -1,5 +1,16 @@
 use super::*;
-use settings::{Detection, Theme};
+use settings::Theme;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsZone {
+    #[default]
+    All,
+    General,
+    Accounts,
+    Quota,
+    Notifications,
+    Data,
+}
 
 #[derive(Default)]
 pub(super) struct Desk {
@@ -11,6 +22,7 @@ pub(super) struct Desk {
     pub detail: Option<Uuid>,
     pub archived: bool,
     pub group: String,
+    pub settings_zone: SettingsZone,
     palette: bool,
     query: String,
     theme: Option<(Theme, bool)>,
@@ -62,15 +74,25 @@ fn nav_button(ui: &mut egui::Ui, icon: char, label: &str, suffix: &str, selected
     } else {
         label.to_owned()
     };
+    let p = ui_theme::palette(ui);
     let mut button = egui::Button::new(title)
         .min_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 6.))
         .corner_radius(7)
         .selected(selected)
         .truncate();
     if !suffix.is_empty() {
-        button = button.shortcut_text(RichText::new(suffix).size(12.).color(ui.visuals().text_color()));
+        button = button.shortcut_text(RichText::new(suffix).size(11.5).color(p.text_muted));
     }
-    ui.add(button).clicked()
+    let response = ui.add(button);
+    if selected {
+        let r = response.rect;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(r.min.x + 2.0, r.min.y + 5.0),
+            egui::pos2(r.min.x + 5.0, r.max.y - 5.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, p.primary);
+    }
+    response.clicked()
 }
 
 impl App {
@@ -115,42 +137,7 @@ impl App {
                 Theme::Light => egui::ThemePreference::Light,
                 Theme::System => egui::ThemePreference::System,
             });
-            ctx.all_styles_mut(|style| {
-                style.spacing.item_spacing = if compact { egui::vec2(6., 4.) } else { egui::vec2(8., 7.) };
-                style.spacing.interact_size.y = if compact { 24. } else { 30. };
-                style.spacing.button_padding = if compact { egui::vec2(7., 2.) } else { egui::vec2(10., 4.) };
-                style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(21.));
-                style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
-                let v = &mut style.visuals;
-                let rgb = Color32::from_rgb;
-                let dark = v.dark_mode;
-                v.panel_fill = if dark { rgb(15, 20, 32) } else { rgb(243, 246, 252) };
-                v.faint_bg_color = if dark { rgb(25, 33, 50) } else { Color32::WHITE };
-                v.window_fill = v.faint_bg_color;
-                v.extreme_bg_color = if dark { rgb(11, 16, 27) } else { rgb(235, 240, 249) };
-                v.selection.bg_fill = if dark { rgb(49, 63, 118) } else { rgb(216, 226, 255) };
-                v.selection.stroke.color = if dark { rgb(201, 217, 255) } else { rgb(38, 62, 153) };
-                v.hyperlink_color = if dark { rgb(126, 187, 255) } else { rgb(39, 81, 188) };
-                v.warn_fg_color = if dark { rgb(255, 195, 100) } else { rgb(155, 82, 0) };
-                v.error_fg_color = if dark { rgb(255, 141, 153) } else { rgb(180, 33, 57) };
-                let border = Stroke::new(1_f32, if dark { rgb(45, 56, 78) } else { rgb(215, 223, 237) });
-                v.window_stroke = border;
-                v.widgets.noninteractive.bg_stroke = border;
-                let ink = if dark { rgb(215, 225, 241) } else { rgb(35, 48, 73) };
-                v.widgets.noninteractive.fg_stroke.color = ink;
-                v.widgets.inactive.fg_stroke.color = ink;
-                v.widgets.inactive.weak_bg_fill = if dark { rgb(36, 46, 67) } else { rgb(229, 235, 247) };
-                v.widgets.hovered.weak_bg_fill = if dark { rgb(54, 70, 101) } else { rgb(211, 224, 249) };
-                for w in [
-                    &mut v.widgets.inactive,
-                    &mut v.widgets.hovered,
-                    &mut v.widgets.active,
-                    &mut v.widgets.noninteractive,
-                ] {
-                    w.corner_radius = egui::CornerRadius::same(7);
-                    w.expansion = 0.;
-                }
-            });
+            ui_theme::apply_style(ctx, compact);
         }
         if privacy && !self.stats.privacy {
             self.show_log_panel = false;
@@ -168,10 +155,16 @@ impl App {
         }
     }
     pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
+        let p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
         egui::SidePanel::left("navigation")
             .exact_width(212.)
             .resizable(false)
-            .frame(egui::Frame::NONE.fill(ctx.style().visuals.faint_bg_color).inner_margin(10))
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(10),
+            )
             .show(ctx, |ui| {
                 if ui.available_height() < 640. {
                     ui.spacing_mut().item_spacing.y = 4.;
@@ -180,7 +173,7 @@ impl App {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(4.);
                     ui.horizontal(|ui| {
-                        ui.image((self.logo.id(), egui::vec2(30., 30.)));
+                        ui.image((self.logo.id(), egui::vec2(28., 28.)));
                         ui.heading("AISwitching");
                     });
                     ui.add_space(8.);
@@ -193,14 +186,16 @@ impl App {
                     {
                         self.page = self.desk.back.pop().unwrap();
                     }
+                    ui.add_space(4.);
                     ui.separator();
                     let nav = |ui: &mut egui::Ui, app: &mut App, page, icon, label: &str, suffix: &str| {
                         if nav_button(ui, icon, label, suffix, app.page == page) {
                             app.go(page);
                         }
                     };
+                    ui_theme::section_eyebrow(ui, t("nav.workspace"));
                     nav(ui, self, ActivePage::Overview, '\u{E80F}', t("desk.overview"), "");
-                    ui.small(t("desk.accounts"));
+                    ui_theme::section_eyebrow(ui, t("desk.accounts"));
                     for pid in ALL_PROVIDERS {
                         let suffix = {
                             let c = self.core.lock().unwrap();
@@ -236,7 +231,7 @@ impl App {
                         };
                         nav(ui, self, ActivePage::Provider(pid), icon, pid.display_name(), &suffix);
                     }
-                    ui.separator();
+                    ui_theme::section_eyebrow(ui, t("nav.tools"));
                     let n = {
                         let st = self.sessions_state.lock().unwrap();
                         format!("{}/{}", st.stats.running_sessions, st.stats.total_sessions)
@@ -250,20 +245,24 @@ impl App {
                     {
                         self.show_log_panel = !self.show_log_panel;
                     }
+                    ui.add_space(6.);
                     ui.separator();
+                    ui.add_space(4.);
                     let mut private = self.stats.privacy;
-                    if ui.checkbox(&mut private, t("desk.privacy")).changed() {
+                    if ui_theme::toggle_row(ui, &mut private, t("desk.privacy"), None).changed() {
                         self.edit_preferences(|s| s.privacy = private);
                     }
+                    ui.add_space(2.);
                     if nav_button(ui, '\u{E72C}', t("main.refresh"), "", false) {
                         self.core.lock().unwrap().refresh_all_statuses();
                         self.sync_tray();
                         let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
                     }
-                    ui.small(t("desk.stale"));
+                    ui.label(RichText::new(t("desk.stale")).size(11.0).color(p.text_muted));
                     let count = self.core.lock().unwrap().terminals.len();
                     if count > 0 {
-                        ui.small(format!("{}: {count}", t("desk.active_terminals")));
+                        ui.add_space(2.);
+                        ui_theme::status_pill(ui, ui_theme::Tone::Info, &format!("{}: {count}", t("desk.active_terminals")));
                     }
                 });
             });
@@ -272,41 +271,38 @@ impl App {
         egui::ScrollArea::vertical().id_salt("home").show(ui, |ui| self.overview_body(ui, ctx));
     }
     fn overview_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
+        let p = ui_theme::palette(ui);
+        ui.horizontal(|ui| {
             ui.heading(t("desk.overview"));
-            if !self.stats.privacy && ui.button(t("desk.check")).clicked() {
-                let mut c = self.core.lock().unwrap();
-                c.refresh_all_statuses();
-                self.desk.review = Some(
-                    ALL_PROVIDERS
-                        .into_iter()
-                        .filter(|&pid| c.displayed_active_id(pid).is_none())
-                        .filter_map(|pid| {
-                            let status = c.statuses.get(&pid)?;
-                            if status.warning.is_some() {
-                                return None;
-                            }
-                            Some((
-                                pid,
-                                status.label.clone().unwrap_or_default(),
-                                c.discovery.fingerprints.get(&pid)?.clone(),
-                                true,
-                            ))
-                        })
-                        .collect(),
-                );
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(t("ui.check_now")).color(Color32::WHITE))
-                        .fill(branding::PRIMARY),
-                )
-                .clicked()
-            {
-                let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(ui_theme::primary_button(t("ui.check_now"))).clicked() {
+                    let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+                }
+                if !self.stats.privacy && ui.button(t("desk.check")).clicked() {
+                    let mut c = self.core.lock().unwrap();
+                    c.refresh_all_statuses();
+                    self.desk.review = Some(
+                        ALL_PROVIDERS
+                            .into_iter()
+                            .filter(|&pid| c.displayed_active_id(pid).is_none())
+                            .filter_map(|pid| {
+                                let status = c.statuses.get(&pid)?;
+                                if status.warning.is_some() {
+                                    return None;
+                                }
+                                Some((
+                                    pid,
+                                    status.label.clone().unwrap_or_default(),
+                                    c.discovery.fingerprints.get(&pid)?.clone(),
+                                    true,
+                                ))
+                            })
+                            .collect(),
+                    );
+                }
+            });
         });
-        self.health_ui(ui);
+        ui.add_space(8.);
         let sessions = self.sessions_state.lock().unwrap().sessions.clone();
         let mut running: Vec<_> = sessions
             .iter()
@@ -360,31 +356,38 @@ impl App {
                 (t("desk.low"), low.to_string()),
                 (t("desk.attention"), issues.to_string()),
             ]) {
-                egui::Frame::group(col.style())
-                    .inner_margin(10)
+                let cp = ui_theme::palette(col);
+                let resp = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 12))
                     .corner_radius(10)
-                    .fill(col.visuals().faint_bg_color.blend(accent.gamma_multiply(0.08)))
-                    .stroke(Stroke::new(1_f32, accent.gamma_multiply(0.42)))
+                    .fill(cp.surface)
+                    .stroke(Stroke::new(1.0_f32, cp.border))
                     .show(col, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.vertical_centered(|ui| {
-                            ui.add(egui::Label::new(RichText::new(label).size(12.)).truncate())
+                            ui.add(egui::Label::new(RichText::new(label).size(11.5).color(cp.text_muted)).truncate())
                                 .on_hover_text(label);
-                            ui.label(RichText::new(value).size(23.).strong().color(accent));
+                            ui.add_space(2.);
+                            ui.label(RichText::new(value).size(24.).strong().color(accent));
                         });
-                    });
+                    })
+                    .response;
+                let r = resp.rect;
+                let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + 3.0));
+                col.painter().rect_filled(bar, egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, accent);
             }
         });
-        ui.add_space(6.);
-        ui.strong(format!("{}  ·  {total}", t("desk.accounts")));
+        ui.add_space(10.);
+        ui_theme::section_eyebrow(ui, &format!("{}  ·  {total}", t("desk.accounts")));
+        ui.add_space(4.);
         for pid in ALL_PROVIDERS {
             ui.push_id(pid, |ui| {
                 let accent = provider_color(ui, pid);
-                egui::Frame::group(ui.style())
+                let resp = egui::Frame::NONE
                     .corner_radius(10)
-                    .inner_margin(12)
-                    .fill(ui.visuals().faint_bg_color.blend(accent.gamma_multiply(0.08)))
-                    .stroke(Stroke::new(1_f32, accent.gamma_multiply(0.45)))
+                    .inner_margin(egui::Margin::same(13))
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         let (id, label, entry, endpoint, plan) = {
@@ -399,10 +402,13 @@ impl App {
                             (id, label, entry.cloned(), endpoint.filter(|_| !c.settings.privacy).cloned(), plan)
                         };
                         ui.horizontal_wrapped(|ui| {
+                            ui.add_space(4.);
                             if ui
                                 .add_sized(
                                     [104., ui.spacing().interact_size.y],
-                                    egui::Button::new(RichText::new(pid.display_name()).color(accent).strong()),
+                                    egui::Button::new(RichText::new(pid.display_name()).color(accent).strong())
+                                        .fill(p.surface_subtle)
+                                        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.45))),
                                 )
                                 .clicked()
                             {
@@ -412,98 +418,171 @@ impl App {
                                     self.go(ActivePage::Provider(pid))
                                 }
                             }
-                            ui.strong(label);
+                            ui.label(RichText::new(label).strong().color(p.text_strong));
                             if let Some(plan) = plan {
-                                ui.colored_label(accent, plan);
+                                ui_theme::status_pill(ui, ui_theme::Tone::Info, &plan);
                             }
                             if let Some(e) = &entry {
                                 ui.label(e.summary(pid));
-                                ui.small(e.age(Utc::now()));
+                                ui.label(RichText::new(e.age(Utc::now())).size(11.5).color(p.text_muted));
                                 render_cached_error(ui, e, pid, true);
                             } else if id.is_none()
                                 && !self.stats.privacy
-                                && ui.button(t("ui.add_account")).clicked()
+                                && ui.add(ui_theme::primary_button(t("ui.add_account"))).clicked()
                             {
                                 self.modal = Some(Modal::AddAccount { provider: pid });
                             }
                         });
                         if let Some(p) = endpoint {
+                            ui.add_space(4.);
                             self.endpoint_overview(ui, &p);
                         }
                         if let Some(w) = entry.as_ref().and_then(|e| e.window()).filter(|w| !w.disabled) {
+                            ui.add_space(5.);
                             let c = if w.remaining_percent < 20. {
                                 ui.visuals().warn_fg_color
                             } else {
                                 Color32::from_rgb(54, 168, 143)
                             };
                             ui.add(
-                                egui::ProgressBar::new(w.remaining_percent / 100.).desired_height(5.).fill(c),
+                                egui::ProgressBar::new(w.remaining_percent / 100.)
+                                    .desired_height(6.)
+                                    .corner_radius(3.)
+                                    .fill(c),
                             );
                         }
                         self.local_banner(ui, pid);
                         self.suggest(ui, pid, ctx);
                         if let Some(pool) = scheduler::pool(&self.core.lock().unwrap(), pid) {
+                            ui.add_space(4.);
                             pool.show(ui);
                         }
-                    });
+                    })
+                    .response;
+                let r = resp.rect;
+                let stripe = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 3.5, r.max.y));
+                ui.painter().rect_filled(stripe, egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, accent);
             });
+            ui.add_space(6.);
         }
         if !attention.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for (pid, id, label, reason) in attention {
-                    if ui.link(format!("{} · {label} · {reason}", pid.display_name())).clicked() {
-                        self.open_profile(pid, id);
-                    }
-                }
-            });
-        }
-        if let Some(week) = self.stats.week().filter(|v| v.iter().any(|&n| n > 0)) {
-            ui.separator();
-            ui.strong(t("desk.trend"));
-            let peak = *week.iter().max().unwrap() as f32;
-            ui.columns(7, |cols| {
-                for (i, col) in cols.iter_mut().enumerate() {
-                    let day = Local::now().date_naive() - chrono::Duration::days(6 - i as i64);
-                    let n = week[i];
-                    col.vertical_centered(|ui| {
-                        let h = 45. * n as f32 / peak;
-                        ui.add_space(45. - h);
-                        let response = ui.add_sized(
-                            [ui.available_width(), h + 23.],
-                            egui::Button::new(sessions::format_token_count(n))
-                                .fill(ui.visuals().selection.bg_fill),
-                        );
-                        if response.on_hover_text(format!("{day} · {n}")).clicked() {
-                            self.stats.filter_day(day);
-                            self.go(ActivePage::Stats);
+            ui_theme::inset_box(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (pid, id, label, reason) in attention {
+                        if ui.link(format!("{} · {label} · {reason}", pid.display_name())).clicked() {
+                            self.open_profile(pid, id);
                         }
-                        ui.small(day.format("%d/%m").to_string());
-                    });
-                }
+                    }
+                });
             });
+            ui.add_space(6.);
         }
-        ui.separator();
-        ui.strong(t("desk.live"));
-        if running.is_empty() {
-            ui.weak(t("desk.no_running"));
-        }
-        for s in running.iter().take(10) {
-            let title = if self.stats.privacy { "•••" } else { &s.title };
-            if ui
-                .add(
-                    egui::Button::new(format!(
-                        "{}   ·   {}   ·   {title}",
-                        s.tool.display_name(),
-                        s.activity.label(s.status)
-                    ))
-                    .truncate(),
-                )
-                .clicked()
-            {
-                self.open_session(s.key());
+        ui_theme::inset_box(ui, |ui| {
+            self.health_ui(ui);
+        });
+        if let Some(week) = self.stats.week().filter(|v| v.iter().any(|&n| n > 0)) {
+            ui.add_space(10.);
+            let mut clicked_day = None;
+            let mut go_stats = false;
+            ui_theme::section_card(
+                ui,
+                Some('\u{E9D2}'),
+                t("desk.trend"),
+                None,
+                |ui| {
+                    if ui.link(t("main.stats")).clicked() {
+                        go_stats = true;
+                    }
+                },
+                |ui| {
+                    let peak = (*week.iter().max().unwrap()).max(1) as f32;
+                    ui.columns(7, |cols| {
+                        for (i, col) in cols.iter_mut().enumerate() {
+                            let day = Local::now().date_naive() - chrono::Duration::days(6 - i as i64);
+                            let n = week[i];
+                            let cp = ui_theme::palette(col);
+                            col.vertical_centered(|ui| {
+                                ui.label(RichText::new(sessions::format_token_count(n)).size(11.0).color(cp.text_muted));
+                                let max_h = 56.0;
+                                let bar_h = if n == 0 { 4.0 } else { (max_h * n as f32 / peak).max(6.0) };
+                                let (slot, response) = ui.allocate_exact_size(
+                                    egui::vec2((ui.available_width() - 6.0).max(14.0), max_h),
+                                    egui::Sense::click(),
+                                );
+                                let bar_rect = egui::Rect::from_min_max(
+                                    egui::pos2(slot.min.x, slot.max.y - bar_h),
+                                    slot.max,
+                                );
+                                let fill = if response.hovered() {
+                                    cp.primary
+                                } else if n == 0 {
+                                    cp.surface_subtle
+                                } else {
+                                    ui.visuals().selection.bg_fill
+                                };
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    egui::CornerRadius { nw: 5, ne: 5, sw: 2, se: 2 },
+                                    fill,
+                                );
+                                let response = response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("{day} · {n}"));
+                                if response.clicked() {
+                                    clicked_day = Some(day);
+                                }
+                                ui.label(RichText::new(day.format("%d/%m").to_string()).size(11.0).color(cp.text_muted));
+                            });
+                        }
+                    });
+                },
+            );
+            if let Some(day) = clicked_day {
+                self.stats.filter_day(day);
+                self.go(ActivePage::Stats);
+            } else if go_stats {
+                self.go(ActivePage::Stats);
             }
         }
-        if ui.link(t("main.stats")).clicked() {
+        ui.add_space(10.);
+        let mut open_key = None;
+        let mut open_stats = false;
+        let privacy = self.stats.privacy;
+        ui_theme::section_card(
+            ui,
+            Some('\u{E8B7}'),
+            t("desk.live"),
+            None,
+            |ui| {
+                if ui.link(t("main.stats")).clicked() {
+                    open_stats = true;
+                }
+            },
+            |ui| {
+                if running.is_empty() {
+                    ui.label(RichText::new(t("desk.no_running")).color(p.text_muted));
+                }
+                for s in running.iter().take(10) {
+                    let title = if privacy { "•••" } else { &s.title };
+                    let resp = ui.add(
+                        egui::Button::new(format!(
+                            "{}   ·   {}   ·   {title}",
+                            s.tool.display_name(),
+                            s.activity.label(s.status)
+                        ))
+                        .min_size(egui::vec2(ui.available_width(), 28.0))
+                        .fill(p.surface_subtle)
+                        .truncate(),
+                    );
+                    if resp.clicked() {
+                        open_key = Some(s.key());
+                    }
+                }
+            },
+        );
+        if let Some(key) = open_key {
+            self.open_session(key);
+        } else if open_stats {
             self.go(ActivePage::Stats);
         }
     }
@@ -549,46 +628,6 @@ impl App {
                 self.action_request_switch(pid, suggestion.to, ctx);
             }
         });
-    }
-    pub(super) fn desktop_settings(&mut self, ui: &mut egui::Ui, s: &mut AppSettings) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(t("desk.theme"));
-            for (mode, label) in [
-                (Theme::System, t("desk.system")),
-                (Theme::Light, t("desk.light")),
-                (Theme::Dark, t("desk.dark")),
-            ] {
-                ui.selectable_value(&mut s.theme, mode, label);
-            }
-            ui.checkbox(&mut s.compact, t("desk.compact"));
-            ui.checkbox(&mut s.privacy, t("desk.privacy"));
-            ui.checkbox(&mut s.tray_alert_icon, t("desk.tray_alert"));
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(t("desk.local"));
-            for (mode, label) in [
-                (Detection::Off, t("desk.off")),
-                (Detection::Ask, t("desk.ask")),
-                (Detection::Auto, t("desk.auto")),
-            ] {
-                ui.selectable_value(&mut s.detection, mode, label);
-            }
-        });
-        ui.small(t("desk.local_hint"));
-        let profiles: Vec<_> = self
-            .core
-            .lock()
-            .unwrap()
-            .vault
-            .profiles()
-            .iter()
-            .filter(|p| !s.archived.contains(&p.id))
-            .cloned()
-            .collect();
-        ui.separator();
-        scheduler::settings_ui(ui, s, &profiles);
-        self.render_notification_options(ui, s);
     }
 }
 impl AppCore {

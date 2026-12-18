@@ -33,6 +33,7 @@ mod inventory;
 mod stats;
 mod store;
 mod tray;
+mod ui_theme;
 mod vault_crypto;
 mod wincred;
 
@@ -75,29 +76,33 @@ const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 fn show_pairing(ui: &mut egui::Ui, pairing: &remote::auth::Pairing, remaining: u64) -> bool {
     let mut cancel = false;
     ui.ctx().request_repaint_after(Duration::from_secs(1));
-    ui.horizontal_wrapped(|ui| {
-        let width = pairing.qr.width();
-        let px = ui.ctx().pixels_per_point();
-        let cell = (4.0 * px).round().max(1.0) / px;
-        let side = (width + 8) as f32 * cell;
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
-        for y in 0..width {
-            for x in 0..width {
-                if pairing.qr[(x, y)] == qrcode::Color::Dark {
-                    let at = rect.min + egui::vec2((x + 4) as f32, (y + 4) as f32) * cell;
-                    ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::Vec2::splat(cell)), 0.0, egui::Color32::BLACK);
+    ui_theme::inset_box(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let width = pairing.qr.width();
+            let px = ui.ctx().pixels_per_point();
+            let cell = (4.0 * px).round().max(1.0) / px;
+            let side = (width + 8) as f32 * cell;
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 6.0, egui::Color32::WHITE);
+            for y in 0..width {
+                for x in 0..width {
+                    if pairing.qr[(x, y)] == qrcode::Color::Dark {
+                        let at = rect.min + egui::vec2((x + 4) as f32, (y + 4) as f32) * cell;
+                        ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::Vec2::splat(cell)), 0.0, egui::Color32::BLACK);
+                    }
                 }
             }
-        }
-        ui.vertical(|ui| {
-            ui.monospace(pairing.url.split('#').next().unwrap_or_default());
-            ui.label(egui::RichText::new(format!("{} {}", &pairing.code[..4], &pairing.code[4..])).monospace().size(27.0));
-            ui.label(format!("{:02}:{:02} · {}", remaining / 60, remaining % 60, t("remote.pair_note")));
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(t("remote.copy_pin")).clicked() { ui.ctx().copy_text(pairing.code.clone()); }
-                if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(pairing.url.clone()); }
-                cancel = ui.button(t("remote.pair_cancel")).clicked();
+            ui.vertical(|ui| {
+                let p = ui_theme::palette(ui);
+                ui.label(RichText::new(pairing.url.split('#').next().unwrap_or_default()).monospace().size(12.5).color(p.text_muted));
+                ui.label(egui::RichText::new(format!("{} {}", &pairing.code[..4], &pairing.code[4..])).monospace().strong().size(27.0).color(p.text_strong));
+                ui.label(RichText::new(format!("{:02}:{:02} · {}", remaining / 60, remaining % 60, t("remote.pair_note"))).size(12.0).color(p.text_muted));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t("remote.copy_pin")).clicked() { ui.ctx().copy_text(pairing.code.clone()); }
+                    if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(pairing.url.clone()); }
+                    cancel = ui.add(ui_theme::danger_button(ui, t("remote.pair_cancel"))).clicked();
+                });
             });
         });
     });
@@ -1229,27 +1234,16 @@ impl eframe::App for App {
         };
 
         // Bottom status bar
+        let bar_p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::NONE
-                    .fill(ctx.style().visuals.faint_bg_color)
-                    .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
+                    .fill(bar_p.surface)
+                    .stroke(Stroke::new(1.0_f32, bar_p.border))
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.page == ActivePage::Remote, t("remote.title")).clicked() { self.page = ActivePage::Remote; }
-                    if ui.button(t("main.backup")).clicked() {
-                        self.open_backup_folder();
-                    }
-                    let log_btn_label = if self.show_log_panel {
-                        tr!("main.hide_logs", count=log_count)
-                    } else {
-                        tr!("main.logs", count=log_count)
-                    };
-                    if ui.add_enabled(!self.stats.privacy,egui::Button::new(log_btn_label)).clicked() {
-                        self.show_log_panel = !self.show_log_panel;
-                    }
                     let dot_color = match notice.kind {
                         NoticeKind::Info => ui.visuals().hyperlink_color,
                         NoticeKind::Success => cockpit::positive(ui),
@@ -1257,11 +1251,26 @@ impl eframe::App for App {
                         NoticeKind::Error => ui.visuals().error_fg_color,
                     };
                     ui.colored_label(dot_color, "●");
-                    ui.add(
-                        egui::Label::new(RichText::new(&notice.text).size(12.5))
-                            .truncate(),
-                    )
-                    .on_hover_text(&notice.text);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let log_btn_label = if self.show_log_panel {
+                            tr!("main.hide_logs", count=log_count)
+                        } else {
+                            tr!("main.logs", count=log_count)
+                        };
+                        if ui.add_enabled(!self.stats.privacy, egui::Button::new(log_btn_label)).clicked() {
+                            self.show_log_panel = !self.show_log_panel;
+                        }
+                        if ui.button(t("main.backup")).clicked() {
+                            self.open_backup_folder();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&notice.text).size(12.5).color(bar_p.text))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&notice.text);
+                        });
+                    });
                 });
             });
 
@@ -1368,82 +1377,190 @@ impl App {
     }
 
     fn render_remote(&mut self, ui: &mut egui::Ui) {
-        ui.heading(t("remote.title"));
         let mut settings = self.core.lock().unwrap().settings.clone();
         let original = settings.remote.clone();
-        let remote = &mut settings.remote;
-        ui.checkbox(&mut remote.enabled, t("remote.enabled"));
+        let (status_tone, status_text) = if self.remote_error.is_some() {
+            (ui_theme::Tone::Danger, t("remote.error"))
+        } else if self.remote_server.is_some() {
+            (ui_theme::Tone::Success, t("remote.listening"))
+        } else {
+            (ui_theme::Tone::Neutral, t("remote.off"))
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.label(t("remote.bind"));
-            ui.add(egui::TextEdit::singleline(&mut remote.bind).desired_width(130.0));
-            ui.label(t("remote.port"));
-            ui.add(egui::DragValue::new(&mut remote.port).range(1..=65535));
-            if remote.bind != "0.0.0.0" && ui.button(t("remote.bind_all")).clicked() {
-                remote.bind = "0.0.0.0".into();
-            }
+            ui.heading(t("remote.title"));
+            ui_theme::status_pill(ui, status_tone, status_text);
         });
-        if let Some(error) = &self.remote_error { ui.colored_label(ui.visuals().error_fg_color, format!("{}: {error}", t("remote.error"))); }
-        else if let Some(server) = &self.remote_server { ui.label(format!("{}: {}", t("remote.listening"), server.address)); }
-        else { ui.label(t("remote.off")); }
+        ui.add_space(6.0);
+
         let clients = self.session_control.clients.load(Ordering::Relaxed);
         let last = self.session_control.last_request.load(Ordering::Relaxed);
-        let last = chrono::DateTime::from_timestamp(last as i64, 0).filter(|_| last != 0)
-            .map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "-".into());
-        ui.label(format!("{}: {clients}  |  {}: {last}", t("remote.clients"), t("remote.last")));
-        if let Some(server) = &mut self.remote_server {
-            ui.separator();
-            ui.strong(t("devices.title"));
-            ui.weak(t("devices.help"));
-            server.devices.lock().unwrap().show(ui);
-            ui.separator();
-            ui.strong(t("remote.pair_title"));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t("devices.permission"));
-                server.pair_role.select(ui, "pair-role");
-            });
-            ui.weak(t("remote.network_note"));
-            let endpoints = remote::endpoints(server.address);
-            if !endpoints.iter().any(|(kind, _)| *kind == remote::Network::Tailscale) {
-                ui.weak(t("remote.no_tail"));
-            }
-            let mut pairing = server.pairing.lock().unwrap();
-            for (kind, addr) in endpoints {
-                let url = format!("http://{addr}/");
+        let last = chrono::DateTime::from_timestamp(last as i64, 0)
+            .filter(|_| last != 0)
+            .map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| "-".into());
+        let remote_error = self.remote_error.clone();
+        let listening_addr = self.remote_server.as_ref().map(|s| s.address);
+
+        ui_theme::section_card(
+            ui,
+            Some('\u{E774}'),
+            t("remote.server_title"),
+            Some(t("remote.server_sub")),
+            |_| {},
+            |ui| {
+                let remote = &mut settings.remote;
+                ui_theme::toggle_row(ui, &mut remote.enabled, t("remote.enabled"), None);
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(match kind {
-                        remote::Network::Tailscale => "Tailscale",
-                        remote::Network::Lan => "LAN",
-                        remote::Network::Other => "IP",
-                    });
-                    ui.monospace(&url);
-                    if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); }
-                    if ui.button(t("remote.pair")).clicked() {
-                        let mut new = remote::auth::Pairing::new(&url, Instant::now());
-                        new.role = server.pair_role;
-                        *pairing = Some(new);
+                    ui.label(t("remote.bind"));
+                    ui.add(egui::TextEdit::singleline(&mut remote.bind).desired_width(130.0));
+                    ui.label(t("remote.port"));
+                    ui.add(egui::DragValue::new(&mut remote.port).range(1..=65535));
+                    if remote.bind != "0.0.0.0" && ui.button(t("remote.bind_all")).clicked() {
+                        remote.bind = "0.0.0.0".into();
                     }
                 });
-            }
-            if let Some(code) = pairing.as_ref() {
-                ui.label(format!("{}: {}", t("devices.permission"), code.role.label()));
-                let remaining = code.expires.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64;
-                if remaining == 0 || show_pairing(ui, code, remaining) { *pairing = None; }
-            }
-            ui.separator();
+                ui.add_space(8.0);
+                if let Some(error) = &remote_error {
+                    ui_theme::banner(
+                        ui,
+                        ui_theme::Tone::Danger,
+                        &format!("{}: {error}", t("remote.error")),
+                        |_| {},
+                    );
+                    ui.add_space(6.0);
+                }
+                ui_theme::inset_box(ui, |ui| {
+                    let p = ui_theme::palette(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(addr) = listening_addr {
+                            ui.label(RichText::new(format!("{}:", t("remote.listening"))).color(p.text_muted));
+                            ui.label(RichText::new(addr.to_string()).monospace().strong().color(p.text_strong));
+                        } else {
+                            ui.label(RichText::new(t("remote.off")).color(p.text_muted));
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("{}: {clients}  ·  {}: {last}", t("remote.clients"), t("remote.last")))
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                });
+            },
+        );
+
+        if let Some(server) = &mut self.remote_server {
+            ui.add_space(10.0);
+            ui_theme::section_card(
+                ui,
+                Some('\u{E8CC}'),
+                t("remote.pair_title"),
+                Some(t("remote.devices_sub")),
+                |_| {},
+                |ui| {
+                    let p = ui_theme::palette(ui);
+                    ui.strong(t("devices.title"));
+                    ui.label(RichText::new(t("devices.help")).size(12.0).color(p.text_muted));
+                    ui.add_space(6.0);
+                    server.devices.lock().unwrap().show(ui);
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t("devices.permission"));
+                        server.pair_role.select(ui, "pair-role");
+                    });
+                    ui.label(RichText::new(t("remote.network_note")).size(12.0).color(p.text_muted));
+                    let endpoints = remote::endpoints(server.address);
+                    if !endpoints.iter().any(|(kind, _)| *kind == remote::Network::Tailscale) {
+                        ui.add_space(4.0);
+                        ui_theme::banner(ui, ui_theme::Tone::Warning, t("remote.no_tail"), |_| {});
+                    }
+                    ui.add_space(6.0);
+                    let mut pairing = server.pairing.lock().unwrap();
+                    for (kind, addr) in endpoints {
+                        let url = format!("http://{addr}/");
+                        ui_theme::inset_box(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let label = match kind {
+                                    remote::Network::Tailscale => "Tailscale",
+                                    remote::Network::Lan => "LAN",
+                                    remote::Network::Other => "IP",
+                                };
+                                ui_theme::status_pill(
+                                    ui,
+                                    if kind == remote::Network::Tailscale {
+                                        ui_theme::Tone::Success
+                                    } else {
+                                        ui_theme::Tone::Info
+                                    },
+                                    label,
+                                );
+                                ui.monospace(&url);
+                                if ui.button(t("remote.copy")).clicked() {
+                                    ui.ctx().copy_text(url.clone());
+                                }
+                                if ui.add(ui_theme::primary_button(t("remote.pair"))).clicked() {
+                                    let mut new = remote::auth::Pairing::new(&url, Instant::now());
+                                    new.role = server.pair_role;
+                                    *pairing = Some(new);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if let Some(code) = pairing.as_ref() {
+                        ui.add_space(4.0);
+                        ui.label(format!("{}: {}", t("devices.permission"), code.role.label()));
+                        let remaining = code.expires.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64;
+                        if remaining == 0 || show_pairing(ui, code, remaining) {
+                            *pairing = None;
+                        }
+                    }
+                },
+            );
         }
-        ui.horizontal(|ui| {
-            ui.label(t("remote.token"));
-            ui.add(egui::TextEdit::singleline(&mut remote.token).password(true).interactive(false));
-            if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(remote.token.clone()); }
-            if ui.button(t("remote.regenerate")).clicked() { remote.token = remote::auth::generate_token(); }
-        });
-        for (label, id, value, choices) in [
-            ("Claude", "remote_claude", &mut remote.claude_permission_mode, &["default", "acceptEdits", "plan", "bypassPermissions"][..]),
-            ("Codex", "remote_codex", &mut remote.codex_sandbox, &["read-only", "workspace-write", "danger-full-access"][..]),
-            ("agy", "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
-        ] {
-            ui.horizontal(|ui| { ui.label(label); egui::ComboBox::from_id_salt(id).selected_text(value.as_str()).show_ui(ui, |ui| { for choice in choices { ui.selectable_value(value, (*choice).to_owned(), *choice); } }); });
-        }
+
+        ui.add_space(10.0);
+        ui_theme::section_card(
+            ui,
+            Some('\u{E72E}'),
+            t("remote.security_title"),
+            Some(t("remote.security_sub")),
+            |_| {},
+            |ui| {
+                let remote = &mut settings.remote;
+                ui_theme::setting_row(ui, t("remote.token"), None, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut remote.token).password(true).interactive(false));
+                    if ui.button(t("remote.copy")).clicked() {
+                        ui.ctx().copy_text(remote.token.clone());
+                    }
+                    if ui.button(t("remote.regenerate")).clicked() {
+                        remote.token = remote::auth::generate_token();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+                for (label, id, value, choices) in [
+                    ("Claude", "remote_claude", &mut remote.claude_permission_mode, &["default", "acceptEdits", "plan", "bypassPermissions"][..]),
+                    ("Codex", "remote_codex", &mut remote.codex_sandbox, &["read-only", "workspace-write", "danger-full-access"][..]),
+                    ("agy", "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([72.0, ui.spacing().interact_size.y], egui::Label::new(RichText::new(label).strong()));
+                        egui::ComboBox::from_id_salt(id)
+                            .selected_text(value.as_str())
+                            .show_ui(ui, |ui| {
+                                for choice in choices {
+                                    ui.selectable_value(value, (*choice).to_owned(), *choice);
+                                }
+                            });
+                    });
+                }
+            },
+        );
+
         if settings.remote != original {
             let mut core = self.core.lock().unwrap();
             match settings::save_settings(&core.vault_root, &settings) {
@@ -1454,17 +1571,11 @@ impl App {
         }
     }
 
-    fn render_language(&mut self, ui: &mut egui::Ui) {
-        let mut choice = self.core.lock().unwrap().settings.language;
-        let original = choice;
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(t("app.language"));
-            ui.radio_value(&mut choice, Language::Auto, t("app.auto"));
-            ui.radio_value(&mut choice, Language::En, t("app.english"));
-            ui.radio_value(&mut choice, Language::Vi, t("app.vietnamese"));
-        });
-        if original == choice { return; }
+    fn apply_language_choice(&mut self, choice: Language, ctx: &egui::Context) {
         let mut core = self.core.lock().unwrap();
+        if core.settings.language == choice {
+            return;
+        }
         let mut settings = core.settings.clone();
         settings.language = choice;
         if let Err(error) = settings::save_settings(&core.vault_root, &settings) {
@@ -1479,280 +1590,350 @@ impl App {
         self.sync_tray();
         self.stats.language_changed();
         let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(t("main.title").into()));
-        ui.ctx().request_repaint();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(t("main.title").into()));
+        ctx.request_repaint();
     }
 
     fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
         let loading_count = self.core.lock().unwrap().quota_loading.len();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("ui.settings")).size(22.0).strong());
-            if ui
-                .add_enabled(loading_count == 0, egui::Button::new(t("ui.check_now")))
-                .clicked()
-            {
-                let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
-            }
+        ui.horizontal(|ui| {
+            ui.heading(t("ui.settings"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(loading_count == 0, ui_theme::primary_button(t("ui.check_now")))
+                    .clicked()
+                {
+                    let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+                }
+            });
         });
-        self.render_language(ui);
-        let (mut settings, schedule_snapshot) = {
+        ui.add_space(6.0);
+
+        ui_theme::inset_box(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (zone, key) in [
+                    (cockpit::SettingsZone::All, "settings.zone.all"),
+                    (cockpit::SettingsZone::General, "settings.zone.general"),
+                    (cockpit::SettingsZone::Accounts, "settings.zone.accounts"),
+                    (cockpit::SettingsZone::Quota, "settings.zone.quota"),
+                    (cockpit::SettingsZone::Notifications, "settings.zone.notifications"),
+                    (cockpit::SettingsZone::Data, "settings.zone.data"),
+                ] {
+                    ui_theme::segmented_pill(ui, &mut self.desk.settings_zone, zone, t(key));
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        let (mut settings, schedule_snapshot, profiles) = {
             let core = self.core.lock().unwrap();
-            (core.settings.clone(), core.scheduler.clone())
+            let profiles: Vec<_> = core
+                .vault
+                .profiles()
+                .iter()
+                .filter(|p| !core.settings.archived.contains(&p.id))
+                .cloned()
+                .collect();
+            (core.settings.clone(), core.scheduler.clone(), profiles)
         };
         let original = settings.clone();
         let prev_startup = settings.launch_on_startup;
-        ui.add_space(4.);
+        let mut lang_choice = settings.language;
+        let mut open_backup = false;
+        let mut open_export = false;
+        let mut open_import = false;
+        let zone = self.desk.settings_zone;
+        let show_zone = |z| zone == cockpit::SettingsZone::All || zone == z;
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(12).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.collapsing(RichText::new(t("desk.pricing")).strong().color(ui.visuals().hyperlink_color), |ui| {
-                    self.stats.price_editor(ui, &mut settings.prices, &mut settings.auto_refresh_prices);
-                });
-            });
-            egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(12).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.desktop_settings(ui, &mut settings);
-                if !settings.privacy { self.inventory.show(ui); }
-            });
-            ui.separator();
-            ui.strong(t("ui.remember"));
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut settings.switch_policy, Policy::Ask, t("ui.ask"));
-                ui.radio_value(&mut settings.switch_policy, Policy::Close, t("ui.close_all"));
-                ui.radio_value(&mut settings.switch_policy, Policy::Now, t("ui.switch_now"));
-            });
-            ui.small(t("ui.tray_policy"));
-            ui.separator();
-            // Section 1: Quota schedule & alerts (V2-3)
-            egui::Frame::NONE
-                .fill(ui.visuals().faint_bg_color)
-                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new(t("ui.quota_settings"))
-                            .size(15.5)
-                            .strong()
-                            ,
-                    );
-                    ui.add_space(8.0);
-
-                    ui.label(t("ui.claude_refresh"));
-                    ui.horizontal_wrapped(|ui| {
-                        for (mode, key) in [
-                            (ClaudeRefreshMode::OfficialOnly, "ui.official_only"),
-                            (ClaudeRefreshMode::OfficialThenApp, "ui.official_then_app"),
-                            (ClaudeRefreshMode::Off, "ui.refresh_off"),
-                        ] {
-                            ui.radio_value(&mut settings.claude_refresh_mode, mode, t(key));
-                        }
-                    });
-                    ui.weak(t("ui.refresh_note"));
-                    if ui.button(t("main.backup")).clicked() {
-                        self.open_backup_folder();
-                    }
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut settings.auto_check_quota, t("ui.auto_check"));
-                    ui.add_space(6.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(t("ui.interval"));
-                        for mins in ALLOWED_INTERVALS {
-                            if ui
-                                .selectable_label(
-                                    settings.quota_interval_minutes == mins,
-                                    tr!("ui.minutes", mins = mins),
-                                )
-                                .clicked()
-                            {
-                                settings.quota_interval_minutes = mins;
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(t("ui.scope"));
-                        ui.radio_value(
-                            &mut settings.quota_check_scope,
-                            QuotaCheckScope::ActiveOnly,
-                            t("ui.active_only"),
-                        );
-                        ui.radio_value(
-                            &mut settings.quota_check_scope,
-                            QuotaCheckScope::AllOAuth,
-                            t("ui.all_oauth"),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut settings.low_quota_alert_enabled, t("ui.low_quota"));
-                        let mut threshold = i32::from(settings.low_quota_threshold_percent);
-                        let drag = egui::DragValue::new(&mut threshold)
-                            .range(1..=95)
-                            .suffix("%");
-                        if ui.add(drag).changed() {
-                            settings.low_quota_threshold_percent = threshold.clamp(1, 95) as u8;
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            t("ui.safety"),
-                        )
-                        .size(11.5)
-                        ,
-                    );
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(t("ui.scheduler"))
-                            .size(12.5)
-                            .strong()
-                            ,
-                    );
-                    let now = Utc::now();
-                    for pid in ALL_PROVIDERS {
-                        let summary = match schedule_snapshot.providers.get(&pid) {
-                            None => t("ui.not_run").to_owned(),
-                            Some(st) if st.rate_limited_until.is_some_and(|u| u > now) => {
-                                let until = st.rate_limited_until.unwrap();
-                                tr!("ui.paused", time = until.with_timezone(&Local).format("%H:%M"))
-                            }
-                            Some(st) if st.consecutive_errors > 0 => {
-                                let next = st
-                                    .next_allowed_at
-                                    .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
-                                    .unwrap_or_else(|| "?".into());
-                                tr!("ui.backoff", errors = st.consecutive_errors, time = next)
-                            }
-                            Some(st) => {
-                                let last = st
-                                    .last_attempt_at
-                                    .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
-                                    .unwrap_or_else(|| t("ui.not_run").into());
-                                tr!("ui.last_check", last = last)
-                            }
-                        };
-                        ui.label(
-                            RichText::new(format!("• {}: {summary}", pid.display_name()))
-                                .size(12.0)
-                                ,
-                        );
-                    }
-                });
-
-            ui.add_space(12.0);
-
-            // Section 2: System tray & Windows startup (V2-5)
-            egui::Frame::NONE
-                .fill(ui.visuals().faint_bg_color)
-                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new(t("ui.tray_settings"))
-                            .size(15.5)
-                            .strong()
-                            ,
-                    );
-                    ui.add_space(8.0);
-
-                    ui.checkbox(
-                        &mut settings.minimize_to_tray_on_close,
-                        t("ui.minimize"),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut settings.start_minimized_to_tray,
-                        t("ui.minimized"),
-                    );
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut settings.launch_on_startup, t("ui.startup"));
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut settings.session_notifications_enabled,
-                        t("ui.notify"),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            t("ui.tray_hint"),
-                        )
-                        .size(11.5)
-                        ,
-                    );
-                });
-
-            ui.add_space(12.0);
-
-            // Section 3: Encrypted Export / Import (V2-6)
-            egui::Frame::NONE
-                .fill(ui.visuals().faint_bg_color)
-                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new(t("ui.vault_title"))
-                            .size(15.5)
-                            .strong()
-                            ,
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            t("ui.vault_hint"),
-                        )
-                        .size(12.0)
-                        ,
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.export_action"))).clicked() {
-                            let default_path = vault_crypto::pick_export_file_path(
-                                self.main_hwnd.load(Ordering::SeqCst),
-                            )
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                            self.modal = Some(Modal::ExportVault {
-                                path: default_path,
-                                passphrase: String::new(),
-                                confirm_passphrase: String::new(),
-                                show_passphrase: false,
-                                error: None,
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if show_zone(cockpit::SettingsZone::General) {
+                    ui_theme::section_card(
+                        ui,
+                        Some('\u{E713}'),
+                        t("settings.general_title"),
+                        Some(t("settings.general_sub")),
+                        |_| {},
+                        |ui| {
+                            ui_theme::setting_row(ui, t("app.language"), None, |ui| {
+                                for (val, key) in [
+                                    (Language::Auto, "app.auto"),
+                                    (Language::En, "app.english"),
+                                    (Language::Vi, "app.vietnamese"),
+                                ] {
+                                    ui_theme::segmented_pill(ui, &mut lang_choice, val, t(key));
+                                }
                             });
-                        }
-                        if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.import_action"))).clicked() {
-                            let default_path = vault_crypto::pick_import_file_path(
-                                self.main_hwnd.load(Ordering::SeqCst),
-                            )
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                            self.modal = Some(Modal::ImportVault {
-                                path: default_path,
-                                passphrase: String::new(),
-                                show_passphrase: false,
-                                overwrite_duplicates: false,
-                                error: None,
+                            ui.add_space(6.0);
+                            ui_theme::setting_row(ui, t("desk.theme"), None, |ui| {
+                                for (mode, label) in [
+                                    (settings::Theme::System, t("desk.system")),
+                                    (settings::Theme::Light, t("desk.light")),
+                                    (settings::Theme::Dark, t("desk.dark")),
+                                ] {
+                                    ui_theme::segmented_pill(ui, &mut settings.theme, mode, label);
+                                }
                             });
-                        }
-                    });
-                    if settings.privacy {
-                        ui.small(t("ui.vault_private"));
-                    }
-                });
-        });
+                            ui.add_space(6.0);
+                            ui_theme::toggle_row(ui, &mut settings.compact, t("desk.compact"), None);
+                            ui.add_space(4.0);
+                            ui_theme::toggle_row(ui, &mut settings.privacy, t("desk.privacy"), None);
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui_theme::section_eyebrow(ui, t("settings.tray_section"));
+                            ui.add_space(4.0);
+                            ui_theme::toggle_row(ui, &mut settings.minimize_to_tray_on_close, t("ui.minimize"), None);
+                            ui.add_space(4.0);
+                            ui_theme::toggle_row(ui, &mut settings.start_minimized_to_tray, t("ui.minimized"), None);
+                            ui.add_space(4.0);
+                            ui_theme::toggle_row(ui, &mut settings.launch_on_startup, t("ui.startup"), None);
+                            ui.add_space(4.0);
+                            ui_theme::toggle_row(ui, &mut settings.tray_alert_icon, t("desk.tray_alert"), None);
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t("ui.tray_hint")).size(11.5).color(ui_theme::palette(ui).text_muted));
+                        },
+                    );
+                    ui.add_space(10.0);
+                }
+
+                if show_zone(cockpit::SettingsZone::Accounts) {
+                    ui_theme::section_card(
+                        ui,
+                        Some('\u{E77B}'),
+                        t("settings.accounts_title"),
+                        Some(t("settings.accounts_sub")),
+                        |_| {},
+                        |ui| {
+                            ui_theme::setting_row(ui, t("desk.local"), Some(t("desk.local_hint")), |ui| {
+                                for (mode, label) in [
+                                    (settings::Detection::Off, t("desk.off")),
+                                    (settings::Detection::Ask, t("desk.ask")),
+                                    (settings::Detection::Auto, t("desk.auto")),
+                                ] {
+                                    ui_theme::segmented_pill(ui, &mut settings.detection, mode, label);
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui_theme::setting_row(ui, t("settings.process_policy"), Some(t("ui.tray_policy")), |ui| {
+                                for (pol, label) in [
+                                    (Policy::Ask, t("ui.ask")),
+                                    (Policy::Close, t("ui.close_all")),
+                                    (Policy::Now, t("ui.switch_now")),
+                                ] {
+                                    ui_theme::segmented_pill(ui, &mut settings.switch_policy, pol, label);
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            scheduler::settings_ui(ui, &mut settings, &profiles);
+                        },
+                    );
+                    ui.add_space(10.0);
+                }
+
+                if show_zone(cockpit::SettingsZone::Quota) {
+                    ui_theme::section_card(
+                        ui,
+                        Some('\u{E9D9}'),
+                        t("ui.quota_settings"),
+                        Some(t("settings.quota_sub")),
+                        |_| {},
+                        |ui| {
+                            let p = ui_theme::palette(ui);
+                            ui_theme::toggle_row(ui, &mut settings.auto_check_quota, t("ui.auto_check"), None);
+                            ui.add_space(6.0);
+                            ui_theme::setting_row(ui, t("ui.interval"), None, |ui| {
+                                for mins in ALLOWED_INTERVALS {
+                                    ui_theme::segmented_pill(
+                                        ui,
+                                        &mut settings.quota_interval_minutes,
+                                        mins,
+                                        &tr!("ui.minutes", mins = mins),
+                                    );
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui_theme::setting_row(ui, t("ui.scope"), None, |ui| {
+                                ui_theme::segmented_pill(
+                                    ui,
+                                    &mut settings.quota_check_scope,
+                                    QuotaCheckScope::ActiveOnly,
+                                    t("ui.active_only"),
+                                );
+                                ui_theme::segmented_pill(
+                                    ui,
+                                    &mut settings.quota_check_scope,
+                                    QuotaCheckScope::AllOAuth,
+                                    t("ui.all_oauth"),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui_theme::setting_row(ui, t("ui.low_quota"), None, |ui| {
+                                ui_theme::toggle_switch(ui, &mut settings.low_quota_alert_enabled);
+                                let mut threshold = i32::from(settings.low_quota_threshold_percent);
+                                let drag = egui::DragValue::new(&mut threshold).range(1..=95).suffix("%");
+                                if ui.add_enabled(settings.low_quota_alert_enabled, drag).changed() {
+                                    settings.low_quota_threshold_percent = threshold.clamp(1, 95) as u8;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui_theme::setting_row(ui, t("ui.claude_refresh"), Some(t("ui.refresh_note")), |ui| {
+                                for (mode, key) in [
+                                    (ClaudeRefreshMode::OfficialOnly, "ui.official_only"),
+                                    (ClaudeRefreshMode::OfficialThenApp, "ui.official_then_app"),
+                                    (ClaudeRefreshMode::Off, "ui.refresh_off"),
+                                ] {
+                                    ui_theme::segmented_pill(ui, &mut settings.claude_refresh_mode, mode, t(key));
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t("ui.safety")).size(11.5).color(p.text_muted));
+                            ui.add_space(8.0);
+                            ui_theme::inset_box(ui, |ui| {
+                                ui.label(RichText::new(t("ui.scheduler")).size(12.5).strong().color(p.text_strong));
+                                ui.add_space(4.0);
+                                let now = Utc::now();
+                                for pid in ALL_PROVIDERS {
+                                    let (dot_tone, summary) = match schedule_snapshot.providers.get(&pid) {
+                                        None => (ui_theme::Tone::Neutral, t("ui.not_run").to_owned()),
+                                        Some(st) if st.rate_limited_until.is_some_and(|u| u > now) => {
+                                            let until = st.rate_limited_until.unwrap();
+                                            (
+                                                ui_theme::Tone::Warning,
+                                                tr!("ui.paused", time = until.with_timezone(&Local).format("%H:%M")),
+                                            )
+                                        }
+                                        Some(st) if st.consecutive_errors > 0 => {
+                                            let next = st
+                                                .next_allowed_at
+                                                .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
+                                                .unwrap_or_else(|| "?".into());
+                                            (
+                                                ui_theme::Tone::Danger,
+                                                tr!("ui.backoff", errors = st.consecutive_errors, time = next),
+                                            )
+                                        }
+                                        Some(st) => {
+                                            let last = st
+                                                .last_attempt_at
+                                                .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
+                                                .unwrap_or_else(|| t("ui.not_run").into());
+                                            (ui_theme::Tone::Success, tr!("ui.last_check", last = last))
+                                        }
+                                    };
+                                    let (_, _, dot_fg) = p.tone(dot_tone);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.colored_label(dot_fg, "●");
+                                        ui.strong(pid.display_name());
+                                        ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
+                                    });
+                                }
+                            });
+                        },
+                    );
+                    ui.add_space(10.0);
+                }
+
+                if show_zone(cockpit::SettingsZone::Notifications) {
+                    ui_theme::section_card(
+                        ui,
+                        Some('\u{EA8F}'),
+                        t("settings.notifications_title"),
+                        Some(t("settings.notifications_sub")),
+                        |_| {},
+                        |ui| {
+                            ui_theme::toggle_row(ui, &mut settings.session_notifications_enabled, t("ui.notify"), None);
+                            ui.add_space(6.0);
+                            self.render_notification_options(ui, &mut settings);
+                        },
+                    );
+                    ui.add_space(10.0);
+                }
+
+                if show_zone(cockpit::SettingsZone::Data) {
+                    let stats = &mut self.stats;
+                    let inventory = &mut self.inventory;
+                    ui_theme::section_card(
+                        ui,
+                        Some('\u{E8B7}'),
+                        t("settings.data_title"),
+                        Some(t("settings.data_sub")),
+                        |_| {},
+                        |ui| {
+                            let p = ui_theme::palette(ui);
+                            ui.strong(t("ui.vault_title"));
+                            ui.label(RichText::new(t("ui.vault_hint")).size(12.0).color(p.text_muted));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.export_action"))).clicked() {
+                                    open_export = true;
+                                }
+                                if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.import_action"))).clicked() {
+                                    open_import = true;
+                                }
+                                if ui.button(t("main.backup")).clicked() {
+                                    open_backup = true;
+                                }
+                            });
+                            if settings.privacy {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(t("ui.vault_private")).size(12.0).color(p.text_muted));
+                            }
+                            ui.add_space(8.0);
+                            ui_theme::inset_box(ui, |ui| {
+                                ui.collapsing(RichText::new(t("desk.pricing")).strong().color(ui.visuals().hyperlink_color), |ui| {
+                                    stats.price_editor(ui, &mut settings.prices, &mut settings.auto_refresh_prices);
+                                });
+                            });
+                            if !settings.privacy {
+                                ui.add_space(6.0);
+                                ui_theme::inset_box(ui, |ui| {
+                                    inventory.show(ui);
+                                });
+                            }
+                        },
+                    );
+                }
+            });
+
+        if open_backup {
+            self.open_backup_folder();
+        }
+        if open_export {
+            let default_path = vault_crypto::pick_export_file_path(self.main_hwnd.load(Ordering::SeqCst))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.modal = Some(Modal::ExportVault {
+                path: default_path,
+                passphrase: String::new(),
+                confirm_passphrase: String::new(),
+                show_passphrase: false,
+                error: None,
+            });
+        }
+        if open_import {
+            let default_path = vault_crypto::pick_import_file_path(self.main_hwnd.load(Ordering::SeqCst))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.modal = Some(Modal::ImportVault {
+                path: default_path,
+                passphrase: String::new(),
+                show_passphrase: false,
+                overwrite_duplicates: false,
+                error: None,
+            });
+        }
+        if lang_choice != original.language {
+            self.apply_language_choice(lang_choice, ui.ctx());
+            return;
+        }
 
         settings.sanitize();
         if settings != original {
@@ -1906,24 +2087,23 @@ impl App {
                     key,
                     model,
                 } => {
-                    egui::Window::new(t("ui.add_endpoint"))
-                        .collapsible(false)
-                        .vscroll(true)
-                        .max_height(ctx.screen_rect().height() - 80.0)
-                        .default_width(380.0)
-                        .min_width(260.0)
+                    dialog(ctx, t("ui.add_endpoint"), 400.0)
                         .show(ctx, |ui| {
                             ui.label(t("ui.name"));
                             ui.text_edit_singleline(name);
+                            ui.add_space(4.0);
                             ui.label(t("ui.base_url"));
                             let changed=ui.text_edit_singleline(base_url).changed();
+                            ui.add_space(4.0);
                             ui.label(t("ui.api_key"));
                             if ui.add(egui::TextEdit::singleline(key).password(true)).changed()||changed{self.endpoint_draft=Default::default();}
                             self.endpoint_draft.draft(ui,*provider,base_url,key,model);
+                            ui.add_space(4.0);
                             ui.label(t("ui.model"));
                             ui.text_edit_singleline(model);
+                            ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button(t("ui.save")).clicked() {
+                                if ui.add(ui_theme::primary_button(t("ui.save"))).clicked() {
                                     action_endpoint = Some((
                                         *provider,
                                         name.clone(),
@@ -2011,16 +2191,12 @@ impl App {
                         });
                 }
                 Modal::ConfirmDelete { id, name } => {
-                    dialog(ctx, t("ui.confirm_delete"), 340.0)
+                    dialog(ctx, t("ui.confirm_delete"), 350.0)
                         .show(ctx, |ui| {
                             ui.label(tr!("ui.delete_prompt", name = name));
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
-                                let del_btn = egui::Button::new(
-                                    RichText::new(t("ui.delete_profile")).color(Color32::WHITE).strong(),
-                                )
-                                .fill(Color32::from_rgb(185, 55, 55));
-                                if ui.add(del_btn).clicked() {
+                                if ui.add(ui_theme::danger_button(ui, t("ui.delete_profile"))).clicked() {
                                     action_delete = Some((*id, name.clone()));
                                     close_modal = true;
                                 }
@@ -2039,37 +2215,47 @@ impl App {
                         ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
                         ui.small(t("desk.future"));
                         ui.label(tr!("ui.live_count", count = request.running().count()));
-                        egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
-                            for p in &request.processes {
-                                let running = request.running().any(|s| s.pid == Some(p.pid));
-                                let status = if running { t("ui.yes") } else if request.running().any(|s| s.pid.is_none()) {
-                                    t("ui.unknown_pid")
-                                } else { t("ui.no") };
-                                ui.label(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" }));
-                                for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
-                                    if !self.stats.privacy && let Some(dir) = &session.project_dir { ui.small(dir); }
+                        ui_theme::inset_box(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+                                for p in &request.processes {
+                                    let running = request.running().any(|s| s.pid == Some(p.pid));
+                                    let status = if running { t("ui.yes") } else if request.running().any(|s| s.pid.is_none()) {
+                                        t("ui.unknown_pid")
+                                    } else { t("ui.no") };
+                                    ui.label(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" }));
+                                    for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
+                                        if !self.stats.privacy && let Some(dir) = &session.project_dir { ui.small(dir); }
+                                    }
                                 }
+                                for s in request.running().filter(|s| s.pid.is_none()) {
+                                    if !self.stats.privacy && let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        if confirm {
+                            ui_theme::banner(ui, ui_theme::Tone::Warning, t("ui.close_warning"), |_| {});
+                        } else if !request.can_close() {
+                            ui_theme::banner(ui, ui_theme::Tone::Warning, t("ui.verify_failed"), |_| {});
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let cancel = ui.button(t("ui.cancel"));
+                            if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
+                            if cancel.clicked() { choice = Some(Choice::default()); }
+                            let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
+                            let close_btn = if confirm {
+                                ui_theme::danger_button(ui, close_text)
+                            } else {
+                                ui_theme::primary_button(close_text)
+                            };
+                            if ui.add_enabled(request.can_close(), close_btn).clicked() {
+                                choice = Some(Choice::Close);
                             }
-                            for s in request.running().filter(|s| s.pid.is_none()) {
-                                if !self.stats.privacy && let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
+                            if !confirm && ui.button(t("ui.manual_switch")).clicked() {
+                                choice = Some(Choice::Now);
                             }
                         });
-                        ui.separator();
-                        if confirm {
-                            ui.colored_label(Color32::YELLOW, t("ui.close_warning"));
-                        } else if !request.can_close() {
-                            ui.label(t("ui.verify_failed"));
-                        }
-                        let cancel = ui.button(t("ui.cancel"));
-                        if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
-                        if cancel.clicked() { choice = Some(Choice::default()); }
-                        let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
-                        if ui.add_enabled(request.can_close(), egui::Button::new(close_text)).clicked() {
-                            choice = Some(Choice::Close);
-                        }
-                        if !confirm && ui.button(t("ui.manual_switch")).clicked() {
-                            choice = Some(Choice::Now);
-                        }
                     });
                     if response.should_close() { choice = Some(Choice::Cancel); }
                     if let Some(choice) = choice {
@@ -2084,45 +2270,42 @@ impl App {
                 Modal::AddAccount { provider } => {
                     dialog(ctx, tr!("ui.add_provider", provider = provider.display_name()), 440.0)
                         .show(ctx, |ui| {
+                            let p = ui_theme::palette(ui);
                             let is_running =
                                 matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
 
                             if !is_running {
                                 ui.horizontal_wrapped(|ui|{
-                                    for pid in ALL_PROVIDERS{ui.selectable_value(provider,pid,pid.display_name());}
+                                    for pid in ALL_PROVIDERS{
+                                        ui_theme::segmented_pill(ui, provider, pid, pid.display_name());
+                                    }
                                 });
-                                ui.separator();
-                                if ui.button(t("ui.save_current")).clicked(){capture=Some(*provider);}
-                                if *provider!=ProviderId::Agy && ui.button(t("ui.add_endpoint")).clicked(){
-                                    wizard=Some(Modal::Endpoint{provider:*provider,name:String::new(),base_url:String::new(),key:String::new(),model:String::new()});
-                                }
-                                if ui.button(t("ui.import_action")).clicked(){
-                                    wizard=Some(Modal::ImportVault{path:String::new(),passphrase:String::new(),show_passphrase:false,overwrite_duplicates:false,error:None});
-                                }
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(t("ui.save_current")).clicked(){capture=Some(*provider);}
+                                    if *provider!=ProviderId::Agy && ui.button(t("ui.add_endpoint")).clicked(){
+                                        wizard=Some(Modal::Endpoint{provider:*provider,name:String::new(),base_url:String::new(),key:String::new(),model:String::new()});
+                                    }
+                                    if ui.button(t("ui.import_action")).clicked(){
+                                        wizard=Some(Modal::ImportVault{path:String::new(),passphrase:String::new(),show_passphrase:false,overwrite_duplicates:false,error:None});
+                                    }
+                                });
                                 ui.separator();
                             }
                             match provider {
                                 ProviderId::Codex => {
-                                    ui.label(
-                                        t("ui.codex_hint"),
-                                    );
+                                    ui.label(t("ui.codex_hint"));
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
                                         if ui
-                                            .add_enabled(
-                                                !is_running,
-                                                egui::Button::new(t("ui.browser_login")),
-                                            )
+                                            .add_enabled(!is_running, ui_theme::primary_button(t("ui.browser_login")))
                                             .clicked()
                                         {
                                             action_start_login =
                                                 Some((ProviderId::Codex, LoginMode::CodexBrowser));
                                         }
                                         if ui
-                                            .add_enabled(
-                                                !is_running,
-                                                egui::Button::new(t("ui.device_login")),
-                                            )
+                                            .add_enabled(!is_running, egui::Button::new(t("ui.device_login")))
                                             .clicked()
                                         {
                                             action_start_login =
@@ -2131,15 +2314,10 @@ impl App {
                                     });
                                 }
                                 ProviderId::Claude => {
-                                    ui.label(
-                                        t("ui.claude_hint"),
-                                    );
+                                    ui.label(t("ui.claude_hint"));
                                     ui.add_space(8.0);
                                     if ui
-                                        .add_enabled(
-                                            !is_running,
-                                            egui::Button::new(t("ui.claude_login")),
-                                        )
+                                        .add_enabled(!is_running, ui_theme::primary_button(t("ui.claude_login")))
                                         .clicked()
                                     {
                                         action_start_login =
@@ -2147,16 +2325,9 @@ impl App {
                                     }
                                 }
                                 ProviderId::Agy => {
-                                    ui.label(
-                                        t("ui.agy_hint"),
-                                    );
+                                    ui.label(t("ui.agy_hint"));
                                     ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(
-                                            t("ui.agy_steps"),
-                                        )
-                                        .color(Color32::from_rgb(175, 200, 235)),
-                                    );
+                                    ui_theme::banner(ui, ui_theme::Tone::Info, t("ui.agy_steps"), |_| {});
                                 }
                             }
 
@@ -2173,43 +2344,39 @@ impl App {
                                         ..
                                     } => {
                                         let elapsed = started_at.elapsed().as_secs();
+                                        let (_, _, info_fg) = p.tone(ui_theme::Tone::Info);
                                         ui.label(
                                             RichText::new(format!(
                                                 "{phase} ({}:{:02} / 10:00)",
                                                 elapsed / 60,
                                                 elapsed % 60
                                             ))
-                                            .color(Color32::from_rgb(155, 205, 255)),
+                                            .color(info_fg),
                                         );
                                         if device_auth.url.is_some() || device_auth.code.is_some() {
                                             ui.add_space(6.0);
-                                            egui::Frame::NONE
-                                                .fill(Color32::from_rgb(28, 36, 52))
-                                                .stroke(Stroke::new(1.0_f32, branding::VIOLET))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::same(8))
-                                                .show(ui, |ui| {
-                                                    if let Some(url) = &device_auth.url {
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            ui.label(tr!("ui.url", url = url));
-                                                            if ui.button(t("ui.copy_url")).clicked() {
-                                                                ctx.copy_text(url.clone());
-                                                            }
-                                                        });
-                                                    }
-                                                    if let Some(code) = &device_auth.code {
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            ui.label(
-                                                                RichText::new(tr!("ui.device_code", code = code))
-                                                                    .strong()
-                                                                    .color(Color32::WHITE),
-                                                            );
-                                                            if ui.button(t("ui.copy_code")).clicked() {
-                                                                ctx.copy_text(code.clone());
-                                                            }
-                                                        });
-                                                    }
-                                                });
+                                            ui_theme::inset_box(ui, |ui| {
+                                                if let Some(url) = &device_auth.url {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(tr!("ui.url", url = url));
+                                                        if ui.button(t("ui.copy_url")).clicked() {
+                                                            ctx.copy_text(url.clone());
+                                                        }
+                                                    });
+                                                }
+                                                if let Some(code) = &device_auth.code {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            RichText::new(tr!("ui.device_code", code = code))
+                                                                .strong()
+                                                                .color(p.text_strong),
+                                                        );
+                                                        if ui.button(t("ui.copy_code")).clicked() {
+                                                            ctx.copy_text(code.clone());
+                                                        }
+                                                    });
+                                                }
+                                            });
                                         }
                                         if !output_lines.is_empty() {
                                             ui.add_space(6.0);
@@ -2221,17 +2388,15 @@ impl App {
                                                         ui.label(
                                                             RichText::new(line)
                                                                 .size(11.5)
-                                                                .color(Color32::from_rgb(175, 185, 202)),
+                                                                .color(p.text_muted),
                                                         );
                                                     }
                                                 });
                                         }
                                     }
                                     LoginState::Succeeded { .. } => {
-                                        ui.label(
-                                            RichText::new(t("ui.sign_success"))
-                                                .color(Color32::from_rgb(125, 232, 170)),
-                                        );
+                                        let (_, _, ok_fg) = p.tone(ui_theme::Tone::Success);
+                                        ui.label(RichText::new(t("ui.sign_success")).color(ok_fg));
                                     }
                                     LoginState::Cancelled => {
                                         ui.label(
@@ -2891,6 +3056,7 @@ fn dialog(
     title: impl Into<egui::WidgetText>,
     width: f32,
 ) -> egui::Window<'static> {
+    let p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
     egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
@@ -2899,6 +3065,13 @@ fn dialog(
         .default_width(width)
         .vscroll(true)
         .max_height(ctx.screen_rect().height() - 80.0)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0_f32, p.border_strong))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::same(16)),
+        )
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
@@ -3049,58 +3222,48 @@ fn render_cached_error(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
 fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: ProviderId, active: bool) {
     let checked = entry.age(Utc::now());
     let report = &entry.report;
-    egui::Frame::NONE
-        .fill(ui.visuals().panel_fill)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            match &report.state {
-                QuotaState::Ok {
-                    plan,
-                    windows,
-                    limit_reached,
-                } => {
-                    ui.horizontal_wrapped(|ui| {
-                        let title = match plan {
-                            Some(p) => tr!("main.plan", plan=p),
-                            None => t("main.quota").to_owned(),
-                        };
-                        ui.label(
-                            RichText::new(title)
-                                .size(12.0)
-                                .strong()
-                                .color(ui.visuals().strong_text_color()),
-                        );
-                        if *limit_reached {
-                            badge(
-                                ui,
-                                t("main.limit"),
-                                Color32::from_rgb(95, 32, 32),
-                                Color32::from_rgb(255, 165, 165),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(checked)
-                                .size(11.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    for window in windows {
-                        render_quota_bar(ui, window);
-                        ui.add_space(3.0);
+    let p = ui_theme::palette(ui);
+    ui_theme::inset_box(ui, |ui| {
+        match &report.state {
+            QuotaState::Ok {
+                plan,
+                windows,
+                limit_reached,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    let title = match plan {
+                        Some(plan) => tr!("main.plan", plan=plan),
+                        None => t("main.quota").to_owned(),
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_strong),
+                    );
+                    if *limit_reached {
+                        ui_theme::status_pill(ui, ui_theme::Tone::Danger, t("main.limit"));
                     }
-                }
-                state => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(quota_color(ui, state, active), message(state, pid, active));
-                        ui.weak(checked);
-                    });
+                    ui.label(
+                        RichText::new(checked)
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                });
+                ui.add_space(4.0);
+                for window in windows {
+                    render_quota_bar(ui, window);
+                    ui.add_space(3.0);
                 }
             }
-        });
+            state => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(quota_color(ui, state, active), message(state, pid, active));
+                    ui.label(RichText::new(checked).size(11.0).color(p.text_muted));
+                });
+            }
+        }
+    });
 }
 
 fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
@@ -3149,11 +3312,8 @@ fn format_local_short(dt: DateTime<Utc>) -> String {
 }
 
 fn configure_fonts_and_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.selection.bg_fill = branding::PRIMARY;
-    visuals.selection.stroke.color = Color32::WHITE;
-    visuals.hyperlink_color = branding::CYAN;
-    ctx.set_visuals(visuals);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ui_theme::apply_style(ctx, false);
 
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts\segoeui.ttf")) {

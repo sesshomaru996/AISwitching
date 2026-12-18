@@ -73,10 +73,11 @@ fn selection_ui(ui: &mut egui::Ui, mode: &mut SwitchMode, strategy: &mut Strateg
             (SwitchMode::Confirm, t("scheduler.confirm")),
             (SwitchMode::Automatic, t("scheduler.automatic")),
         ] {
-            ui.radio_value(mode, value, label);
+            crate::ui_theme::segmented_pill(ui, mode, value, label);
         }
     });
     if *mode != SwitchMode::Manual {
+        ui.add_space(4.0);
         egui::ComboBox::from_id_salt("strategy")
             .selected_text(strategy.label())
             .show_ui(ui, |ui| {
@@ -90,16 +91,29 @@ fn selection_ui(ui: &mut egui::Ui, mode: &mut SwitchMode, strategy: &mut Strateg
 
 pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Profile]) {
     let policy = &mut settings.quota_policy;
-    ui.checkbox(&mut policy.adaptive, t("scheduler.adaptive"));
-    if policy.adaptive {
-        ui.small(t("scheduler.adaptive_help"));
-    }
-    ui.strong(t("scheduler.switch"));
-    selection_ui(ui, &mut policy.mode, &mut policy.strategy);
-    ui.small(t("scheduler.threshold_help"));
-    ui.checkbox(&mut policy.same_group, t("scheduler.same_group"));
+    let adaptive_hint = policy.adaptive.then(|| t("scheduler.adaptive_help"));
+    crate::ui_theme::toggle_row(
+        ui,
+        &mut policy.adaptive,
+        t("scheduler.adaptive"),
+        adaptive_hint,
+    );
+    ui.add_space(6.0);
+    crate::ui_theme::setting_row(
+        ui,
+        t("scheduler.switch"),
+        Some(t("scheduler.threshold_help")),
+        |ui| {
+            ui.vertical(|ui| {
+                selection_ui(ui, &mut policy.mode, &mut policy.strategy);
+            });
+        },
+    );
+    ui.add_space(6.0);
+    crate::ui_theme::toggle_row(ui, &mut policy.same_group, t("scheduler.same_group"), None);
     if settings.privacy {
-        ui.small(t("scheduler.private"));
+        let p = crate::ui_theme::palette(ui);
+        ui.label(egui::RichText::new(t("scheduler.private")).size(12.0).color(p.text_muted));
         return;
     }
     let oauth = profiles.iter().filter(|p| p.info.auth_kind == "oauth");
@@ -108,38 +122,41 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
         .filter_map(|p| settings.groups.get(&p.id))
         .collect();
     if !groups.is_empty() {
-        ui.collapsing(t("route.groups"), |ui| {
-            for name in groups {
-                ui.push_id(name, |ui| {
-                    let mut enabled = policy.rules.contains_key(name);
-                    if ui.checkbox(&mut enabled, name.as_str()).changed() {
-                        if enabled {
-                            policy.rules.insert(
-                                name.clone(),
-                                GroupRule {
-                                    strategy: policy.strategy,
-                                    mode: policy.mode,
-                                    threshold: settings.low_quota_threshold_percent,
-                                    muted: false,
-                                },
-                            );
-                        } else {
-                            policy.rules.remove(name);
+        ui.add_space(6.0);
+        crate::ui_theme::inset_box(ui, |ui| {
+            ui.collapsing(t("route.groups"), |ui| {
+                for name in groups {
+                    ui.push_id(name, |ui| {
+                        let mut enabled = policy.rules.contains_key(name);
+                        if ui.checkbox(&mut enabled, name.as_str()).changed() {
+                            if enabled {
+                                policy.rules.insert(
+                                    name.clone(),
+                                    GroupRule {
+                                        strategy: policy.strategy,
+                                        mode: policy.mode,
+                                        threshold: settings.low_quota_threshold_percent,
+                                        muted: false,
+                                    },
+                                );
+                            } else {
+                                policy.rules.remove(name);
+                            }
                         }
-                    }
-                    if let Some(rule) = policy.rules.get_mut(name) {
-                        selection_ui(ui, &mut rule.mode, &mut rule.strategy);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(
-                                egui::Slider::new(&mut rule.threshold, 1..=95)
-                                    .suffix("%")
-                                    .text(t("desk.low")),
-                            );
-                            ui.checkbox(&mut rule.muted, t("route.mute"));
-                        });
-                    }
-                });
-            }
+                        if let Some(rule) = policy.rules.get_mut(name) {
+                            selection_ui(ui, &mut rule.mode, &mut rule.strategy);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut rule.threshold, 1..=95)
+                                        .suffix("%")
+                                        .text(t("desk.low")),
+                                );
+                                ui.checkbox(&mut rule.muted, t("route.mute"));
+                            });
+                        }
+                    });
+                }
+            });
         });
     }
     let auto = policy.mode == SwitchMode::Automatic
@@ -148,58 +165,62 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             .values()
             .any(|r| r.mode == SwitchMode::Automatic);
     if auto {
-        ui.label(t("scheduler.optin"));
+        ui.add_space(4.0);
+        crate::ui_theme::banner(ui, crate::ui_theme::Tone::Info, t("scheduler.optin"), |_| {});
     }
-    egui::CollapsingHeader::new(t("route.order"))
-        .default_open(auto)
-        .show(ui, |ui| {
-            ui.small(t("route.order_hint"));
-            for profile in oauth {
-                ui.push_id(profile.id, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let id = profile.id;
-                        let mut priority = policy.priorities.get(&id).copied().unwrap_or(50);
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut priority)
-                                    .range(1..=99)
-                                    .prefix("#"),
-                            )
-                            .changed()
-                        {
-                            policy.priorities.insert(id, priority);
-                        }
-                        let mut manual = policy.manual_only.contains(&id);
-                        if ui.checkbox(&mut manual, t("scheduler.manual")).changed() {
-                            if manual {
-                                policy.manual_only.insert(id);
-                                policy.allowed.remove(&id);
-                            } else {
-                                policy.manual_only.remove(&id);
-                            }
-                        }
-                        if auto && profile.provider != ProviderId::Agy && !manual {
-                            let mut selected = policy.allowed.contains(&id);
+    ui.add_space(6.0);
+    crate::ui_theme::inset_box(ui, |ui| {
+        egui::CollapsingHeader::new(t("route.order"))
+            .default_open(auto)
+            .show(ui, |ui| {
+                ui.small(t("route.order_hint"));
+                for profile in oauth {
+                    ui.push_id(profile.id, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let id = profile.id;
+                            let mut priority = policy.priorities.get(&id).copied().unwrap_or(50);
                             if ui
-                                .checkbox(&mut selected, t("scheduler.automatic"))
+                                .add(
+                                    egui::DragValue::new(&mut priority)
+                                        .range(1..=99)
+                                        .prefix("#"),
+                                )
                                 .changed()
                             {
-                                if selected {
-                                    policy.allowed.insert(id);
-                                } else {
+                                policy.priorities.insert(id, priority);
+                            }
+                            let mut manual = policy.manual_only.contains(&id);
+                            if ui.checkbox(&mut manual, t("scheduler.manual")).changed() {
+                                if manual {
+                                    policy.manual_only.insert(id);
                                     policy.allowed.remove(&id);
+                                } else {
+                                    policy.manual_only.remove(&id);
                                 }
                             }
-                        }
-                        ui.label(format!(
-                            "{} · {}",
-                            profile.provider.display_name(),
-                            profile.display_name()
-                        ));
+                            if auto && profile.provider != ProviderId::Agy && !manual {
+                                let mut selected = policy.allowed.contains(&id);
+                                if ui
+                                    .checkbox(&mut selected, t("scheduler.automatic"))
+                                    .changed()
+                                {
+                                    if selected {
+                                        policy.allowed.insert(id);
+                                    } else {
+                                        policy.allowed.remove(&id);
+                                    }
+                                }
+                            }
+                            ui.label(format!(
+                                "{} · {}",
+                                profile.provider.display_name(),
+                                profile.display_name()
+                            ));
+                        });
                     });
-                });
-            }
-        });
+                }
+            });
+    });
 }
 
 #[derive(Default)]
