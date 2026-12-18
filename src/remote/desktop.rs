@@ -18,7 +18,7 @@ fn activity_snapshot(sessions: &[sessions::SessionSummary], private: bool) -> Va
     }).take(200).map(|s| {
         json!({"tool":s.tool.slug(), "id":s.scoped_id(), "status":s.status, "activity":s.activity,
             "title":if private { String::new() } else { logs::mask_secrets(&s.title) },
-            "at":s.last_activity})
+            "execution":s.execution_label(private, Utc::now()), "at":s.last_activity})
     }).collect();
     json!({"sessions":sessions,"updated_at":Utc::now(),"privacy":private})
 }

@@ -71,6 +71,8 @@ impl Turn {
             file_size: 0,
             account_label: None,
             model: None,
+            agents: Vec::new(),
+            execution: None,
             activity: Default::default(),
             profile_id: None,
             note: None,
@@ -262,12 +264,13 @@ impl Registry {
                     time: Some(t.time),
                 });
                 if !t.output.is_empty() {
-                    blocks.push(Block::assistant(&t.output, Some(t.time)));
+                    blocks.push(Block::assistant(&t.output, Some(t.time), false));
                 }
                 if matches!(t.state.as_str(), "interrupted" | "cancelled" | "failed") {
                     blocks.push(Block::System {
                         text: format!("Remote: {}", t.state),
                         time: Some(t.time),
+                        is_error: t.state == "failed",
                     });
                 }
             }

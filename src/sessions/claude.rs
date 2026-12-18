@@ -105,6 +105,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::User,
                             text: trimmed.to_owned(),
                             tool_name: None,
+                            meta: Default::default(),
                         });
                     }
                 } else if let Some(arr) = content.as_array() {
@@ -120,25 +121,29 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                         kind: EventKind::User,
                                         text,
                                         tool_name: None,
+                                        meta: Default::default(),
                                     });
                                 }
                             }
                             "tool_result" => {
                                 let is_err = block["is_error"].as_bool().unwrap_or(false);
                                 let raw_text = extract_tool_result_text(&block["content"]);
-                                if !raw_text.is_empty() {
-                                    let text = if is_err {
-                                        tr!("sessions.error", message = raw_text)
-                                    } else {
-                                        raw_text
-                                    };
-                                    parsed.events.push(SessionEvent {
-                                        time: ts,
-                                        kind: EventKind::ToolResult,
-                                        text,
-                                        tool_name: None,
-                                    });
-                                }
+                                let text = if is_err {
+                                    tr!("sessions.error", message = raw_text)
+                                } else {
+                                    raw_text
+                                };
+                                parsed.events.push(SessionEvent {
+                                    time: ts,
+                                    kind: EventKind::ToolResult,
+                                    text,
+                                    tool_name: None,
+                                    meta: super::ToolMeta {
+                                        call_id: json_str(&block["tool_use_id"]),
+                                        is_error: is_err,
+                                        ..Default::default()
+                                    },
+                                });
                             }
                             _ => {}
                         }
@@ -179,6 +184,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                         kind: EventKind::Thinking,
                                         text: thinking,
                                         tool_name: None,
+                                        meta: Default::default(),
                                     });
                                 }
                             }
@@ -197,6 +203,11 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                     kind: EventKind::ToolCall,
                                     text: input_text,
                                     tool_name: Some(name),
+                                    meta: super::ToolMeta {
+                                        call_id: json_str(&block["id"]),
+                                        parent_id: json_str(&v["parent_tool_use_id"]).or_else(|| json_str(&block["parent_tool_use_id"])),
+                                        ..Default::default()
+                                    },
                                 });
                             }
                             "text" => {
@@ -206,6 +217,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                         kind: EventKind::Assistant,
                                         text,
                                         tool_name: None,
+                                        meta: super::ToolMeta {
+                                            is_error: v["isApiErrorMessage"] == true,
+                                            ..Default::default()
+                                        },
                                     });
                                 }
                             }
@@ -224,6 +239,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                     kind: EventKind::System,
                     text: content,
                     tool_name: None,
+                    meta: Default::default(),
                 });
             }
             "summary" => {
@@ -236,6 +252,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         kind: EventKind::System,
                         text: tr!("sessions.summary", summary = summary),
                         tool_name: None,
+                        meta: Default::default(),
                     });
                 }
             }
@@ -255,6 +272,15 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         }
     }
 
+    if parsed.turn_active {
+        for event in parsed.events.iter_mut().rev() {
+            match event.kind {
+                EventKind::ToolCall => event.meta.pending = event.meta.call_id.is_some(),
+                EventKind::ToolResult => {}
+                _ => break,
+            }
+        }
+    }
     parsed.tokens = if summed_tokens.effective_total() >= cost_state_tokens.effective_total() {
         summed_tokens
     } else {
@@ -325,6 +351,8 @@ pub fn scan_sessions(
             status,
             instance: None,
             profile_id: None,
+            agents: Vec::new(),
+            execution: parsed.execution,
             activity: match reg.and_then(|r| r.status.as_deref()) {
                 Some("waiting_for_approval" | "permission_request") => Activity::Approval,
                 Some("waiting_for_input") => Activity::Input,

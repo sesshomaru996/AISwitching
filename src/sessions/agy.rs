@@ -161,6 +161,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                         kind: EventKind::User,
                         text: content,
                         tool_name: None,
+                        meta: Default::default(),
                     });
                 }
             }
@@ -171,6 +172,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                         kind: EventKind::Thinking,
                         text: thinking,
                         tool_name: None,
+                        meta: Default::default(),
                     });
                 }
                 if let Some(calls) = v["tool_calls"].as_array() {
@@ -187,6 +189,12 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::ToolCall,
                             text: args_text,
                             tool_name: Some(name),
+                            meta: super::ToolMeta {
+                                call_id: json_str(&call["tool_call_id"]).or_else(|| json_str(&call["call_id"])).or_else(|| json_str(&call["id"])),
+                                parent_id: json_str(&call["parent_call_id"]),
+                                pending: call["status"] == "RUNNING",
+                                ..Default::default()
+                            },
                         });
                     }
                 }
@@ -196,6 +204,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                         kind: EventKind::Assistant,
                         text: content,
                         tool_name: None,
+                        meta: Default::default(),
                     });
                 }
             }
@@ -210,12 +219,21 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                 {
                     text.push_str(t("sessions.shortened"));
                 }
-                if !text.is_empty() {
+                if !text.is_empty() || matches!(v["status"].as_str(), Some("DONE" | "ERROR" | "INVALID")) {
                     parsed.events.push(SessionEvent {
                         time: ts,
-                        kind: EventKind::ToolResult,
+                        kind: match v["status"].as_str() {
+                            Some("RUNNING" | "WAITING_FOR_APPROVAL" | "WAITING_FOR_INPUT") => EventKind::System,
+                            _ => EventKind::ToolResult,
+                        },
                         text,
                         tool_name: None,
+                        meta: super::ToolMeta {
+                            call_id: json_str(&v["tool_call_id"]).or_else(|| json_str(&v["call_id"])),
+                            is_error: v["exit_code"].as_i64().is_some_and(|code| code != 0)
+                                || matches!(v["status"].as_str(), Some("ERROR" | "INVALID")),
+                            ..Default::default()
+                        },
                     });
                 }
             }
@@ -226,6 +244,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                         kind: EventKind::System,
                         text: content,
                         tool_name: None,
+                        meta: Default::default(),
                     });
                 }
             }
@@ -238,6 +257,10 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                     kind: EventKind::System,
                     text: tr!("sessions.error", message = msg),
                     tool_name: None,
+                    meta: super::ToolMeta {
+                        is_error: true,
+                        ..Default::default()
+                    },
                 });
             }
             _ => {
@@ -251,6 +274,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::User,
                             text: content,
                             tool_name: None,
+                            meta: Default::default(),
                         });
                     }
                 }
@@ -342,6 +366,8 @@ pub fn scan_sessions(
                     status,
                     instance: None,
                     profile_id: None,
+                    agents: Vec::new(),
+                    execution: parsed.execution,
                     activity: parsed.activity,
                     account_label: None,
                     title,
@@ -409,6 +435,8 @@ pub fn scan_sessions(
                 status,
                 instance: None,
                 profile_id: None,
+                agents: Vec::new(),
+                execution: None,
                 activity: Activity::Unknown,
                 account_label: None,
                 title,

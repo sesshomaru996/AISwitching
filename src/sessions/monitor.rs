@@ -1,5 +1,81 @@
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentSummary {
+    pub scoped_id: String,
+    pub label: String,
+}
+
+pub(super) fn link_agents(all: &mut [SessionSummary], cache: &SummaryCache, now: DateTime<Utc>) {
+    let mut children = HashMap::new();
+    for child in all.iter().filter(|s| s.tool == ProviderId::Codex) {
+        let Some((parent, name)) = child.log_path.as_ref().and_then(|p| cache.0.get(p))
+            .and_then(|entry| entry.parsed.parent_thread.as_ref()) else { continue };
+        if parent == &child.id { continue; }
+        let name = if name.is_empty() { truncate_text(&child.id, 12) } else { truncate_text(&redact(name), 32) };
+        let status = child.execution_label(false, now)
+            .unwrap_or_else(|| child.activity.label(child.status).into());
+        children.entry((child.instance, parent.as_str())).or_insert_with(Vec::new)
+            .push(AgentSummary { scoped_id: child.scoped_id().into_owned(), label: format!("{name} · {status}") });
+    }
+    if children.is_empty() { return; }
+    for session in all.iter_mut().filter(|s| s.tool == ProviderId::Codex) {
+        if let Some(agents) = children.remove(&(session.instance, session.id.as_str())) {
+            session.agents = agents;
+        }
+    }
+}
+
+// Keep a bounded preview in the scan cache, never the tool input/output or transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Execution {
+    titles: Vec<String>,
+    active: usize,
+    since: Option<DateTime<Utc>>,
+}
+
+impl Execution {
+    pub(super) fn latest(events: &[SessionEvent]) -> Option<Self> {
+        let rows = timeline::rows(events, true);
+        let mut calls = rows.iter().rev().filter(|r| events[r.event].kind == EventKind::ToolCall);
+        let mut running = calls.clone().filter(|r| r.status == timeline::Status::Running);
+        let active = running.clone().count();
+        let first = running.next().or_else(|| calls.next())?;
+        let titles = std::iter::once(first).chain(running).take(4)
+            .map(|r| truncate_text(&redact(&r.title), 80)).collect();
+        Some(Self { titles, active, since: events[first.event].time })
+    }
+}
+
+impl SessionSummary {
+    pub fn timeline_live(&self) -> bool {
+        self.status == SessionStatus::Running && !self.partial_only
+            && !matches!(self.activity, Activity::Completed | Activity::Unknown | Activity::Error)
+    }
+
+    pub fn execution_label(&self, private: bool, now: DateTime<Utc>) -> Option<String> {
+        if private || self.status == SessionStatus::Finished || self.activity == Activity::Completed {
+            return None;
+        }
+        if self.activity.attention() {
+            return Some(self.activity.label(self.status).into());
+        }
+        let execution = self.execution.as_ref()?;
+        let live = self.timeline_live() && execution.active > 0;
+        let mut label = if live {
+            let elapsed = execution.since.map(|at| (now - at).num_seconds())
+                .filter(|&s| s >= 0).map(|s| format!(" · {}:{:02}", s / 60, s % 60)).unwrap_or_default();
+            format!("{}{} · {}", t("sx.monitor.live"), elapsed, execution.titles.join(" / "))
+        } else {
+            format!("{} · {}", t("sx.monitor.last"), execution.titles[0])
+        };
+        if live && execution.active > execution.titles.len() {
+            label.push_str(&format!(" +{}", execution.active - execution.titles.len()));
+        }
+        Some(label)
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Activity {
     #[default]

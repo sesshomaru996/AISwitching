@@ -3,6 +3,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod process;
+pub mod timeline;
 pub mod presentation;
 mod monitor;
 pub use monitor::{Activity, AlertPreferences, SessionMonitor, format_session_alert};
@@ -74,6 +75,17 @@ pub struct SessionEvent {
     pub kind: EventKind,
     pub text: String,
     pub tool_name: Option<String>,
+    #[serde(default)]
+    pub meta: ToolMeta,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMeta {
+    pub call_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub is_error: bool,
+    pub pending: bool,
+    pub completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,6 +154,10 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     #[serde(default)]
     pub activity: Activity,
+    #[serde(skip)]
+    pub execution: Option<monitor::Execution>,
+    #[serde(skip)]
+    pub agents: Vec<monitor::AgentSummary>,
     #[serde(default)]
     pub instance: Option<uuid::Uuid>,
     #[serde(default)]
@@ -172,6 +188,8 @@ impl SessionSummary {
 #[derive(Clone, Debug, Default)]
 pub struct ParsedSession {
     pub turn_active: bool,
+    execution: Option<monitor::Execution>,
+    parent_thread: Option<(String, String)>,
     pub activity: Activity,
     pub events: Vec<SessionEvent>,
     pub id: Option<String>,
@@ -469,6 +487,14 @@ impl SummaryCache {
             head.extend_from_slice(&tail);
         }
         let mut parsed = parse(&head);
+        if parsed.activity != Activity::Completed && modified.elapsed().unwrap_or_default().as_secs() <= IDLE_WINDOW_SECS as u64 {
+            if bytes <= SUMMARY_HEAD_BYTES as u64 + SUMMARY_TAIL_BYTES {
+                parsed.execution = monitor::Execution::latest(&parsed.events);
+            } else if !tail.is_empty() {
+                // A pending call in the head may have completed in the omitted middle.
+                parsed.execution = monitor::Execution::latest(&parse(&tail).events);
+            }
+        }
         parsed.events = Vec::new();
         self.0.insert(path.to_owned(), CachedSummary { seen: true, modified, bytes, parsed: parsed.clone() });
         Ok((parsed, bytes))
@@ -535,6 +561,7 @@ pub fn scan_all_sessions(
         s.model = s.model.as_deref().map(redact);
     }
 
+    monitor::link_agents(&mut all, cache, now);
     all.sort_by(|a, b| {
         a.status
             .sort_rank()
@@ -555,6 +582,7 @@ pub fn load_session_events(summary: &SessionSummary) -> Result<(Vec<SessionEvent
                 kind: EventKind::System,
                 text: redact(note),
                 tool_name: None,
+                meta: Default::default(),
             });
         }
         fallback.push(SessionEvent {
@@ -571,6 +599,7 @@ pub fn load_session_events(summary: &SessionSummary) -> Result<(Vec<SessionEvent
                     .unwrap_or_default()
             ),
             tool_name: None,
+            meta: Default::default(),
         });
         return Ok((fallback, false));
     };
@@ -782,6 +811,42 @@ mod tests {
     }
 
     #[test]
+    fn execution_monitor_follows_parallel_tools_and_links_only_same_instance_agents() {
+        let dir = TestDir::new();
+        let now = Utc::now();
+        let mut cache = SummaryCache::default();
+        let log = dir.0.join("rollout-worker.jsonl");
+        fs::write(dir.0.join("rollout-parent.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"parent"}}"#).unwrap();
+        let call = |id: &str, cmd: &str| serde_json::json!({
+            "timestamp": now, "type":"response_item", "payload":{
+                "type":"function_call","call_id":id,"name":"exec_command",
+                "arguments":serde_json::json!({"cmd":cmd}).to_string()
+            }
+        });
+        let meta = r#"{"type":"session_meta","payload":{"id":"worker","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_nickname":"Ada"}}}}}"#;
+        let lines = format!("{meta}\n{}\n{}\n", call("a","cargo test"), call("b","cargo check"));
+        fs::write(&log, &lines).unwrap();
+        let mut all = codex::scan_sessions(&mut cache, &dir.0, true, now);
+        let mut other = all.iter().find(|s| s.id == "parent").unwrap().clone();
+        other.instance = Some(uuid::Uuid::new_v4());
+        all.push(other);
+        monitor::link_agents(&mut all, &cache, now);
+        assert!(all.last().unwrap().agents.is_empty());
+        let agent = &all.iter().find(|s| s.id == "parent").unwrap().agents[0];
+        assert_eq!(agent.scoped_id, "worker");
+        assert!(agent.label.contains("Ada") && agent.label.contains("cargo test") && agent.label.contains("cargo check"));
+        let worker = all.iter().find(|s| s.id == "worker").unwrap();
+        assert!(worker.execution_label(true, now).is_none());
+        assert!(!serde_json::to_string(worker).unwrap().contains("cargo test"));
+        fs::write(&log, lines + r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"ok"}}"#).unwrap();
+        let refreshed = codex::scan_sessions(&mut cache, &dir.0, true, now);
+        let worker = refreshed.iter().find(|s| s.id == "worker").unwrap();
+        let label = worker.execution_label(false, now + chrono::Duration::seconds(5)).unwrap();
+        assert!(label.contains("0:05") && label.contains("cargo test") && !label.contains("cargo check"), "{label}");
+    }
+
+    #[test]
     fn summary_cache_skips_unchanged_logs_and_does_not_retain_chat_events() {
         let dir = TestDir::new();
         let log = dir.0.join("summary.jsonl");
@@ -871,6 +936,8 @@ mod tests {
             started: Some(t0 - chrono::Duration::minutes(20)),
             last_activity: Some(last),
             status,
+            agents: Vec::new(),
+            execution: None,
             activity: Activity::default(),
             instance: None,
             profile_id: None,
@@ -956,6 +1023,8 @@ mod tests {
             started: Some(now),
             last_activity: Some(now),
             status: SessionStatus::Running,
+            agents: Vec::new(),
+            execution: None,
             activity: Activity::default(),
             instance: None,
             profile_id: None,
@@ -982,6 +1051,8 @@ mod tests {
             started: Some(now),
             last_activity: Some(now),
             status: SessionStatus::Finished,
+            agents: Vec::new(),
+            execution: None,
             activity: Activity::default(),
             instance: None,
             profile_id: None,
@@ -1016,12 +1087,14 @@ mod tests {
                 kind: EventKind::User,
                 text: "Use Bearer super_secret_token_999".into(),
                 tool_name: None,
+                meta: Default::default(),
             },
             SessionEvent {
                 time: Some(now),
                 kind: EventKind::ToolCall,
                 text: r#"{"api_key":"secret-abc"}"#.into(),
                 tool_name: Some("curl".into()),
+                meta: Default::default(),
             },
         ];
         let md = export_session_markdown(&s1, &events);

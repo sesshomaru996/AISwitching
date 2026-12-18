@@ -114,6 +114,11 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 
         match kind {
             "session_meta" => {
+                let spawn = &payload["source"]["subagent"]["thread_spawn"];
+                if let Some(parent) = json_str(&spawn["parent_thread_id"]) {
+                    let name = json_str(&spawn["agent_nickname"]).or_else(|| json_str(&spawn["agent_role"])).unwrap_or_default();
+                    parsed.parent_thread = Some((parent, name));
+                }
                 if parsed.id.is_none() {
                     parsed.id = json_str(&payload["id"]).or_else(|| json_str(&payload["session_id"]));
                 }
@@ -156,6 +161,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: event_kind,
                             text,
                             tool_name: None,
+                            meta: Default::default(),
                         });
                     }
                     "reasoning" => {
@@ -172,16 +178,23 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::Thinking,
                             text,
                             tool_name: None,
+                            meta: Default::default(),
                         });
                     }
                     "function_call" => {
                         let name = json_str(&payload["name"]).unwrap_or_else(|| t("sessions.function").into());
-                        let text = json_str(&payload["arguments"]).unwrap_or_default();
+                        let text = value_to_text(&payload["arguments"]);
                         parsed.events.push(SessionEvent {
                             time: ts,
                             kind: EventKind::ToolCall,
                             text,
                             tool_name: Some(name),
+                            meta: super::ToolMeta {
+                                call_id: json_str(&payload["call_id"]),
+                                parent_id: json_str(&payload["parent_call_id"]),
+                                is_error: payload["status"] == "failed",
+                                ..Default::default()
+                            },
                         });
                     }
                     "custom_tool_call" => {
@@ -192,18 +205,27 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::ToolCall,
                             text,
                             tool_name: Some(name),
+                            meta: super::ToolMeta {
+                                call_id: json_str(&payload["call_id"]),
+                                parent_id: json_str(&payload["parent_call_id"]),
+                                is_error: payload["status"] == "failed",
+                                ..Default::default()
+                            },
                         });
                     }
                     "function_call_output" | "custom_tool_call_output" => {
                         let text = value_to_text(&payload["output"]);
-                        if !text.is_empty() {
-                            parsed.events.push(SessionEvent {
-                                time: ts,
-                                kind: EventKind::ToolResult,
-                                text,
-                                tool_name: None,
-                            });
-                        }
+                        parsed.events.push(SessionEvent {
+                            time: ts,
+                            kind: EventKind::ToolResult,
+                            tool_name: None,
+                            meta: super::ToolMeta {
+                                call_id: json_str(&payload["call_id"]),
+                                is_error: output_failed(payload, &text),
+                                ..Default::default()
+                            },
+                            text,
+                        });
                     }
                     "web_search_call" => {
                         let text = value_to_text(&payload["action"]);
@@ -212,6 +234,12 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::ToolCall,
                             text,
                             tool_name: Some("web_search".into()),
+                            meta: super::ToolMeta {
+                                call_id: json_str(&payload["call_id"]),
+                                completed: payload["status"] == "completed",
+                                is_error: payload["status"] == "failed",
+                                ..Default::default()
+                            },
                         });
                     }
                     _ => {}
@@ -233,6 +261,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                 kind: EventKind::System,
                                 text: tr!("sessions.error", message = err),
                                 tool_name: None,
+                                meta: super::ToolMeta {
+                                    is_error: true,
+                                    ..Default::default()
+                                },
                             });
                         } else {
                             parsed.events.push(SessionEvent {
@@ -240,6 +272,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                 kind: EventKind::System,
                                 text: t("sessions.complete").to_owned(),
                                 tool_name: None,
+                                meta: Default::default(),
                             });
                         }
                     }
@@ -248,6 +281,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             time: ts, kind: EventKind::System,
                             text: tr!("sessions.error", message = json_str(&payload["message"]).unwrap_or_else(|| t("sessions.unknown_error").into())),
                             tool_name: None,
+                            meta: super::ToolMeta {
+                                is_error: true,
+                                ..Default::default()
+                            },
                         });
                     }
                     "turn_aborted" => {
@@ -257,6 +294,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             kind: EventKind::System,
                             text: tr!("sessions.aborted", reason = reason),
                             tool_name: None,
+                            meta: Default::default(),
                         });
                     }
                     _ => {}
@@ -276,6 +314,14 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         }
     }
 
+    if parsed.turn_active && !pending.is_empty() {
+        for event in parsed.events.iter_mut().rev() {
+            if event.kind == EventKind::ToolCall && event.meta.call_id.as_ref().is_some_and(|id| pending.remove(id)) {
+                event.meta.pending = true;
+            }
+            if pending.is_empty() { break; }
+        }
+    }
     parsed.tokens = cumulative_tokens.unwrap_or(summed_tokens);
     parsed
 }
@@ -342,6 +388,8 @@ pub fn scan_sessions(
             status,
             instance: None,
             profile_id: None,
+            agents: Vec::new(),
+            execution: parsed.execution,
             activity: parsed.activity,
             account_label: None,
             title,
@@ -462,6 +510,26 @@ fn extract_reasoning_summary(summary: &Value) -> String {
         }
     }
     parts.join("\n")
+}
+
+fn output_failed(payload: &Value, text: &str) -> bool {
+    let output = &payload["output"];
+    if payload["is_error"] == true || payload["status"] == "failed" || output["is_error"] == true
+        || text.starts_with("apply_patch verification failed:")
+        || [payload, output, &output["metadata"]].iter().any(|v| v["exit_code"].as_i64().is_some_and(|c| c != 0))
+    {
+        return true;
+    }
+    // Only inspect the execution envelope, never arbitrary command stdout.
+    for line in text.lines().take(5) {
+        if let Some(code) = line.strip_prefix("Process exited with code ").or_else(|| line.strip_prefix("Exit code: ")) {
+            return code.trim().parse::<i32>().is_ok_and(|n| n != 0);
+        }
+        if !line.starts_with("Chunk ID:") && !line.starts_with("Wall time:") {
+            break;
+        }
+    }
+    false
 }
 
 fn value_to_text(v: &Value) -> String {

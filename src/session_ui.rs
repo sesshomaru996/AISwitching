@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, os::windows::process::CommandExt};
 
 mod markdown;
+mod timeline;
 
 type Key = (ProviderId, String);
 
@@ -85,9 +86,7 @@ pub(super) struct Workspace {
     preview: Option<Vec<SessionSummary>>,
     resume: Option<Key>,
     tab: usize,
-    search: String,
-    errors_only: bool,
-    page: usize,
+    timeline: timeline::Timeline,
     previous: Option<Key>,
     reveal_selected: Option<Key>,
     composer: String,
@@ -354,7 +353,7 @@ impl App {
             ws.resume = None;
             ws.draft = None;
             ws.checked.clear();
-            ws.search.clear();
+            ws.timeline = Default::default();
             if ws.filters.view == View::Projects {
                 ws.filters.view = View::All;
             }
@@ -569,9 +568,7 @@ impl App {
         }
         if selected != ws.previous {
             ws.previous = selected.clone();
-            ws.search.clear();
-            ws.errors_only = false;
-            ws.page = 0;
+            ws.timeline = Default::default();
             ws.draft = None;
             ws.resume = None;
         }
@@ -593,6 +590,8 @@ impl App {
                     }
                     let ws = &mut self.session_workspace;
                     let notes = ws.notes.as_ref().unwrap_or(&empty);
+                    let now = chrono::Utc::now();
+                    let row_height = if !private && filtered.iter().any(|s| s.status != SessionStatus::Finished && s.execution.is_some()) { 98. } else { 80. };
                     let mut scroll = egui::ScrollArea::vertical()
                         .id_salt(("sx.list", ws.filters.view as u8))
                         .max_height(height)
@@ -603,10 +602,10 @@ impl App {
                         .and_then(|key| filtered.iter().position(|s| is_key(s, key)))
                     {
                         scroll =
-                            scroll.vertical_scroll_offset(index as f32 * (80. + ui.spacing().item_spacing.y));
+                            scroll.vertical_scroll_offset(index as f32 * (row_height + ui.spacing().item_spacing.y));
                         ws.reveal_selected = None;
                     }
-                    scroll.show_rows(ui, 80., filtered.len(), |ui, range| {
+                    scroll.show_rows(ui, row_height, filtered.len(), |ui, range| {
                         for i in range {
                             let s = filtered[i];
                             let key = s.key();
@@ -627,7 +626,7 @@ impl App {
                                 s.last_activity.map(format_local_short).unwrap_or_default()
                             };
                             let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 80.),
+                                Vec2::new(ui.available_width(), row_height),
                                 egui::Sense::hover(),
                             );
                             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(&key));
@@ -667,7 +666,7 @@ impl App {
                                 );
                                 let title = format!("{prefix}{}", label.replace(['\r', '\n'], " "));
                                 let (card, response) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 78.),
+                                    egui::vec2(ui.available_width(), row_height - 2.),
                                     egui::Sense::click(),
                                 );
                                 let visuals = ui.style().interact_selectable(&response, active);
@@ -715,7 +714,14 @@ impl App {
                                         &title,
                                     )
                                 });
-                                response.on_hover_text(format!("{heading}\n{title}\n{subtitle}"));
+                                let mut tooltip = format!("{heading}\n{title}\n{subtitle}");
+                                if !s.activity.attention() && let Some(label) = s.execution_label(private, now) {
+                                    tooltip.push('\n');
+                                    tooltip.push_str(&label);
+                                    inner.add(egui::Label::new(RichText::new(label).small().color(accent))
+                                        .truncate().selectable(false).sense(egui::Sense::hover()));
+                                }
+                                response.on_hover_text(tooltip);
                             });
                         }
                     });
@@ -736,6 +742,19 @@ impl App {
                         status(ui, s);
                         if !private && let Some(model) = &s.model {
                             ui.small(model);
+                        }
+                        if !private && !s.agents.is_empty() {
+                            ui.menu_button(format!("{} ({})", t("sx.activity.agent"), s.agents.len()), |ui| {
+                                ui.set_max_width(360.);
+                                egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                                    for agent in &s.agents {
+                                        if ui.button(&agent.label).clicked() {
+                                            select = Some((s.tool, agent.scoped_id.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            });
                         }
                     });
                     if private {
@@ -778,7 +797,9 @@ impl App {
                     }
                     if self.session_workspace.tab < 2 {
                         ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 174.).max(80.)))), |ui| {
-                            self.session_conversation(ui, s, &events);
+                            self.session_workspace.timeline.show(
+                                ui, s, &events, self.session_workspace.tab == 1, &mut self.session_auto_scroll,
+                            );
                         });
                         egui::ScrollArea::vertical().id_salt(("composer", s.key())).auto_shrink([false, true])
                             .show(ui, |ui| self.session_composer(ui, s));
@@ -1055,125 +1076,6 @@ impl App {
         });
     }
 
-    fn session_conversation(&mut self, ui: &mut egui::Ui, s: &SessionSummary, events: &[SessionEvent]) {
-        let ws = &mut self.session_workspace;
-        let mut jump = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut ws.search)
-                        .desired_width(150.)
-                        .hint_text(t("sx.find")),
-                )
-                .changed()
-            {
-                ws.page = 0;
-                jump = true;
-            }
-            if ui.selectable_label(ws.errors_only, t("sx.errors")).clicked() {
-                ws.errors_only = !ws.errors_only;
-                ws.page = 0;
-                jump = true;
-            }
-            if ui.button(t("sx.latest")).clicked() {
-                ws.page = 0;
-                ws.search.clear();
-                ws.errors_only = false;
-                jump = true;
-            }
-            if ui
-                .button(if self.session_auto_scroll {
-                    t("ui.pause_scroll")
-                } else {
-                    t("ui.resume_scroll")
-                })
-                .clicked()
-            {
-                self.session_auto_scroll = !self.session_auto_scroll;
-            }
-        });
-        let query = ws.search.trim().to_lowercase();
-        let matching: Vec<_> = events
-            .iter()
-            .enumerate()
-            .filter(|(_, ev)| {
-                (!ws.errors_only || is_error(ev))
-                    && (query.is_empty()
-                        || ev.text.to_lowercase().contains(&query)
-                        || ev
-                            .tool_name
-                            .as_deref()
-                            .is_some_and(|n| n.to_lowercase().contains(&query)))
-            })
-            .collect();
-        let filtered: Vec<_> = matching.iter().map(|(_, event)| (*event).clone()).collect();
-        let blocks = remote::transcript::blocks(&filtered);
-        const PAGE: usize = 50;
-        let last_page = blocks.len().saturating_sub(1) / PAGE;
-        ws.page = ws.page.min(last_page);
-        if last_page > 0 {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(ws.page < last_page, egui::Button::new(t("sx.previous")))
-                    .clicked()
-                {
-                    ws.page += 1;
-                }
-                ui.small(format!("{} / {}", last_page + 1 - ws.page, last_page + 1));
-                if ui
-                    .add_enabled(ws.page > 0, egui::Button::new(t("sx.next")))
-                    .clicked()
-                {
-                    ws.page -= 1;
-                }
-            });
-        }
-        let end = blocks.len().saturating_sub(ws.page * PAGE);
-        let page = &blocks[end.saturating_sub(PAGE)..end];
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("sx.read", s.key(), ws.tab, ws.page))
-            .auto_shrink([false, false])
-            .stick_to_bottom(self.session_auto_scroll && ws.page == 0 && s.status == SessionStatus::Running);
-        if jump {
-            scroll = scroll.vertical_scroll_offset(if query.is_empty() && !ws.errors_only {
-                1e8
-            } else {
-                0.
-            });
-        }
-        scroll.show(ui, |ui| {
-            if page.is_empty() {
-                ui.label(t("ui.no_events"));
-                return;
-            }
-            for (index, block) in page.iter().enumerate() {
-                use remote::transcript::Block;
-                match block {
-                    Block::Tools { items, .. } => {
-                        egui::CollapsingHeader::new(format!("{} ({})", t("desktop.tools"), items.len()))
-                            .id_salt((s.key(), ws.page, index, "tools"))
-                            .show(ui, |ui| for (i, item) in items.iter().enumerate() {
-                                let label = if item.name.is_empty() { t("desktop.tool") } else { &item.name };
-                                egui::CollapsingHeader::new(format!("{}  {}", label, item.input_preview))
-                                    .id_salt((s.key(), ws.page, index, i))
-                                    .show(ui, |ui| {
-                                        if !item.input.is_empty() { ui.label(&item.input); }
-                                        if let Some(result) = &item.result { ui.separator(); ui.label(result); }
-                                        if item.truncated { ui.small(t("desktop.truncated")); }
-                                    });
-                            });
-                    }
-                    Block::User { text, time, .. } | Block::Assistant { text, time, .. } | Block::Thinking { text, time } | Block::System { text, time } => {
-                        let kind = match block { Block::User { .. } => EventKind::User, Block::Assistant { .. } => EventKind::Assistant, Block::Thinking { .. } => EventKind::Thinking, _ => EventKind::System };
-                        ui.push_id((s.key(), ws.page, index, time, kind), |ui| {
-                            render_event(ui, &SessionEvent { kind, text: text.clone(), time: *time, tool_name: None });
-                        });
-                    }
-                }
-            }
-        });
-    }
-
     fn session_runs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use remote::runner::RunStatus;
         let runs = self.session_control.list_runs();
@@ -1427,7 +1329,7 @@ impl App {
 }
 
 fn is_error(ev: &SessionEvent) -> bool {
-    matches!(ev.kind, EventKind::System | EventKind::ToolResult)
+    ev.meta.is_error || matches!(ev.kind, EventKind::System | EventKind::ToolResult)
         && ev.text.starts_with(&tr!("sessions.error", message = ""))
 }
 
@@ -1610,7 +1512,7 @@ mod tests {
                     (EventKind::User, "# Files mentioned by the user:\nfile.txt\n## My request:\n**Hello**"),
                     (EventKind::User, "<task-notification><status>completed</status><summary>Done</summary></task-notification>"),
                 ] {
-                    render_event(ui, &SessionEvent { kind, text: text.into(), time: None, tool_name: None });
+                    render_event(ui, &SessionEvent { kind, text: text.into(), time: None, tool_name: None, meta: Default::default() });
                 }
             });
         });
@@ -1660,7 +1562,7 @@ mod tests {
                     assert_eq!(colors.into_iter().collect::<HashSet<_>>().len(), 3);
                     for kind in [EventKind::User, EventKind::Assistant, EventKind::Thinking,
                         EventKind::ToolCall, EventKind::ToolResult, EventKind::System] {
-                        render_event(ui, &SessionEvent { time: None, kind, text: "test".into(), tool_name: None });
+                        render_event(ui, &SessionEvent { time: None, kind, text: "test".into(), tool_name: None, meta: Default::default() });
                     }
                 });
             });

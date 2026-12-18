@@ -137,6 +137,7 @@
         const link = node('a', 'quick-session ' + kind);
         link.href = hash;
         link.append(node('strong', '', title), node('span', '', item.title || item.id.slice(-8)));
+        if (item.execution && kind === 'Running') link.append(node('span', '', item.execution));
         quick.append(link);
       }
       const before = previous?.get(hash);

@@ -67,7 +67,6 @@
     folderBrowser: { current: '', parent: null, folders: [], recent: [], allowedRoots: [] },
     uiExpanded: {
       tools: new Set(),
-      toolItems: new Set(),
       thinkingOpen: new Map(),
       thinkingFull: new Set(),
     },
@@ -789,6 +788,12 @@
       }
 
       card.append(top, meta);
+      if (s.execution) {
+        const activity = document.createElement('span');
+        activity.className = 'execution-preview';
+        activity.title = activity.textContent = s.execution;
+        card.appendChild(activity);
+      }
       row.append(card, pinButton(pins.sessions, ref(s)));
       frag.append(row);
     }
@@ -844,7 +849,10 @@
       state.activeRun = state.selectedSession && state.selectedSession.owned_run ? state.selectedSession.owned_run : null;
       state.pendingConflict = null;
       state.uiExpanded.tools.clear();
-      state.uiExpanded.toolItems.clear();
+      $('activity-search').value = '';
+      $('activity-type').value = '';
+      $('follow-activity').checked = true;
+      activitySelection = undefined;
       state.uiExpanded.thinkingOpen.clear();
       state.uiExpanded.thinkingFull.clear();
       dom.transcriptBlocks.replaceChildren();
@@ -905,6 +913,21 @@
       dom.sessionMeta.appendChild(stWrap);
     }
 
+    if (s?.agents?.length) {
+      const agents = document.createElement('select');
+      agents.className = 'meta-pill';
+      const label = tr('Tác nhân con', 'Subagents') + ' (' + s.agents.length + ')';
+      agents.setAttribute('aria-label', label);
+      agents.add(new Option(label, ''));
+      for (const agent of s.agents) agents.add(new Option(agent.label, agent.scoped_id));
+      agents.onchange = () => {
+        if (agents.value) {
+          openSession({tool: key.tool, scopedId: agents.value});
+          syncSelectedSessionSummary();
+        }
+      };
+      dom.sessionMeta.appendChild(agents);
+    }
     const folder = s && folderBasename(s.project_dir);
     if (folder) {
       const folderEl = document.createElement('span');
@@ -1003,6 +1026,17 @@
       state.transcriptTruncated = Boolean(data && data.truncated);
 
       renderTranscript();
+      renderTimeline();
+      const inspected = $('activity-inspector').dataset.liveCall;
+      if (inspected && $('activity-inspector').open) {
+        for (const block of state.transcriptBlocks) {
+          const update = block.items?.find(item => item.call_id === inspected);
+          if (update && update.status !== 'running') {
+            inspectActivity(update);
+            break;
+          }
+        }
+      }
       renderStream(state.activeRun);
 
       if (shouldStickBottom) {
@@ -1124,6 +1158,256 @@
       highlightCode(container, patch, 'diff');
     }
     return copyButton(patch, tr('Sao chép', 'Copy'));
+  }
+
+  const activityKinds = {
+    read: ['⌕', 'Khảo sát', 'Explore'], edit: ['✎', 'Chỉnh sửa', 'Edit'],
+    command: ['›_', 'Chạy lệnh', 'Command'], verify: ['✓', 'Kiểm tra', 'Verify'],
+    web: ['◎', 'Duyệt web', 'Browse'], plan: ['≡', 'Kế hoạch', 'Plan'],
+    agent: ['⑂', 'Tác tử', 'Agent'], wait: ['◷', 'Chờ', 'Wait'],
+    other: ['◇', 'Công cụ', 'Tool'], thinking: ['◌', 'Suy nghĩ', 'Thinking'],
+    system: ['◆', 'Hệ thống', 'System'], user: ['●', 'Bạn', 'You'], assistant: ['●', 'AI', 'AI'],
+  };
+
+  function activityName(item) {
+    const [icon, vi, en] = activityKinds[item.category || item.type] || activityKinds.other;
+    return icon + ' ' + tr(vi, en);
+  }
+
+  function activityTitle(item) {
+    return item.type ? activityName(item) + ' · ' + (item.text || '').slice(0, 160)
+      : item.label || [item.name, item.input_preview || item.result_preview].filter(Boolean).join(' · ') || activityName(item);
+  }
+
+  function activityState(item) {
+    if (item.is_error || item.status === 'failed') return 'failed';
+    return item.type ? '' : item.status || (item.result == null ? 'unknown' : 'completed');
+  }
+
+  function activityInfo(item) {
+    const status = {
+      failed: tr('✕ Lỗi', '✕ Failed'), running: tr('◌ Đang chạy', '◌ Running'),
+      completed: tr('✓ Xong', '✓ Done'), unknown: tr('? Chưa rõ', '? Unknown'),
+    }[activityState(item)];
+    const ms = item.duration_ms;
+    const duration = Number.isFinite(ms) ? (ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s') : '';
+    return [status, duration].filter(Boolean).join(' · ');
+  }
+
+  function activitySpan(text, className) {
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = text;
+    return span;
+  }
+
+  function inspectActivity(item) {
+    const panel = $('activity-inspector');
+    const body = $('activity-body');
+    panel.dataset.liveCall = item.status === 'running' ? item.call_id || '' : '';
+    $('activity-title').textContent = activityTitle(item);
+    body.replaceChildren(activitySpan([item.name, item.time && new Date(item.time).toLocaleString(document.documentElement.lang),
+      activityInfo(item), item.parent_id && ('↳ ' + item.parent_id)].filter(Boolean).join(' · '), 'activity-meta ' + activityState(item)));
+    function section(title, text) {
+      if (text == null) return;
+      const heading = activitySpan(title, 'tool-section-label');
+      const code = document.createElement('pre');
+      code.className = 'tool-code';
+      heading.append(toolContent(code, text));
+      body.append(heading, code);
+    }
+    if (item.type) section(activityName(item), item.text);
+    else {
+      section(tr('Đầu vào', 'Input'), item.input);
+      section(tr('Kết quả', 'Output'), item.result);
+      if (item.truncated) body.append(activitySpan(tr('Kết quả đã bị cắt bớt (> 20 KB).', 'Result truncated (> 20 KB).'), 'tool-truncated-note'));
+    }
+    const details = document.createElement('details');
+    const title = document.createElement('summary');
+    title.textContent = tr('Dữ liệu nhận được', 'Raw payload');
+    const pre = document.createElement('pre');
+    pre.className = 'tool-code';
+    details.append(title, pre);
+    details.ontoggle = () => {
+      if (details.open && !pre.textContent) {
+        pre.textContent = JSON.stringify(item, null, 2);
+        title.append(copyButton(pre.textContent, tr('Sao chép', 'Copy')));
+      }
+    };
+    body.append(details);
+    if (!panel.open) panel.showModal();
+    body.scrollTop = 0;
+  }
+
+  function activityRow(item) {
+    const row = makeButton('', 'tool-item-btn ' + activityState(item), () => inspectActivity(item));
+    row.dataset.kind = item.category || item.type || 'other';
+    row.title = activityTitle(item);
+    row.append(activitySpan((item.parent_id ? '↳ ' : '') + row.title, 'tool-preview'),
+      activitySpan(activityInfo(item), 'activity-meta'));
+    return row;
+  }
+
+  function toolGroup(block, idx) {
+    const items = block.items || [];
+    const first = items[0] || {};
+    const key = first.call_id || 'tools:' + idx;
+    const wrap = document.createElement('div');
+    wrap.className = 'block-tools';
+    wrap.dataset.kind = first.category || 'other';
+    const errors = items.filter(item => activityState(item) === 'failed').length;
+    const running = items.filter(item => item.status === 'running').length;
+    const list = document.createElement('div');
+    list.className = 'tools-items';
+    const summary = makeButton('', 'tools-summary-btn', () => {
+      if (list.hidden) state.uiExpanded.tools.add(key);
+      else state.uiExpanded.tools.delete(key);
+      expand();
+    });
+    const label = activitySpan('', 'tools-summary-main');
+    summary.append(label);
+    if (errors) summary.append(activitySpan(errors + tr(' lỗi', ' failed'), 'tools-error-tag'));
+    if (running) summary.append(activitySpan('◌ ' + running + tr(' đang chạy', ' running'), 'activity-meta running'));
+    if (items.length === 1 && !running && !errors) summary.append(activitySpan(activityInfo(first), 'activity-meta'));
+    function expand() {
+      const open = state.uiExpanded.tools.has(key);
+      summary.setAttribute('aria-expanded', String(open));
+      const caption = items.length === 1 ? activityTitle(first) : items.length + ' · ' + activityTitle(first);
+      label.textContent = (open ? '▾ ' : '▸ ') + activityName(first) + ' · ' + caption;
+      summary.title = label.textContent;
+      list.hidden = !open;
+      if (open && !list.childElementCount) for (const item of items) list.append(activityRow(item));
+    }
+    expand();
+    wrap.append(summary, list);
+    return wrap;
+  }
+
+  // Compress only idle gaps in duration mode, retaining overlaps from parallel calls.
+  function projectActivity(items, mode) {
+    let end = 0;
+    const spans = items.map((item, index) => {
+      const start = mode === 'sequence' ? index : Date.parse(item.time);
+      const duration = mode === 'sequence' ? 1 : item.duration_ms || 0;
+      return { start, duration, index };
+    }).filter(span => Number.isFinite(span.start)).sort((a, b) => a.start - b.start);
+    const origin = spans[0]?.start;
+    let offset = origin;
+    for (const span of spans) {
+      if (mode === 'duration') offset += Math.max(0, span.start - offset - end);
+      span.start -= offset;
+      end = Math.max(end, span.start + span.duration);
+    }
+    return { spans, end, origin };
+  }
+
+  let activitySelection;
+  function renderTimeline() {
+    if (!$('timeline').open) return;
+    const filter = $('activity-type').value;
+    const query = $('activity-search').value.trim().toLowerCase();
+    const items = state.transcriptBlocks.flatMap(block => block.items || block).filter(item => {
+      if (filter && filter !== (item.category || item.type) && !(filter === 'failed' && activityState(item) === 'failed')) return false;
+      return !query || [item.label, item.name, item.text, item.input, item.result].some(text => text?.toLowerCase().includes(query));
+    });
+    const list = $('activity-list');
+    const chart = $('activity-chart');
+    const follow = $('follow-activity');
+    const mode = $('activity-mode').value;
+    const { spans, end, origin } = projectActivity(items, mode);
+    const missing = items.length - spans.length;
+    $('activity-count').textContent = items.length + tr(' hoạt động', ' activities')
+      + (missing ? ' · ' + missing + tr(' thiếu mốc giờ', ' untimed') : '')
+      + (state.transcriptTruncated ? tr(' · Đã cắt bớt', ' · Partial history') : '');
+    const previousScroll = list.scrollTop;
+    const lanes = [tr('Nội bộ', 'Internal'), tr('Tin nhắn', 'Messages'), tr('Công cụ', 'Tools')].map(label => {
+      const lane = document.createElement('div');
+      lane.append(activitySpan(label, 'lane-name'));
+      return lane;
+    });
+    chart.replaceChildren(...lanes);
+    if (spans.length) {
+      const axis = document.createElement('footer');
+      for (const tick of [0, end]) {
+        const label = mode === 'actual' ? new Date(origin + tick).toLocaleTimeString(document.documentElement.lang)
+          : mode === 'duration' ? (tick / 1000).toFixed(2) + ' s' : '#' + (tick || 1);
+        axis.append(activitySpan(label, 'activity-time'));
+      }
+      chart.append(axis);
+    }
+    const bars = [];
+    const keys = items.map((item, i) => item.call_id || [item.time, activityTitle(item), i].join(':'));
+    let selected = -1;
+    function select(index, scroll) {
+      bars[selected]?.classList.remove('current');
+      list.children[selected]?.removeAttribute('aria-current');
+      selected = index;
+      activitySelection = keys[index];
+      bars[index]?.classList.add('current');
+      const row = list.children[index];
+      row.setAttribute('aria-current', 'true');
+      if (scroll) row.scrollIntoView({ block: 'center' });
+    }
+    const rows = document.createDocumentFragment();
+    for (const [i, item] of items.entries()) {
+      const row = activityRow(item);
+      const time = item.time ? new Date(item.time).toLocaleTimeString(document.documentElement.lang, {hour12:false}) : '—';
+      row.prepend(activitySpan(time, 'activity-time'));
+      row.onclick = () => { follow.checked = false; select(i, false); inspectActivity(item); };
+      rows.append(row);
+    }
+    list.replaceChildren(rows);
+    for (const { index, start, duration } of spans) {
+      const item = items[index];
+      const lane = !item.type ? 2 : ['user', 'assistant'].includes(item.type) ? 1 : 0;
+      const bar = makeButton('', 'activity-bar ' + activityState(item), () => {
+        follow.checked = false;
+        select(index, true);
+        list.children[index].focus({preventScroll:true});
+      });
+      bar.tabIndex = -1;
+      bar.title = [activityTitle(item), activityInfo(item)].filter(Boolean).join(' · ');
+      bar.setAttribute('aria-label', bar.title);
+      bar.dataset.kind = item.category || item.type || 'other';
+      bar.style.left = 100 * start / (end || 1) + '%';
+      bar.style.width = 100 * duration / (end || 1) + '%';
+      lanes[lane].append(bar);
+      bars[index] = bar;
+    }
+    const errorButton = $('next-error');
+    errorButton.disabled = !items.some(item => activityState(item) === 'failed');
+    errorButton.onclick = () => {
+      follow.checked = false;
+      for (let n = 1; n <= items.length; n++) {
+        const i = (selected + n) % items.length;
+        if (activityState(items[i]) === 'failed') { select(i, true); return; }
+      }
+    };
+    const index = follow.checked ? items.length - 1 : keys.indexOf(activitySelection);
+    if (index >= 0) select(index, follow.checked);
+    if (!follow.checked) list.scrollTop = previousScroll;
+    list.onscroll = () => {
+      if (list.scrollHeight - list.scrollTop - list.clientHeight > 10) follow.checked = false;
+    };
+  }
+
+  function bindTimeline() {
+    const dialog = $('timeline');
+    const types = $('activity-type');
+    types.add(new Option(tr('Tất cả', 'All'), ''));
+    types.add(new Option(tr('Lỗi', 'Errors'), 'failed'));
+    for (const category of Object.keys(activityKinds)) types.add(new Option(activityName({category}), category));
+    $('btn-timeline').onclick = () => {
+      dialog.showModal();
+      renderTimeline();
+    };
+    $('activity-mode').onchange = types.onchange = $('activity-search').oninput = $('follow-activity').onchange = renderTimeline;
+    dialog.onclose = () => {
+      $('activity-list').replaceChildren();
+      $('activity-chart').replaceChildren();
+      $('next-error').onclick = null;
+    };
+    $('activity-inspector').onclose = () => $('activity-body').replaceChildren();
   }
 
   function createBlockElement(block, idx) {
@@ -1261,125 +1545,7 @@
       return wrap;
     }
 
-    if (type === 'tools') {
-      const items = Array.isArray(block.items) ? block.items : [];
-      const groupKey = 'tools:' + idx;
-      const isOpen = state.uiExpanded.tools.has(groupKey); // collapsed by default
-
-      const wrap = document.createElement('div');
-      wrap.className = 'block-tools';
-
-      const names = [];
-      let hasError = false;
-      for (let i = 0; i < items.length; i += 1) {
-        const it = items[i];
-        if (it.is_error) hasError = true;
-        const n = it.name || 'Tool';
-        if (!names.includes(n) && names.length < 4) names.push(n);
-      }
-      const namesLabel = names.join(', ') + (items.length > names.length ? '…' : '');
-      const summaryLabel = items.length + tr(' công cụ', ' tools') + (namesLabel ? ' · ' + namesLabel : '');
-
-      const summaryBtn = document.createElement('button');
-      summaryBtn.type = 'button';
-      summaryBtn.className = 'tools-summary-btn';
-
-      const summaryMain = document.createElement('span');
-      summaryMain.className = 'tools-summary-main';
-      summaryMain.textContent = (isOpen ? '▾ ' : '▸ ') + summaryLabel;
-      summaryBtn.appendChild(summaryMain);
-
-      if (hasError) {
-        const errTag = document.createElement('span');
-        errTag.className = 'tools-error-tag';
-        errTag.textContent = tr('Lỗi', 'Error');
-        summaryBtn.appendChild(errTag);
-      }
-
-      const listEl = document.createElement('div');
-      listEl.className = 'tools-items';
-      listEl.hidden = !isOpen;
-
-      for (let j = 0; j < items.length; j += 1) {
-        const item = items[j];
-        const itemKey = groupKey + ':' + j;
-        const itemOpen = state.uiExpanded.toolItems.has(itemKey);
-
-        const itemWrap = document.createElement('div');
-        itemWrap.className = 'tool-item';
-
-        const itemBtn = document.createElement('button');
-        itemBtn.type = 'button';
-        itemBtn.className = 'tool-item-btn';
-
-        const caret = document.createElement('span');
-        caret.className = 'tool-caret';
-        caret.textContent = itemOpen ? '▾' : '▸';
-
-        const nameEl = document.createElement('span');
-        nameEl.className = 'tool-name' + (item.is_error ? ' is-error' : '');
-        nameEl.textContent = item.name || 'Tool';
-
-        const previewEl = document.createElement('span');
-        previewEl.className = 'tool-preview';
-        previewEl.textContent = item.input_preview || item.result_preview || '';
-
-        itemBtn.append(caret, nameEl, previewEl);
-
-        const detailEl = document.createElement('div');
-        detailEl.className = 'tool-detail';
-        detailEl.hidden = !itemOpen;
-
-        if (item.input) {
-          const inLbl = document.createElement('div');
-          inLbl.className = 'tool-section-label';
-          inLbl.textContent = tr('Đầu vào', 'Input');
-          const inPre = document.createElement('pre');
-          inPre.className = 'tool-code';
-          inLbl.append(toolContent(inPre, item.input));
-          detailEl.append(inLbl, inPre);
-        }
-
-        if (item.result !== null && item.result !== undefined) {
-          const resLbl = document.createElement('div');
-          resLbl.className = 'tool-section-label';
-          resLbl.textContent = item.is_error ? tr('Kết quả (Lỗi)', 'Result (error)') : tr('Kết quả', 'Result');
-          const resPre = document.createElement('pre');
-          resPre.className = 'tool-code' + (item.is_error ? ' is-error' : '');
-          resLbl.append(toolContent(resPre, item.result));
-          detailEl.append(resLbl, resPre);
-        }
-
-        if (item.truncated) {
-          const note = document.createElement('div');
-          note.className = 'tool-truncated-note';
-          note.textContent = tr('Kết quả đã bị cắt bớt (> 20 KB).', 'Result truncated (> 20 KB).');
-          detailEl.appendChild(note);
-        }
-
-        itemBtn.addEventListener('click', () => {
-          const openNow = state.uiExpanded.toolItems.has(itemKey);
-          if (openNow) state.uiExpanded.toolItems.delete(itemKey);
-          else state.uiExpanded.toolItems.add(itemKey);
-          caret.textContent = openNow ? '▸' : '▾';
-          detailEl.hidden = openNow;
-        });
-
-        itemWrap.append(itemBtn, detailEl);
-        listEl.appendChild(itemWrap);
-      }
-
-      summaryBtn.addEventListener('click', () => {
-        const openNow = state.uiExpanded.tools.has(groupKey);
-        if (openNow) state.uiExpanded.tools.delete(groupKey);
-        else state.uiExpanded.tools.add(groupKey);
-        summaryMain.textContent = (openNow ? '▸ ' : '▾ ') + summaryLabel;
-        listEl.hidden = openNow;
-      });
-
-      wrap.append(summaryBtn, listEl);
-      return wrap;
-    }
+    if (type === 'tools') return toolGroup(block, idx);
 
     return document.createTextNode(block.text || '');
   }
@@ -3821,6 +3987,8 @@
   }
 
   function applyHashRoute() {
+    $('activity-inspector').close();
+    $('timeline').close();
     const hash = window.location.hash || '';
     const run = /^#run\/([0-9a-f-]{36})$/i.exec(hash);
     if (run) {
@@ -4142,6 +4310,7 @@
   function init() {
     window.RemoteUI.setup(apiFetch, state, fetchStats);
     bindEvents();
+    bindTimeline();
     fetchStatus();
     setInterval(() => {
       if (!document.hidden && !state.authExpired) fetchStatus();

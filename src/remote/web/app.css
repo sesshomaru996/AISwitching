@@ -526,6 +526,15 @@ button {
   transition: background 0.12s, border-color 0.12s;
 }
 
+.execution-preview {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text);
+}
+
 .session-card:hover {
   background: var(--surface-2);
 }

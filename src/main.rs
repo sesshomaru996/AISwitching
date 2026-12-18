@@ -3171,9 +3171,11 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
             .or_default()
             .push("segoe_ui".to_owned());
     }
-    if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts\segmdl2.ttf")) {
-        fonts.font_data.insert("mdl2".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().push("mdl2".into());
+    for (name, file) in [("mdl2", "segmdl2.ttf"), ("symbols", "seguisym.ttf")] {
+        if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts").join(file)) {
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.families.entry(FontFamily::Proportional).or_default().push(name.into());
+        }
     }
     ctx.set_fonts(fonts);
 }

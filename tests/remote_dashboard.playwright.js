@@ -19,7 +19,7 @@ async page => {
     eligible:true, checking:false, checked_at:now, quota_buckets:[{label:'5h', remaining_percent:42,
       history:[[1700000000,61],[1700000060,42]], disabled:false}]}], claude:[], agy:[]};
   const session = {tool:'codex', id:'fixture', title:'Check appearance', status:'Running',
-    activity:'Tool', at:now, project_dir:'D:/projects', can_send:true};
+    activity:'Tool', execution:'Live · cargo test', at:now, project_dir:'D:/projects', can_send:true};
   const cap = {model:true, effort:['low','medium','high','xhigh'],
     permissions:['read-only','workspace-write','danger-full-access'], steer:true,
     plan:true, attachments:true, commands:['compact','status']};
@@ -79,6 +79,7 @@ async page => {
     await fit('#page-overview .page-body');
     await tab.waitForSelector('.quota-trend span');
     await tab.waitForSelector('#quick-sessions a');
+    assert((await tab.innerText('#quick-sessions')).includes('cargo test'), 'live activity summary');
     assert(await tab.locator('.quota-trend span').count() === 2, 'Missing real quota history');
     await tab.click('.pool-preview summary');
     await tab.click('[data-pool=health-codex] summary');

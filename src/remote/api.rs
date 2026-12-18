@@ -456,6 +456,8 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": if private { "" } else { &s.title },
                 "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "last_activity": s.last_activity,
                 "model": s.model, "affinity":affinity, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
+                "execution": s.execution_label(private, chrono::Utc::now()),
+                "agents": if private { &[][..] } else { s.agents.as_slice() },
                 "owned_run": owned.as_ref().map(run_json), "syncing":s.log_path.is_none() && s.partial_only,
                 "pty_id": pty.map(|pty| pty.id),
                 "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some("Session is running in another terminal") } else if missing_dir { Some("Session directory is unavailable") } else { None }
@@ -736,7 +738,7 @@ fn transcript(control: &SessionControl, session: &SessionSummary) -> anyhow::Res
     let mut truncated = false;
     if session.log_path.is_some() && let Ok((events, partial)) = &events && !events.is_empty() {
         control.registry.indexed(session, events);
-        blocks = super::transcript::blocks(events);
+        blocks = super::transcript::blocks(events, session.timeline_live());
         truncated = *partial;
     }
     let mut syncing = false;
@@ -745,7 +747,7 @@ fn transcript(control: &SessionControl, session: &SessionSummary) -> anyhow::Res
         syncing = !blocks.is_empty();
         if !syncing {
             let (events, partial) = events?;
-            blocks = super::transcript::blocks(&events);
+            blocks = super::transcript::blocks(&events, session.timeline_live());
             truncated = partial;
         }
     }

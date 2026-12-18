@@ -265,10 +265,40 @@
                 <h2 id="session-title" class="session-title" data-en="Session">Phiên làm việc</h2>
                 <div id="session-meta" class="session-meta"></div>
               </div>
+              <button id="btn-timeline" type="button" class="btn btn-ghost btn-sm" aria-haspopup="dialog" data-en="Timeline">Dòng thời gian</button>
               <button id="btn-session-terminal" type="button" class="btn btn-ghost btn-sm" data-en="Open terminal">Mở terminal</button>
               <div id="sse-status" class="sse-badge" title="Kết nối trực tiếp" data-en-title="Live connection" data-en="Waiting">Đang chờ</div>
             </header>
 
+            <dialog id="timeline" class="activity-panel" aria-labelledby="timeline-title">
+              <form method="dialog" class="activity-heading">
+                <strong id="timeline-title" data-en="Timeline">Dòng thời gian</strong>
+                <label><input type="checkbox" id="follow-activity" checked> <span data-en="Follow live">Theo dõi</span></label>
+                <button class="btn btn-ghost btn-sm" data-en="Close">Đóng</button>
+              </form>
+              <div class="activity-filters">
+                <select id="activity-mode" aria-label="Thời gian" data-en-aria-label="Time scale">
+                  <option value="sequence" data-en="Sequence">Thứ tự</option>
+                  <option value="duration" data-en="Duration">Thời lượng</option>
+                  <option value="actual" data-en="Actual time">Thời gian thực</option>
+                </select>
+                <select id="activity-type" aria-label="Loại" data-en-aria-label="Category"></select>
+                <input id="activity-search" type="search" aria-label="Tìm kiếm" data-en-aria-label="Search" placeholder="Tìm hoạt động…" data-en-placeholder="Search activities…">
+              </div>
+              <div id="activity-chart"></div>
+              <div class="activity-heading">
+                <small id="activity-count" role="status"></small>
+                <button id="next-error" type="button" class="btn btn-ghost btn-sm" data-en="Next error ↓">Lỗi tiếp ↓</button>
+              </div>
+              <div id="activity-list"></div>
+            </dialog>
+            <dialog id="activity-inspector" class="activity-panel" aria-labelledby="activity-title">
+              <form method="dialog" class="activity-heading">
+                <strong id="activity-title"></strong>
+                <button class="btn btn-ghost btn-sm" data-en="Close">Đóng</button>
+              </form>
+              <div id="activity-body" class="tool-detail"></div>
+            </dialog>
             <div id="transcript-wrap" class="transcript-wrap">
               <div id="sync-state" class="truncated-notice" role="status" hidden></div>
               <div id="transcript-truncated" class="truncated-notice" hidden>

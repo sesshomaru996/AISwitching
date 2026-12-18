@@ -14,7 +14,8 @@ async page => {
     plan:true, attachments:true, commands:['status','compact']};
   const run = {run_id:id, tool:'codex', state:'running', output:'**Live text**', can_steer:true,
     approval:{request_id:'req', title:'Run command', detail:'cargo test', allow_session:true}};
-  const rows = [{tool:'codex', id:'fixture', title:'Review changes', project_dir:'D:\\Project', status:'Running', owned_run:run}];
+  const rows = [{tool:'codex', id:'fixture', title:'Review changes', project_dir:'D:\\Project', status:'Running', execution:'Live · cargo test', owned_run:run}];
+  rows[0].agents = [{scoped_id:'worker', label:'Ada · Live · cargo test'}];
   const transcript = {etag:'a', blocks:[
     {type:'assistant', text:[
       "**Commit \x60abc123\x60 đã hoàn tất.**",
@@ -33,7 +34,12 @@ async page => {
     {type:'user', text:'<task-notification/>', presentation:{kind:'task',status:'completed',summary:'Tests passed'}},
     {type:'assistant', text:'Reply <oai-mem-citation>raw</oai-mem-citation>',
       citations:{body:'Reply', entries:[{source:'notes.md:1',note:'context'}], rollout_ids:['id']}},
-    {type:'tools',items:[{name:'Edit',input:'*** Update File: example.js\n-a\n+b',result:'done'}]},
+    {type:'tools',items:[
+      {name:'Edit',category:'edit',label:'example.js',input:'*** Update File: example.js\n-a\n+b',result:'done',
+        time:'2026-12-01T12:00:00Z',duration_ms:400,status:'completed',call_id:'a'},
+      {name:'Edit',category:'edit',label:'second.js',input:'write',result:'Permission denied',is_error:true,
+        time:'2026-12-01T12:00:03Z',duration_ms:200,status:'failed',call_id:'b',parent_id:'a'},
+    ]},
   ]};
   const origin = 'http://127.0.0.1:49099';
   await tab.route('**/*', async route => {
@@ -49,7 +55,9 @@ async page => {
     if (path.startsWith('/api/')) {
       const fixtures = {
         '/api/status':{role, capabilities:{codex:capabilities, claude:capabilities}},
-        '/api/sessions':rows, '/api/sessions/codex/fixture/transcript':transcript,
+        '/api/sessions':request.url().includes('worker') ? [{tool:'codex', id:'worker', title:'Ada'}] : rows,
+        '/api/sessions/codex/worker/transcript':{etag:'worker',blocks:[{type:'assistant',text:'Child session'}]},
+        '/api/sessions/codex/fixture/transcript':transcript,
         '/api/pty':[{pty_id:id,session:{tool:'codex',resume_id:'fixture'}}], '/api/folders':{folders:[],recent:[]},
         '/api/runs':{saved:true,runs:run.session_id ? [] : [run]}, ['/api/runs/'+id]:run,
       };
@@ -61,15 +69,51 @@ async page => {
   try {
     await tab.goto(origin + '/#sessions');
     check(await tab.inputValue('#session-status') === 'working', 'working is default');
+    check((await tab.innerText('.execution-preview')).includes('cargo test'), 'live tool on session card');
     await tab.click('.chat-row .chat-pin');
     await tab.selectOption('#session-order','grouped');
     await tab.click('.project-heading .chat-pin');
     await tab.waitForSelector('.chat-pin[aria-pressed=true]');
     await tab.click('.session-card');
     await tab.waitForSelector('#run-approval');
+    check(await tab.locator('.tools-error-tag').count() === 1 && !await tab.locator('.tool-item-btn').count(), 'lazy group with error');
     await tab.click('.tools-summary-btn');
-    await tab.click('.tool-item-btn');
+    await tab.locator('.tool-item-btn').first().click();
     check(await tab.locator('.code-remove').count() === 1 && await tab.locator('.chat-copy').count() === 8, 'diff and copy');
+    check(await tab.locator('#activity-body').innerText().then(text => text.includes('400 ms')), 'inspector duration');
+    await tab.click('#activity-body summary');
+    await tab.locator('#activity-body details pre').filter({hasText:'call_id'}).waitFor();
+    await tab.click('#activity-inspector form button');
+    await tab.click('#btn-timeline');
+    await tab.selectOption('#activity-mode','actual');
+    check(await tab.locator('.activity-bar').count() === 2, 'untimed events remain in list only');
+    const firstWidth = await tab.locator('.activity-bar').first().evaluate(el => el.getBoundingClientRect().width);
+    await tab.selectOption('#activity-mode','duration');
+    check(await tab.locator('.activity-bar').first().evaluate(el => el.getBoundingClientRect().width) > firstWidth, 'compress idle time');
+    await tab.locator('.activity-bar').first().click();
+    check(!await tab.isChecked('#follow-activity') && await tab.locator('#activity-list [aria-current]').innerText().then(t => t.includes('example.js')), 'chart navigation pauses follow');
+    await tab.click('#next-error');
+    check(await tab.locator('#activity-list [aria-current].failed').count() === 1, 'error navigation');
+    await tab.selectOption('#activity-type','failed');
+    await tab.fill('#activity-search','denied');
+    check(await tab.locator('#activity-list button').count() === 1, 'search folded output');
+    await tab.click('#activity-list button');
+    check(await tab.locator('#activity-body').innerText().then(t => t.includes('Permission denied')), 'timeline inspector');
+    await tab.keyboard.press('Escape');
+    await tab.fill('#activity-search','');
+    await tab.selectOption('#activity-type','');
+    await tab.check('#follow-activity');
+    const pending = {name:'Bash',label:'cargo test',category:'verify',status:'running',call_id:'c',time:'2026-12-01T12:00:04Z'};
+    transcript.blocks.push({type:'tools',items:[pending]});
+    transcript.etag = 'b';
+    await tab.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await tab.click('#activity-list [aria-current].running');
+    Object.assign(pending,{status:'completed',duration_ms:99,result:'Test passed'});
+    transcript.etag = 'c';
+    await tab.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await tab.locator('#activity-body').getByText('Test passed').waitFor();
+    await tab.keyboard.press('Escape');
+    await tab.click('#timeline form button');
     const citation = tab.locator('.block-assistant details.prompt-details');
     check(!await citation.locator('div').isVisible(), 'collapsed memory references');
     await citation.locator('summary').click();
@@ -152,6 +196,10 @@ async page => {
     await tab.waitForURL('**/#session/codex/fixture');
     const starts = posts.filter(x => x.path === '/api/sessions/new');
     check(starts.length === 1 && starts[0].body.plan === true, 'recovery must not replay the prompt');
+
+    await tab.selectOption('#session-meta select', 'worker');
+    await tab.waitForURL('**/#session/codex/worker');
+    await tab.getByText('Child session', {exact:true}).waitFor();
 
     // Supply the PTY stream locally. No real terminal or child process is started.
     await tab.addInitScript(() => {
