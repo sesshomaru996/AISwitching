@@ -39,6 +39,7 @@ pub struct AppSettings {
     pub archived: std::collections::HashSet<uuid::Uuid>,
     pub favorites: std::collections::HashSet<uuid::Uuid>,
     pub groups: std::collections::HashMap<uuid::Uuid, String>,
+    pub protected_projects: std::collections::HashSet<String>,
     pub project_profiles: std::collections::HashMap<String, uuid::Uuid>,
     pub language: crate::i18n::Language,
     pub auto_refresh_prices: bool,
@@ -116,6 +117,7 @@ impl Default for AppSettings {
             archived: Default::default(),
             favorites: Default::default(),
             groups: Default::default(),
+            protected_projects: Default::default(),
             project_profiles: Default::default(),
             language: Default::default(),
             switch_policy: Default::default(),
@@ -165,7 +167,7 @@ pub fn save_settings(vault_root: &Path, settings: &AppSettings) -> Result<()> {
     let mut clean = settings.clone();
     clean.sanitize();
     let bytes = serde_json::to_vec_pretty(&clean)?;
-    fsutil::atomic_write(&settings_path(vault_root), &bytes)
+    crate::recovery::save::<AppSettings>(&settings_path(vault_root), &bytes)
 }
 
 #[cfg(test)]

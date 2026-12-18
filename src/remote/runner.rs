@@ -187,6 +187,9 @@ fn external_session(session: &sessions::SessionSummary) -> bool {
 #[derive(Clone)]
 pub struct SessionControl { pub(super) registry: Arc<super::registry::Registry>, pub desktop: Arc<super::desktop::Bridge>, state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths, pub sessions: Arc<RwLock<Arc<Vec<sessions::SessionSummary>>>>, pub settings: Arc<RwLock<RemoteSettings>>, pub status: Arc<RwLock<serde_json::Value>>, pub clients: Arc<AtomicUsize>, pub last_request: Arc<AtomicU64> }
 impl SessionControl {
+    pub(super) fn device_store(&self) -> anyhow::Result<super::devices::Devices> {
+        super::devices::Devices::load(&self.paths.vault_root)
+    }
     pub fn new(paths: sessions::SessionScanPaths) -> Self { Self { registry: Arc::new(super::registry::Registry::new(&paths.vault_root)), desktop: Default::default(), state: Arc::new(Mutex::new(State::default())), paths, sessions: Default::default(), settings: Default::default(), status: Default::default(), clients: Default::default(), last_request: Default::default() } }
     pub fn submit(&self, session: &sessions::SessionSummary, text: &str, force: bool, settings: &RemoteSettings) -> Result<Uuid, String> {
         self.submit_with_options(session, text, force, settings, &Value::Null)

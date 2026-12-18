@@ -5,11 +5,30 @@ use serde::Serialize;
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
-    User { text: String, time: Option<DateTime<Utc>> },
-    Assistant { text: String, time: Option<DateTime<Utc>> },
+    User {
+        text: String,
+        time: Option<DateTime<Utc>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        presentation: Option<serde_json::Value>,
+    },
+    Assistant {
+        text: String,
+        time: Option<DateTime<Utc>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citations: Option<serde_json::Value>,
+    },
     Thinking { text: String, time: Option<DateTime<Utc>> },
     System { text: String, time: Option<DateTime<Utc>> },
     Tools { items: Vec<ToolItem>, time: Option<DateTime<Utc>> },
+}
+
+impl Block {
+    pub(super) fn assistant(text: &str, time: Option<DateTime<Utc>>) -> Self {
+        Self::Assistant {
+            text: text.into(), time,
+            citations: crate::sessions::presentation::citations(text).map(|view| serde_json::json!(view)),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -64,8 +83,13 @@ pub fn blocks(events: &[SessionEvent]) -> Vec<Block> {
                     }
                 }
             }
-            EventKind::User => blocks.push(Block::User { text: event.text.clone(), time: event.time }),
-            EventKind::Assistant => blocks.push(Block::Assistant { text: event.text.clone(), time: event.time }),
+            EventKind::User => blocks.push(Block::User {
+                text: event.text.clone(),
+                time: event.time,
+                presentation: crate::sessions::presentation::classify(&event.text)
+                    .map(|view| serde_json::json!(view)),
+            }),
+            EventKind::Assistant => blocks.push(Block::assistant(&event.text, event.time)),
             EventKind::Thinking => blocks.push(Block::Thinking { text: event.text.clone(), time: event.time }),
             EventKind::System => blocks.push(Block::System { text: event.text.clone(), time: event.time }),
         }

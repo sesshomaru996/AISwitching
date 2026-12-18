@@ -32,6 +32,7 @@ impl Dashboard {
                 translate("stats.tool"),
                 translate("stats.activity"),
                 translate("stats.sessions"),
+                translate("stats.budgets"),
             ]
             .into_iter()
             .enumerate()
@@ -39,6 +40,12 @@ impl Dashboard {
                 ui.selectable_value(&mut self.page, i, name);
             }
         });
+        if self.page == 7 {
+            egui::ScrollArea::vertical().id_salt("budgets").show(ui, |ui| {
+                self.budgets.show(ui, &self.data, self.privacy);
+            });
+            return;
+        }
         let mut f = self.filter.clone();
         filter_bar(ui, &mut f, &self.data, self.privacy);
         if self.filter.dates != f.dates && self.filter.span == 5 {
@@ -113,6 +120,7 @@ impl Dashboard {
                 });
                 match self.page {
                     0 => {
+                        efficiency(ui, r);
                         panel(ui, |ui| trend(ui, r, metric, &mut action));
                         if ui.available_width() >= 770. {
                             ui.columns(2, |cols| {
@@ -501,6 +509,22 @@ fn composition(ui: &mut Ui, n: &Counts) {
             });
         });
     }
+}
+
+fn efficiency(ui: &mut Ui, r: &Report) {
+    let n = r.total.n;
+    let input = n.input + n.read + n.write;
+    let sessions = r.total.sessions.len() as f64;
+    ui.horizontal_wrapped(|ui| {
+        if input > 0 {
+            ui.label(tr!("stats.cache_hit", rate = format!("{:.1}", 100. * n.read as f64 / input as f64)));
+            if let Some(delta) = r.cache_savings() {
+                ui.label(tr!("stats.cache_delta", amount = format!("{delta:.4}")));
+            }
+        }
+        ui.label(tr!("stats.per_session", tokens = compact(n.tokens() / sessions as u64),
+            cost = r.total.value(COST).map_or_else(|| "—".into(), |usd| format!("${:.4}", usd / sessions))));
+    });
 }
 
 fn insights(ui: &mut Ui, r: &Report, privacy: bool, action: &mut Option<Action>) {

@@ -257,14 +257,12 @@ impl Registry {
                 && t.session.as_deref() == Some(&session.id)
             {
                 blocks.push(Block::User {
+                    presentation: None,
                     text: t.prompt.clone(),
                     time: Some(t.time),
                 });
                 if !t.output.is_empty() {
-                    blocks.push(Block::Assistant {
-                        text: t.output.clone(),
-                        time: Some(t.time),
-                    });
+                    blocks.push(Block::assistant(&t.output, Some(t.time)));
                 }
                 if matches!(t.state.as_str(), "interrupted" | "cancelled" | "failed") {
                     blocks.push(Block::System {

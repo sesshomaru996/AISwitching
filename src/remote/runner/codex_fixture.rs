@@ -46,6 +46,17 @@ enabled = false
             let mut buf = Vec::new();
             req.as_reader().read_to_end(&mut buf).unwrap();
             replies += 1;
+            let request: Value = serde_json::from_slice(&buf).expect("local Responses JSON");
+            let input = request["input"].as_array().unwrap();
+            let last_user = input.iter().rev().find(|item| item["role"] == "user").unwrap();
+            let expected = if replies == 1 { "fixture prompt" } else { "fixture followup" };
+            assert_eq!(last_user["content"][0]["text"], expected);
+            assert_eq!(last_user["content"].as_array().unwrap().len(), 1);
+            if replies == 2 {
+                for previous in ["fixture prompt", "answer-1"] {
+                    assert_eq!(input.iter().filter(|item| item["content"][0]["text"] == previous).count(), 1);
+                }
+            }
             let text = format!("answer-{replies}");
             let item = json!({"type":"message","role":"assistant","id":"msg_1","status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]});
             let events = [

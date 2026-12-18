@@ -28,6 +28,8 @@ mod scheduler;
 mod sessions;
 mod session_ui;
 mod settings;
+mod recovery;
+mod inventory;
 mod stats;
 mod store;
 mod tray;
@@ -119,6 +121,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let paths = AppPaths::from_env();
+    let recovered = recovery::startup(&paths.vault_root);
     let settings = settings::load_settings(&paths.vault_root);
     if let Ok(settings) = &settings { i18n::activate(settings.language); }
     let mut initial_size = store::read_window_size(&paths.vault_root).unwrap_or(DEFAULT_WINDOW_SIZE);
@@ -138,7 +141,15 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AISwitching",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, paths, initial_size, settings)))),
+        Box::new(move |cc| {
+            let app = App::new(cc, paths, initial_size, settings);
+            if !recovered.is_empty() {
+                let mut core = app.core.lock().unwrap();
+                let text = format!("{} · {}", recovered.iter().map(|(file, key)| format!("{file}: {}", t(key))).collect::<Vec<_>>().join(" · "), core.notice.text);
+                core.set_notice(NoticeKind::Warning, text);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -527,7 +538,7 @@ impl AppCore {
         model.attention=self.attention_count;
         model.warning=self.settings.tray_alert_icon && (self.attention_count>0 || active.into_iter().any(|(pid,id)|{
             self.quotas.get(pid,id).is_some_and(|e|e.error.is_none() && !quota::cache::stale(&e.report,Utc::now())
-                && matches!(&e.report.state,QuotaState::Ok{windows,limit_reached,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<self.settings.low_quota_threshold_percent as f32)))
+                && matches!(&e.report.state,QuotaState::Ok{windows,limit_reached,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<self.settings.threshold(id))))
         }));
         model
     }
@@ -541,12 +552,15 @@ impl AppCore {
             .map(|p| p.display_name().to_owned())
             .ok_or_else(|| anyhow::anyhow!(t("main.missing")))?;
 
+        self.record_decision(pid, Some(id), "route.requested");
         let result = match pid {
             ProviderId::Codex => self.vault.switch(&self.codex, id),
             ProviderId::Claude => self.vault.switch(&self.claude, id),
             ProviderId::Agy => self.vault.switch(&self.agy, id),
         };
         self.refresh_provider_status(pid);
+        let verified = result.is_ok() && self.displayed_active_id(pid) == Some(id);
+        self.record_decision(pid, None, if verified { "route.switched" } else { "route.failed" });
         match result {
             Ok(()) if self.displayed_active_id(pid) != Some(id) => {
                 self.set_notice(NoticeKind::Warning, t("desk.unverified_switch"));
@@ -573,6 +587,7 @@ impl AppCore {
 }
 
 struct App {
+    inventory: inventory::Inventory,
     endpoint_checks:HashMap<Uuid,endpoint::Check>,
     endpoint_live: HashMap<Uuid, endpoint::Check>,
     endpoint_draft:endpoint::Check,
@@ -622,6 +637,9 @@ impl App {
         };
 
         let stats = stats::Dashboard::new(scan_paths.clone(), paths.vault_root.clone(), cc.egui_ctx.clone());
+        let inventory = if cfg!(test) || settings.as_ref().is_ok_and(|s| s.privacy) {
+            inventory::Inventory::default()
+        } else { inventory::Inventory::scan(&paths) };
         let core = Arc::new(Mutex::new(AppCore::new(paths, settings)));
         let initial_model = core.lock().unwrap().tray_model();
 
@@ -680,6 +698,7 @@ impl App {
             .ok()};
 
         Self {
+            inventory,
             endpoint_checks:HashMap::new(),
             endpoint_live: HashMap::new(),
             endpoint_draft:Default::default(),
@@ -933,10 +952,17 @@ impl App {
                     if let Some(from)=self.desk.auto.take(){
                         let mut c=self.core.lock().unwrap();
                         c.refresh_provider_status(request.provider);
-                        if active || !request.sessions.is_empty() || c.vault.active(request.provider)!=Some(from)
-                            || c.settings.quota_policy.mode!=scheduler::SwitchMode::Automatic
+                        let protected = self.session_control.sessions.read().unwrap().iter().any(|s|
+                            s.tool == request.provider && s.instance.is_none() && s.status != SessionStatus::Finished
+                            && s.project_dir.as_deref().is_some_and(|path| c.settings.protected_projects.contains(&launch::project_key(s.tool, path))));
+                        if protected || active || !request.sessions.is_empty() || c.vault.active(request.provider)!=Some(from)
+                            || c.settings.switch_mode(from)!=scheduler::SwitchMode::Automatic
                             || !quota_worker::eligible_auto(&c,request.provider,from,request.profile_id)
                             || !quota_worker::recommendation(&c,request.provider).is_some_and(|s|s.from==from && s.to==request.profile_id){
+                            let reason = if protected { "aff.protected" } else if request.scan_failed { "route.scan" }
+                                else if active || !request.sessions.is_empty() { "route.busy" }
+                                else { "route.changed" };
+                            c.record_decision(request.provider, Some(request.profile_id), reason);
                             c.set_notice(NoticeKind::Warning,t("desk.skipped"));
                             return;
                         }
@@ -1151,7 +1177,14 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !cfg!(test){self.stats.poll(&self.core);}
+        if !cfg!(test) {
+            for check in self.endpoint_checks.values_mut().chain(self.endpoint_live.values_mut()) { check.poll(); }
+            self.stats.poll(&self.core);
+            if std::mem::take(&mut self.stats.budget_alert) {
+                show_tray_balloon(&self.tray, t("stats.budgets"), t("stats.budget_alert"), true);
+                self.core.lock().unwrap().set_notice(NoticeKind::Warning, t("stats.budget_alert"));
+            }
+        }
         self.desktop_tick(ctx);
         ctx.request_repaint_after(Duration::from_secs(30));
         if !self.hwnd_captured {
@@ -1357,9 +1390,17 @@ impl App {
         let last = chrono::DateTime::from_timestamp(last as i64, 0).filter(|_| last != 0)
             .map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "-".into());
         ui.label(format!("{}: {clients}  |  {}: {last}", t("remote.clients"), t("remote.last")));
-        if let Some(server) = &self.remote_server {
+        if let Some(server) = &mut self.remote_server {
+            ui.separator();
+            ui.strong(t("devices.title"));
+            ui.weak(t("devices.help"));
+            server.devices.lock().unwrap().show(ui);
             ui.separator();
             ui.strong(t("remote.pair_title"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("devices.permission"));
+                server.pair_role.select(ui, "pair-role");
+            });
             ui.weak(t("remote.network_note"));
             let endpoints = remote::endpoints(server.address);
             if !endpoints.iter().any(|(kind, _)| *kind == remote::Network::Tailscale) {
@@ -1377,11 +1418,14 @@ impl App {
                     ui.monospace(&url);
                     if ui.button(t("remote.copy")).clicked() { ui.ctx().copy_text(url.clone()); }
                     if ui.button(t("remote.pair")).clicked() {
-                        *pairing = Some(remote::auth::Pairing::new(&url, Instant::now()));
+                        let mut new = remote::auth::Pairing::new(&url, Instant::now());
+                        new.role = server.pair_role;
+                        *pairing = Some(new);
                     }
                 });
             }
             if let Some(code) = pairing.as_ref() {
+                ui.label(format!("{}: {}", t("devices.permission"), code.role.label()));
                 let remaining = code.expires.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64;
                 if remaining == 0 || show_pairing(ui, code, remaining) { *pairing = None; }
             }
@@ -1469,6 +1513,7 @@ impl App {
             egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(12).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 self.desktop_settings(ui, &mut settings);
+                if !settings.privacy { self.inventory.show(ui); }
             });
             ui.separator();
             ui.strong(t("ui.remember"));
@@ -2459,6 +2504,8 @@ impl App {
                             core.settings.groups.remove(&id);
                             core.settings.project_profiles.retain(|_,v|*v!=id);
                             core.settings.quota_policy.allowed.remove(&id);
+                            core.settings.quota_policy.priorities.remove(&id);
+                            core.settings.quota_policy.manual_only.remove(&id);
                             if settings::save_settings(&core.vault_root,&core.settings).is_err(){core.log(LogLevel::Warn,t("desk.save_error"));}
                             self.endpoint_checks.remove(&id);
                             core.quotas.remove(pid, id);

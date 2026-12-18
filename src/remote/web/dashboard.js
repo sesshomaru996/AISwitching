@@ -159,6 +159,9 @@
   }
 
   function setup(apiFetch, state, refreshStats) {
+    $('stats-content').addEventListener('click', event => {
+      if (event.target.id === 'edit-budget') editBudget(apiFetch, state, refreshStats);
+    });
     $('web-language').onchange = event => {
       const pending = state.settingsDirty || state.settingsSaving || state.newRun || $('prompt-input')?.value || $('new-prompt')?.value;
       if (pending && !confirm(t('Đổi ngôn ngữ sẽ tải lại trang. Tiếp tục?', 'Changing language reloads the page. Continue?'))) {
@@ -174,6 +177,7 @@
         const res = await apiFetch('/api/activity');
         if (!res.ok) throw Error();
         const data = await res.json();
+        if (data.privacy) $('budget-dialog')?.close();
         if (data.privacy && state.stats?.report && !state.stats.report.privacy) {
           state.stats = null;
           $('stats-content').replaceChildren();
@@ -222,15 +226,30 @@
     };
   }
 
-  function quotaSummary(providers, threshold = 20) {
+  function quotaSummary(providers, defaultThreshold = 20, pools = {}, onSwitch, inventory) {
+    const expanded = new Set(Array.from($('quota-charts').querySelectorAll('details[open]'), el => el.dataset.pool));
     const charts = document.createDocumentFragment();
     for (const [provider, profiles] of Object.entries(providers)) {
+      const health = profiles.filter(p => p.health?.length);
+      if (health.length) {
+        const details = node('details', 'quota-chart');
+        details.dataset.pool = 'health-' + provider;
+        details.open = expanded.has(details.dataset.pool);
+        details.append(node('summary', '', (names[provider] || provider) + t(' · Trạng thái kết nối', ' · Provider health')));
+        for (const p of health) {
+          details.append(node('strong', '', p.label));
+          for (const line of p.health) details.append(node('div', '', line));
+        }
+        charts.append(details);
+      }
       const active = profiles.find(p => p.active);
-      if (!active) continue;
+      const pool = pools[provider];
+      if (!active && !pool) continue;
+      const threshold = active?.threshold ?? defaultThreshold;
       const block = node('div','quota-chart');
-      block.append(node('strong', '', (names[provider] || provider) + ' · ' + active.label));
+      block.append(node('strong', '', (names[provider] || provider) + (active ? ' · ' + active.label : '')));
       let hasQuota = false;
-      for (const bucket of active.quota_buckets || []) {
+      for (const bucket of active?.quota_buckets || []) {
         if (bucket.disabled || !Number.isFinite(bucket.remaining_percent)) continue;
         hasQuota = true;
         const value = Math.round(bucket.remaining_percent);
@@ -254,8 +273,44 @@
           ? points.length + t(' lần kiểm tra · từ ', ' checks · since ') + new Date(points[0][0] * 1000).toLocaleString(lang)
           : t('Lần kiểm tra gần nhất', 'Last check')));
       }
-      if (!hasQuota) block.append(node('small', '', t('Chưa có dữ liệu quota.', 'No quota data.')));
+      if (!hasQuota && active) block.append(node('small', '', t('Chưa có dữ liệu quota.', 'No quota data.')));
+      if (pool) {
+        block.append(node('strong', '', t('Tổng quan OAuth · ', 'OAuth pool · ') + pool.summary));
+        if (pool.resets.length) block.append(node('small', '', t('Đặt lại kế tiếp · ', 'Next reset · ') + pool.resets[0]));
+        const target = profiles.find(p => p.id === pool.candidate);
+        if (target && onSwitch) {
+          const button = node('button','btn btn-primary btn-xs', t('Đề xuất chuyển: ', 'Switch recommended: ') + target.label);
+          button.type = 'button';
+          button.dataset.operation = 'switch';
+          button.onclick = () => onSwitch(provider, target);
+          block.append(button);
+        }
+        const details = node('details','pool-preview');
+        details.dataset.pool = provider;
+        details.open = expanded.has(provider);
+        details.append(node('summary', '', t('Xem trước lựa chọn và lịch đặt lại', 'Preview selection and resets')));
+        for (const [title, lines] of [
+          [pool.decision, pool.accounts],
+          [t('Trung bình theo gói và hạn mức','Average by plan and window'), pool.averages],
+          [t('Lịch đặt lại · giờ máy chủ','Upcoming resets · server time'), pool.resets],
+          [t('Quyết định từ khi mở ứng dụng','Decisions since startup'), pool.history],
+        ]) {
+          if (!lines.length) continue;
+          details.append(node('strong', '', title));
+          for (const line of lines) details.append(node('div', '', line));
+        }
+        block.append(details);
+      }
       charts.append(block);
+    }
+    if (inventory) {
+      const details = node('details', 'quota-chart');
+      details.dataset.pool = 'inventory';
+      details.open = expanded.has('inventory');
+      details.append(node('summary', '', 'MCP · Skills · Instructions'));
+      details.append(node('div', '', 'MCP: ' + inventory.mcp + ' · Skills: ' + inventory.skills + ' · Instructions: ' + inventory.instructions));
+      details.append(node('small', '', t('Trùng tên: ', 'Repeated names: ') + inventory.duplicates + t(' · Cần kiểm tra: ', ' · Check: ') + inventory.errors));
+      charts.append(details);
     }
     $('quota-summary').hidden = !charts.childElementCount;
     $('quota-charts').replaceChildren(charts);
@@ -275,6 +330,111 @@
   function query() {
     return {span: $('report-span').value, group: $('report-group').value,
       filters: dimensionFilters.map(select => select.value)};
+  }
+
+  const periods = {day:t('Ngày','Day'), week:t('Tuần','Week'), month:t('Tháng','Month'), subscription:t('Phí tháng','Monthly fee')};
+
+  async function editBudget(apiFetch, state, refreshStats) {
+    const url = '/api/stats/budget';
+    const error = () => toast(t('Không lưu được ngân sách. Hãy tải lại.', 'Budget unavailable. Please refresh.'));
+    try {
+      const response = await apiFetch(url);
+      if (!response.ok) return error();
+      const {scopes, rules, revision} = await response.json();
+      if (!state.stats?.report || state.stats.report.privacy || $('budget-dialog')) return;
+      const dialog = node('dialog','budget-dialog');
+      dialog.id = 'budget-dialog';
+      dialog.onclose = () => dialog.remove();
+      const form = node('form','report-filters');
+      const field = (title, control) => {
+        const label = node('label','',title);
+        label.append(control);
+        form.append(label);
+        return control;
+      };
+      const scope = field(t('Phạm vi','Scope'), node('select'));
+      scopes.forEach(({name}, i) => scope.add(new Option(name,i)));
+      const period = field(t('Kỳ','Period'), node('select'));
+      for (const [key, name] of Object.entries(periods)) period.add(new Option(name,key));
+      period.value = 'month';
+      const amount = field('USD', node('input'));
+      Object.assign(amount,{type:'number', min:'0.01', max:'1000000000', step:'0.01', required:true});
+      const warn = field(t('Ngưỡng bổ sung (%)','Extra alert (%)'), node('input'));
+      Object.assign(warn,{type:'number', min:'1', max:'100', required:true});
+      const notify = field(t('Thông báo desktop','Desktop alerts'), node('input'));
+      notify.type = 'checkbox';
+      const save = node('button','btn btn-primary',t('Lưu','Save'));
+      const remove = node('button','btn btn-ghost',t('Xóa','Delete'));
+      const close = node('button','btn btn-ghost',t('Hủy','Cancel'));
+      close.type = 'button';
+      close.onclick = () => dialog.close();
+      form.append(save, remove, close);
+      scope.onchange = period.onchange = () => {
+        const account = scopes[scope.value].account;
+        period.options[3].disabled = !account;
+        if (!account && period.value === 'subscription') period.value = 'month';
+        const rule = rules.find(r => r.scope === +scope.value && r.period === period.value);
+        amount.value = rule?.amount ?? 100;
+        notify.checked = rule?.notify ?? true;
+        warn.value = rule?.warn ?? 80;
+        warn.disabled = period.value === 'subscription';
+        remove.disabled = !rule;
+      };
+      scope.onchange();
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const deleting = event.submitter === remove;
+        if (deleting && !confirm(t('Xóa ngân sách này?', 'Delete this budget?'))) return;
+        remove.disabled = save.disabled = true;
+        const body = {revision, scope:+scope.value, period:period.value, amount:+amount.value, warn:+warn.value, notify:notify.checked, remove:deleting};
+        try {
+          const saved = await apiFetch(url, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+          if (!saved.ok) error();
+        } catch { error(); }
+        dialog.close();
+        refreshStats(false);
+      };
+      const title = node('h2','stats-section-title',t('Ngân sách','Budgets'));
+      dialog.setAttribute('aria-label', title.textContent);
+      dialog.append(title, node('small','', t('Quy đổi API · Cảnh báo ở 50%, ngưỡng chọn, 100% hoặc chi phí tăng bất thường.',
+        'API equivalents · alerts at 50%, your threshold, 100% or a usage spike.')), form);
+      document.body.append(dialog);
+      dialog.showModal();
+    } catch { error(); }
+  }
+
+  function usageInsights(report, out, section, fmt) {
+    const {total, budgets, cache_difference} = report;
+    const {input = 0, read = 0, write = 0} = total.metrics;
+    const usd = value => fmt('usd', value);
+    if (total.sessions) {
+      const parts = [t('Mỗi phiên','Per session') + ': ' + fmt('tokens', Math.round(total.tokens / total.sessions)) + ' tokens'];
+      if (total.usd != null) parts.push(usd(total.usd / total.sessions));
+      if (input + read + write) {
+        parts.push('Cache hit: ' + (100 * read / (input + read + write)).toFixed(1) + '%');
+        parts.push(t('Đọc / ghi cache: ', 'Cache read / write: ') + fmt('tokens', read) + ' / ' + fmt('tokens', write));
+      }
+      if (cache_difference != null) parts.push(t('Tiết kiệm ròng: ', 'Net cache savings: ') + usd(cache_difference));
+      out.append(node('small', '', parts.join(' · ')));
+    }
+    if (report.privacy || !budgets) return;
+    const edit = node('button','btn btn-ghost btn-sm',t('Quản lý ngân sách','Manage budgets'));
+    edit.dataset.operation = 'edit';
+    edit.id = 'edit-budget';
+    out.append(edit);
+    if (!budgets.length) return;
+    const card = section(t('Ngân sách', 'Budgets'), out);
+    card.append(node('small', '', t('Kỳ hiện tại · độc lập với bộ lọc','Current periods · independent of filters')));
+    for (const item of budgets) {
+      const fee = item.period === 'subscription';
+      const labels = [periods[item.period], item.start, usd(item.known) + ' / ' + usd(item.amount)];
+      if (fee && !item.incomplete) labels.push((item.known / item.amount).toFixed(2) + '×');
+      if (item.projected != null) labels.push(t('Dự báo: ', 'Projected: ') + usd(item.projected));
+      if (item.incomplete) labels.push(t('Chỉ phần có giá','Priced subtotal only'));
+      if (item.level) labels.push('≥ ' + item.level + '%');
+      if (item.spike) labels.push(t('Chi phí tăng bất thường', 'Usage spike'));
+      card.append(node('strong','stats-hbar-head',item.name), node('span',item.spike || item.level ? 'alert-value' : '',labels.join(' · ')));
+    }
   }
 
   function renderReport(report) {
@@ -313,6 +473,7 @@
       kpis.append(entry);
     }
     out.append(kpis);
+    usageInsights(report, out, section, fmt);
     out.append(node('small','',report.range.start + ' → ' + report.range.end + ' · ' +
       t('Theo giờ máy tính. Giá API ước tính, không phải hóa đơn.', 'Desktop time. Estimated API cost, not a bill.')));
     if (total.usd == null && total.tokens > 0) {

@@ -185,6 +185,7 @@ impl Report {
 
 #[derive(Default)]
 pub(super) struct Check {
+    samples: std::collections::VecDeque<Option<u128>>,
     pending: Option<Receiver<Report>>,
     result: Option<Report>,
     filter: String,
@@ -208,15 +209,40 @@ impl Check {
         });
     }
 
-    fn poll(&mut self) {
+    pub(super) fn poll(&mut self) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(report) => self.result = Some(report),
+                Ok(report) => {
+                    if self.samples.len() == 12 { self.samples.pop_front(); }
+                    self.samples.push_back(report.http.map(|(_, ms)| ms));
+                    self.result = Some(report);
+                }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(_) => self.result = Some(Report::error("ep.transport")),
             }
             self.pending = None;
         }
+    }
+
+    fn status(&self, model: Option<&str>) -> Option<String> {
+        let r = self.result.as_ref()?;
+        let mut parts = vec![format_local_short(r.time)];
+        if let Some((code, ms)) = r.http {
+            parts.push(format!("HTTP {code} · {ms} ms"));
+        }
+        parts.push(t(r.message).to_string());
+        if let Some(model) = model.filter(|m| !m.is_empty())
+            && matches!(r.message, "ep.public" | "ep.accepted" | "ep.unconfirmed")
+        {
+            if r.models.iter().any(|id| id == model) { parts.push(t("ep.found").into()); }
+            else if !r.partial { parts.push(t("ep.not_found").into()); }
+        }
+        if self.samples.len() > 1 {
+            let trend = self.samples.iter().map(|http| http.map(|ms| ms.to_string()).unwrap_or_else(|| "×".into())).collect::<Vec<_>>();
+            let failures = self.samples.iter().rev().take_while(|http| http.is_none()).count();
+            parts.push(format!("{}: {} ms · {}: {failures}", t("health.latency"), trend.join(" → "), t("health.failed")));
+        }
+        Some(parts.join(" · "))
     }
 
     fn show(&mut self, ui: &mut egui::Ui, model: &str, select: bool) -> Option<String> {
@@ -301,6 +327,61 @@ impl Check {
 }
 
 impl App {
+    pub(crate) fn health(&self, core: &AppCore, p: &Profile) -> Vec<String> {
+        let mut lines = Vec::new();
+        if p.info.auth_kind == "endpoint" {
+            for (label, checks) in [("health.anonymous", &self.endpoint_live), ("health.key", &self.endpoint_checks)] {
+                if let Some(status) = checks.get(&p.id).filter(|c| c.updated == Some(p.updated_at))
+                    .and_then(|c| c.status(p.info.model.as_deref())) {
+                    lines.push(format!("{}: {status}", t(label)));
+                }
+            }
+        } else {
+            if discovery::expiry(&p.info).is_some_and(|at| at <= Utc::now()) {
+                lines.push(t("quota.mod.expired").into());
+            }
+            if let Some(e) = core.quotas.get(p.provider, p.id) {
+                let latest = e.error.as_ref().unwrap_or(&e.report);
+                let state = match &latest.state {
+                    QuotaState::Ok{..} if quota::cache::stale(latest, Utc::now()) => "health.stale",
+                    QuotaState::Ok{..} => "health.ok",
+                    QuotaState::RateLimited(_) => "ep.limited",
+                    QuotaState::Message(_) => "health.unknown",
+                    _ => "health.error",
+                };
+                lines.push(format!("{} · {}", format_local_short(latest.fetched_at), t(state)));
+                if e.error.is_some() && matches!(e.report.state, QuotaState::Ok{..}) {
+                    lines.push(format!("{}: {}", t("health.success"), format_local_short(e.report.fetched_at)));
+                }
+            }
+            if let Some(at) = core.scheduler.blocked_until(p.provider, &core.quotas, Utc::now()) {
+                lines.push(format!("{}: {}", t("health.retry"), format_local_short(at)));
+            }
+        }
+        if lines.is_empty() { lines.push(t("health.unknown").into()); }
+        lines
+    }
+
+    pub(super) fn health_ui(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing(t("health.title"), |ui| {
+            let profiles: Vec<_> = {
+                let c = self.core.lock().unwrap();
+                c.vault.profiles().iter().filter(|p| !c.settings.archived.contains(&p.id)).cloned().collect()
+            };
+            for p in profiles {
+                ui.push_id(("health", p.id), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let name = if self.stats.privacy { cockpit::alias(p.id) } else { p.display_name().to_owned() };
+                        ui.strong(format!("{} · {name}", p.provider.display_name()));
+                        self.endpoint_panel(ui, &p, true);
+                    });
+                    for line in self.health(&self.core.lock().unwrap(), &p) { ui.small(line); }
+                    ui.separator();
+                });
+            }
+        });
+    }
+
     pub(super) fn endpoint_overview(&mut self, ui: &mut egui::Ui, p: &Profile) {
         if self.stats.privacy { return; }
         let base = p.info.base_url.as_deref().unwrap_or(if p.provider == ProviderId::Claude {
@@ -387,6 +468,17 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn health_keeps_anonymous_401_separate_from_model_verification() {
+        let mut check = Check { result: Some(Report { http: Some((401, 18)), ..Report::error("ep.required") }), ..Default::default() };
+        let line = check.status(Some("m")).unwrap();
+        assert!(line.contains("401") && line.contains(t("ep.required")) && !line.contains(t("ep.denied")));
+        check.result = Some(Report { partial: true, ..Report::error("ep.public") });
+        assert!(!check.status(Some("m")).unwrap().contains(t("ep.not_found")));
+        check.result.as_mut().unwrap().models.push("m".into());
+        assert!(check.status(Some("m")).unwrap().contains(t("ep.found")));
+    }
 
     #[test]
     fn saved_model_can_be_selected_at_the_right_edge() {

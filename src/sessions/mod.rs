@@ -3,6 +3,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod process;
+pub mod presentation;
 mod monitor;
 pub use monitor::{Activity, AlertPreferences, SessionMonitor, format_session_alert};
 #[cfg(test)]

@@ -143,7 +143,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         let event_kind = match role {
                             "user" => {
                                 if parsed.title.is_none() {
-                                    parsed.title = Some(truncate_text(&text, 90));
+                                    parsed.title = super::presentation::title(&text);
                                 }
                                 EventKind::User
                             }

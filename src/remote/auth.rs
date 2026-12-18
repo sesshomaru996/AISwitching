@@ -33,14 +33,18 @@ pub fn browser_session(token: &str, now: i64) -> String {
     format!("{payload}.{}", signature(token, &payload))
 }
 
+pub fn device_id(session: &str) -> Option<uuid::Uuid> {
+    session.split('.').nth(1)?.parse().ok()
+}
+
 pub fn authorized(candidate: &str, token: &str, now: i64) -> bool {
-    if constant_time_eq(candidate, token) { return true; } // Bearer + legacy cookies
     let Some((payload, mac)) = candidate.rsplit_once('.') else { return false; };
     payload.split_once('.').and_then(|(exp, _)| exp.parse::<i64>().ok()).is_some_and(|exp| exp > now)
         && constant_time_eq(mac, &signature(token, payload))
 }
 
 pub struct Pairing {
+    pub role: super::devices::Role,
     pub code: String,
     pub url: String,
     pub qr: qrcode::QrCode,
@@ -53,7 +57,7 @@ impl Pairing {
         let code = format!("{:08}", rand::rngs::OsRng.gen_range(0..100_000_000u32));
         let url = format!("{base_url}login#pair={code}");
         let qr = qrcode::QrCode::new(url.as_bytes()).expect("IP socket URL fits QR capacity");
-        Self { code, url, qr, expires: now + Duration::from_secs(300), attempts: 5 }
+        Self { code, url, qr, role: Default::default(), expires: now + Duration::from_secs(300), attempts: 5 }
     }
 
     // Caller holds the server-wide lock: QR, link and PIN all spend the same single use.

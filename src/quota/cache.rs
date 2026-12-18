@@ -73,7 +73,7 @@ impl QuotaCache {
     }
 
     pub fn save(&self, root: &Path) -> anyhow::Result<()> {
-        fsutil::atomic_write(&root.join(FILE), &serde_json::to_vec(self)?)
+        crate::recovery::save::<Self>(&root.join(FILE), &serde_json::to_vec(self)?)
     }
 
     pub fn get(&self, pid: ProviderId, id: Uuid) -> Option<&Entry> {

@@ -1,16 +1,19 @@
-﻿use std::{net::SocketAddr, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{net::SocketAddr, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use tiny_http::{Header, Method, Request, Response, Server};
 use crate::sessions::SessionSummary;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{auth, SessionControl};
+use super::devices::{Devices, Lease, Role};
 
 pub struct RemoteServer {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     pub address: SocketAddr,
     pub pairing: Arc<Mutex<Option<auth::Pairing>>>,
+    pub pair_role: Role,
+    pub devices: Arc<Mutex<Devices>>,
     terminal_link: Arc<Mutex<Option<TerminalLink>>>,
 }
 
@@ -30,21 +33,23 @@ impl RemoteServer {
         let stop = Arc::new(AtomicBool::new(false));
         let failures = Arc::new(Mutex::new(super::auth::Failures::default()));
         let pairing = Arc::new(Mutex::new(None));
+        let devices = Arc::new(Mutex::new(control.device_store().map_err(|e| e.to_string())?));
         let terminal_link = Arc::new(Mutex::new(None));
         let mut threads = Vec::new();
         for _ in 0..4 {
             let (server, stop, control, failures, token) = (server.clone(), stop.clone(), control.clone(), failures.clone(), token.clone());
             let link = terminal_link.clone();
             let pairing = pairing.clone();
+            let devices = devices.clone();
             threads.push(thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(200)) {
-                        handle(request, &token, &control, &failures, stop.clone(), &link, &pairing);
+                        handle(request, &token, &control, &failures, stop.clone(), &link, &pairing, &devices);
                     }
                 }
             }));
         }
-        Ok(Self { stop, threads, address, terminal_link, pairing })
+        Ok(Self { stop, threads, address, terminal_link, pairing, devices, pair_role: Role::Viewer })
     }
 
     pub fn terminal_url(&self, session: &SessionSummary, draft: &str) -> String {
@@ -105,7 +110,7 @@ fn same_origin(request: &Request) -> bool {
         .is_some_and(|authority| authority.eq_ignore_ascii_case(&host))
 }
 
-fn handle(mut request: Request, token: &str, control: &SessionControl, failures: &Mutex<auth::Failures>, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>, pairing: &Mutex<Option<auth::Pairing>>) {
+fn handle(mut request: Request, token: &str, control: &SessionControl, failures: &Mutex<auth::Failures>, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>, pairing: &Mutex<Option<auth::Pairing>>, devices: &Mutex<Devices>) {
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let method = request.method().clone();
@@ -113,7 +118,14 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         respond(request, 403, "text/plain", "Cross-origin request blocked".into(), &[]);
         return;
     }
+    let now = chrono::Utc::now().timestamp();
+    let cookie = header(&request, "Cookie");
+    let cookie_id = auth::token_from_headers(None, cookie.as_deref())
+        .filter(|v| auth::authorized(v, token, now)).and_then(auth::device_id);
     if method == Method::Post && path == "/logout" {
+        if let Some(id) = cookie_id && devices.lock().unwrap().revoke(id).is_err() {
+            json(request, 500, json!({"error":"Could not revoke device"})); return;
+        }
         respond(request, 303, "text/plain", String::new(), &[
             ("Set-Cookie", "aisw_token=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/"),
             ("Location", "/login"),
@@ -122,6 +134,8 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
     }
     let terminal = path == "/terminal" || (path == "/login" && query == "terminal");
     let mut pair_login = false;
+    let mut role = Role::Full;
+    let mut lease = Lease::default();
     let login = if method == Method::Post && path == "/login" {
         let mut body = String::new();
         if std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 4097), &mut body)
@@ -132,7 +146,9 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         let field = |name| param(&body, name).and_then(decode);
         if let Some(code) = field("pair") {
             pair_login = true;
-            Some(auth::Pairing::redeem(&mut pairing.lock().unwrap(), code.trim(), Instant::now()))
+            let mut slot = pairing.lock().unwrap();
+            role = slot.as_ref().map(|v| v.role).unwrap_or_default();
+            Some(auth::Pairing::redeem(&mut slot, code.trim(), Instant::now()))
         } else if let Some(ticket) = field("ticket").and_then(|id| Uuid::parse_str(&id).ok()) {
             Some(terminal && terminal_link.lock().unwrap().as_mut().is_some_and(|link| {
                 if link.authenticated || link.id != ticket || link.created.elapsed() >= Duration::from_secs(120) { return false; }
@@ -147,7 +163,12 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
     } else { None };
     if let Some(valid) = login {
         if valid {
-            let session = auth::browser_session(token, chrono::Utc::now().timestamp());
+            let session = auth::browser_session(token, now);
+            let agent = header(&request, "User-Agent").unwrap_or_default();
+            let id = auth::device_id(&session).unwrap();
+            if devices.lock().unwrap().register(id, role, &agent, now).is_err() {
+                json(request, 500, json!({"error":"Could not register browser"})); return;
+            }
             let cookie = format!("aisw_token={session}; HttpOnly; SameSite=Strict; Max-Age={}; Path=/", auth::LOGIN_SECONDS);
             let target = if terminal { "/terminal" } else { "/" };
             respond(request, 303, "text/plain", String::new(), &[("Set-Cookie", &cookie), ("Location", target), ("Referrer-Policy", "no-referrer")]);
@@ -163,9 +184,18 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
     }
     if path.starts_with("/api/") || (method == Method::Get && matches!(path, "/" | "/terminal")) {
         let authorization = header(&request, "Authorization");
-        let cookie = header(&request, "Cookie");
-        let candidate = super::auth::token_from_headers(authorization.as_deref(), cookie.as_deref());
-        if !candidate.is_some_and(|candidate| auth::authorized(candidate, token, chrono::Utc::now().timestamp())) {
+        let access = if let Some(value) = authorization {
+            auth::token_from_headers(Some(&value), None).filter(|v| auth::constant_time_eq(v, token))
+                .map(|_| (Role::Full, Lease::default()))
+        } else {
+            cookie_id.and_then(|id| devices.lock().unwrap().lookup(id, now))
+        };
+        if let Some(access) = access {
+            (role, lease) = access;
+            if !role.allows(&method, path) {
+                json(request, 403, json!({"error":"Not permitted for this device"})); return;
+            }
+        } else {
             if path.starts_with("/api/") {
                 throttle_failure(&request, failures);
                 respond(request, 401, "text/plain", "Unauthorized".into(), &[]);
@@ -179,14 +209,38 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
     if path.starts_with("/api/") {
         control.last_request.store(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(), Ordering::Relaxed);
         if path == "/api/pty" || path.starts_with("/api/pty/") {
-            pty_api(request, path, control, stop, terminal_link);
+            pty_api(request, path, control, stop, terminal_link, lease);
+            return;
+        }
+        if path == "/api/devices" && matches!(method, Method::Get | Method::Put | Method::Delete) {
+            let change = (method != Method::Get).then(|| read_json(&mut request));
+            let mut store = devices.lock().unwrap();
+            if let Some(body) = change {
+                let Some(id) = body["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+                    json(request, 400, json!({"error":"Invalid browser ID"})); return;
+                };
+                if lease.invalid() || Some(id) == cookie_id {
+                    json(request, 403, json!({"error":"Cannot change this browser"})); return;
+                }
+                let result = if method == Method::Delete {
+                    store.revoke(id)
+                } else if let Ok(next) = serde_json::from_value(body["role"].clone()) {
+                    store.set_role(id, next)
+                } else {
+                    json(request, 400, json!({"error":"Invalid role"})); return;
+                };
+                if result.is_err() { json(request, 409, json!({"error":"Could not update browser"})); return; }
+            }
+            let rows = store.list(cookie_id);
+            drop(store);
+            json(request, 200, rows);
             return;
         }
         if method == Method::Get && path.ends_with("/stream") {
             let session = path.strip_prefix("/api/sessions/").and_then(|p| p.strip_suffix("/stream")).and_then(|key| find_session(control, key));
             let run = path.strip_prefix("/api/runs/").and_then(|p| p.strip_suffix("/stream")).and_then(|id| uuid::Uuid::parse_str(id).ok()).filter(|id| control.get_run(*id).is_some());
             if session.is_some() || run.is_some() {
-                let stream = EventStream { control: control.clone(), stop, session, run, previous: String::new(), pending: std::io::Cursor::new(Vec::new()) };
+                let stream = EventStream { control: control.clone(), stop, lease, session, run, previous: String::new(), pending: std::io::Cursor::new(Vec::new()) };
                 stream.control.clients.fetch_add(1, Ordering::Relaxed);
                 thread::spawn(move || { let _ = stream.serve(request); });
                 return;
@@ -206,6 +260,8 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             Some(super::desktop::Command::Quota(read_json(&mut request)))
         } else if method == Method::Post && path == "/api/stats/report" {
             Some(super::desktop::Command::Report(read_json(&mut request)))
+        } else if path == "/api/stats/budget" && matches!(method, Method::Get | Method::Put) {
+            Some(super::desktop::Command::Budget((method == Method::Put).then(|| read_json(&mut request))))
         } else if method == Method::Put && path == "/api/settings" {
             Some(super::desktop::Command::Settings(read_json(&mut request)))
         } else if method == Method::Post && path.starts_with("/api/profiles/") && path.ends_with("/switch") {
@@ -236,14 +292,17 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             });
             let private = control.desktop.snapshot.read().unwrap()["settings"]["privacy"] == true;
             let profiles = if private { json!({}) } else { control.status.read().unwrap().clone() };
-            json(request, 200, json!({"version": env!("CARGO_PKG_VERSION"), "providers": providers, "capabilities": control.capabilities(), "active_profiles": profiles, "terminal": terminal}));
+            json(request, 200, json!({"version": env!("CARGO_PKG_VERSION"), "role":role,
+                "device":cookie_id.map(|id| id.to_string()[..8].to_owned()),
+                "providers": providers, "capabilities": control.capabilities(), "active_profiles": profiles, "terminal": terminal}));
             return;
         }
         if method == Method::Post && path == "/api/sessions/new" {
-            let body = match prompt_body(&mut request) {
+            let mut body = match prompt_body(&mut request) {
                 Ok(body) => body,
                 Err(code) => { json(request, code, json!({"error":"invalid or oversized prompt"})); return; }
             };
+            role.constrain(&mut body);
             let tool = body.get("tool").and_then(|v| v.as_str()).and_then(parse_tool);
             let cwd = body.get("cwd").and_then(|v| v.as_str());
             let prompt = body.get("text").and_then(|v| v.as_str());
@@ -294,10 +353,11 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         if method == Method::Post && path.starts_with("/api/sessions/") && path.ends_with("/prompt") {
             let key = path.trim_start_matches("/api/sessions/").trim_end_matches("/prompt");
             let summary = find_session(control, key);
-            let body = match prompt_body(&mut request) {
+            let mut body = match prompt_body(&mut request) {
                 Ok(body) => body,
                 Err(code) => { json(request, code, json!({"error":"invalid or oversized prompt"})); return; }
             };
+            role.constrain(&mut body);
             if let (Some(summary), Some(prompt)) = (summary, body.get("text").and_then(|v| v.as_str())) {
                 let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                 match control.submit_with_options(&summary, prompt, force, &control.settings.read().unwrap(), &body) {
@@ -310,6 +370,9 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             return;
         }
         if method == Method::Get && path == "/api/folders" {
+            if control.desktop.snapshot.read().unwrap()["settings"]["privacy"] == true {
+                json(request, 200, json!({"privacy":true})); return;
+            }
             let settings = control.settings.read().unwrap();
             let requested = param(query, "path").and_then(decode).unwrap_or_default();
             let recent: Vec<_> = control.sessions.read().unwrap().iter().filter_map(|s| s.project_dir.clone()).filter(|p| super::runner::validate_cwd(std::path::Path::new(p), &settings.allowed_roots).is_ok()).take(10).collect();
@@ -358,26 +421,41 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             let pinned: std::collections::HashSet<_> = ids.split(',').filter(|v| !v.is_empty()).collect();
             let data: Vec<_> = pending.iter().chain(sessions.iter()).filter(|s| {
                 (tool.is_empty() || s.tool.slug() == tool)
-                    && (project.is_empty() || s.project_dir.as_deref() == Some(&project))
+                    && (project.is_empty() || !private && s.project_dir.as_deref() == Some(&project))
                     && (pinned.is_empty() || pinned.contains(super::runner::session_key(s.tool, s.instance, &s.id).as_str()))
                     && match status.as_str() {
                         "" => true,
+                        "working" => matches!(s.status, crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Idle),
                         "recent" => s.status == crate::sessions::SessionStatus::Running
                             || s.last_activity.is_some_and(|time| time >= recent),
                         _ => format!("{:?}", s.status).to_lowercase() == status,
                     }
-                    && (q.is_empty() || format!("{} {} {} {} {} {}", s.title, s.project_dir.as_deref().unwrap_or(""),
+                    && (q.is_empty() || format!("{} {} {} {} {} {}", if private { "" } else { &s.title }, if private { "" } else { s.project_dir.as_deref().unwrap_or("") },
                         s.model.as_deref().unwrap_or(""), if private { "" } else { s.account_label.as_deref().unwrap_or("") }, s.id, s.scoped_id())
                         .to_lowercase().contains(q.trim()))
             }).skip(offset).take(limit).map(|s| {
                 let owned = control.session_run(s).filter(|r| matches!(r.status, super::runner::RunStatus::Running | super::runner::RunStatus::Queued));
                 let pty = terminals.iter().find(|pty| pty.holds(s, &super::runner::session_key(s.tool, s.instance, &s.id)));
                 let external = owned.is_none() && pty.is_none() && (s.status == crate::sessions::SessionStatus::Running || (s.status == crate::sessions::SessionStatus::Idle && s.pid.map_or_else(|| processes.has_tool(s.tool), |pid| processes.processes.iter().any(|p| p.pid == pid))));
+                let affinity = if private || s.instance.is_some() { Value::Null } else {
+                    let preferred = s.project_dir.as_ref().and_then(|dir|
+                        control.desktop.affinity.read().unwrap().get(&crate::launch::project_key(s.tool, dir)).copied());
+                    let dashboard = control.desktop.snapshot.read().unwrap();
+                    let profiles = dashboard["profiles"][s.tool.slug()].as_array();
+                    let active = profiles.and_then(|rows| rows.iter().find(|row| row["active"] == true));
+                    let project = preferred.and_then(|id| profiles?.iter().find(|row| row["id"] == id.to_string()));
+                    let mismatch = [s.profile_id, preferred].into_iter().flatten().any(|id|
+                        active.is_none_or(|a| a["id"] != id.to_string()));
+                    let options: Vec<_> = profiles.into_iter().flatten().filter(|p| p["active"] != true &&
+                        [preferred, s.profile_id].into_iter().flatten().any(|id| p["id"] == id.to_string()))
+                        .map(|p| json!({"label":p["label"], "id":p["id"]})).collect();
+                    json!({"current":active.map(|a| &a["label"]), "preferred":project.map(|a| &a["label"]), "mismatch":mismatch, "options":options})
+                };
                 let missing_dir = !s.project_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_dir());
                 serde_json::json!({
-                "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": s.title,
-                "project_dir": s.project_dir, "status": s.status, "last_activity": s.last_activity,
-                "model": s.model, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
+                "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": if private { "" } else { &s.title },
+                "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "last_activity": s.last_activity,
+                "model": s.model, "affinity":affinity, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
                 "owned_run": owned.as_ref().map(run_json), "syncing":s.log_path.is_none() && s.partial_only,
                 "pty_id": pty.map(|pty| pty.id),
                 "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some("Session is running in another terminal") } else if missing_dir { Some("Session directory is unavailable") } else { None }
@@ -418,11 +496,16 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
     }
     respond(request, 404, "text/plain", "Not found".into(), &[]);
 }
-fn pty_api(mut request: Request, path: &str, control: &SessionControl, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>) {
+fn pty_api(mut request: Request, path: &str, control: &SessionControl, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>, lease: Lease) {
     let method = request.method().clone();
     if path == "/api/pty" {
         if method == Method::Get {
-            let terminals: Vec<_> = control.terminals().iter().map(|pty| json!({"pty_id":pty.id, "session":pty.info})).collect();
+            let private = control.desktop.snapshot.read().unwrap()["settings"]["privacy"] == true;
+            let terminals: Vec<_> = control.terminals().iter().map(|pty| {
+                let mut row = json!({"pty_id":pty.id, "session":pty.info});
+                if private { row["session"]["cwd"] = Value::Null; }
+                row
+            }).collect();
             json(request, 200, json!(terminals));
             return;
         }
@@ -471,7 +554,7 @@ fn pty_api(mut request: Request, path: &str, control: &SessionControl, stop: Arc
             }
             let offset = header(&request, "Last-Event-ID").and_then(|id| id.parse().ok());
             let stream = PtyStream {
-                replay: pty.attach(offset), stop, clients: control.clients.clone(),
+                replay: pty.attach(offset), stop, lease, clients: control.clients.clone(),
             };
             stream.clients.fetch_add(1, Ordering::Relaxed);
             thread::spawn(move || { let _ = stream.serve(request); });
@@ -514,6 +597,7 @@ fn start_pty(control: &SessionControl, body: &Value, terminal_link: &Mutex<Optio
 }
 
 struct PtyStream {
+    lease: Lease,
     replay: super::pty::Replay,
     stop: Arc<AtomicBool>,
     clients: Arc<std::sync::atomic::AtomicUsize>,
@@ -530,7 +614,7 @@ impl PtyStream {
         writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n")?;
         writer.flush()?;
         let mut heartbeat = Instant::now();
-        while !self.stop.load(Ordering::Relaxed) {
+        while !self.stop.load(Ordering::Relaxed) && !self.lease.invalid() {
             let (bytes, offset, ended) = self.replay.read();
             let event = if !bytes.is_empty() {
                 format!("id: {offset}\ndata: {}\n\n", terminal_base64(&bytes)?)
@@ -564,6 +648,7 @@ fn terminal_base64(bytes: &[u8]) -> std::io::Result<String> {
 }
 
 struct EventStream {
+    lease: Lease,
     control: SessionControl,
     stop: Arc<AtomicBool>,
     session: Option<SessionSummary>,
@@ -597,7 +682,7 @@ impl std::io::Read for EventStream {
         loop {
             let n = std::io::Read::read(&mut self.pending, output)?;
             if n > 0 { return Ok(n); }
-            if self.stop.load(Ordering::Relaxed) { return Ok(0); }
+            if self.stop.load(Ordering::Relaxed) || self.lease.invalid() { return Ok(0); }
             if !self.previous.is_empty() { thread::sleep(Duration::from_millis(if self.run.is_some() { 250 } else { 850 })); }
             let mut event = String::new();
             if let Some(id) = self.run {
@@ -773,7 +858,8 @@ pub(super) mod tests {
 
     #[test]
     fn pairing_is_single_use_and_issues_a_browser_cookie_not_the_master_token() {
-        let temp = std::env::temp_dir();
+        let dir = crate::fsutil::TestDir::new();
+        let temp = dir.0.clone();
         let control = Arc::new(SessionControl::new(crate::sessions::SessionScanPaths {
             vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp,
         }));
@@ -791,12 +877,31 @@ pub(super) mod tests {
         let page = request(server.address, &format!("GET / HTTP/1.0\r\nCookie: {cookie}\r\n\r\n"));
         assert!(page.starts_with("HTTP/1.0 200"));
         assert!(login(&server.address.to_string()).starts_with("HTTP/1.0 401"));
+        for action in ["GET /terminal", "GET /api/pty", "GET /api/devices", "PUT /api/devices", "DELETE /api/devices", "POST /api/sessions/new",
+            "POST /api/runs/id/approve", "PUT /api/settings", "POST /api/profiles/id/switch"] {
+            let reply = request(server.address, &format!("{action} HTTP/1.0\r\nCookie: {cookie}\r\nContent-Length: 0\r\n\r\n"));
+            assert!(reply.starts_with("HTTP/1.0 403"), "{action}: {reply}");
+        }
+        let id = auth::device_id(cookie.split_once('=').unwrap().1).unwrap();
+        let (role, lease) = server.devices.lock().unwrap().lookup(id, chrono::Utc::now().timestamp()).unwrap();
+        assert_eq!(role, Role::Viewer);
+        assert!(!lease.invalid());
+        let body = json!({"id":id,"role":"chat"}).to_string();
+        let admin = |method| request(server.address, &format!("{method} /api/devices HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\nContent-Length: {}\r\n\r\n{body}",body.len()));
+        let changed = admin("PUT");
+        assert!(changed.contains("\"role\":\"chat\"") && !changed.contains("fixture-token"));
+        assert!(lease.invalid());
+        assert!(admin("DELETE").ends_with("[]"));
+        assert!(Devices::load(&dir.0).unwrap().lookup(id, chrono::Utc::now().timestamp()).is_none());
+        let page = request(server.address, &format!("GET /api/status HTTP/1.0\r\nCookie: {cookie}\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.0 401"));
     }
 
     #[test]
     fn conpty_cmd_streams_output_before_exit_and_blocks_forced_send() {
         use std::io::{BufRead, BufReader};
-        let temp = std::env::temp_dir();
+        let dir = crate::fsutil::TestDir::new();
+        let temp = dir.0.clone();
         let control = Arc::new(SessionControl::new(crate::sessions::SessionScanPaths {
             vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp.clone(),
         }));
@@ -878,12 +983,12 @@ pub(super) mod tests {
             let body=response.split("\r\n\r\n").last().unwrap();
             assert!(!body.contains("fixture-secret-token") && !body.contains("credential") && !body.contains("snapshot"));
         }
-        for (method,path,body) in [("POST","/api/stats/report",r#"{"span":"7d","group":"day"}"#), ("POST","/api/quota/check",r#"{"provider":"codex"}"#), ("POST","/api/profiles/00000000-0000-0000-0000-000000000001/switch",r#"{"force":true}"#), ("PUT","/api/settings",r#"{"theme":"Dark"}"#)] {
+        for (method,path,body) in [("POST","/api/stats/report",r#"{"span":"7d","group":"day"}"#), ("POST","/api/quota/check",r#"{"provider":"codex"}"#), ("POST","/api/profiles/00000000-0000-0000-0000-000000000001/switch",r#"{"force":true}"#), ("PUT","/api/settings",r#"{"theme":"Dark"}"#), ("PUT","/api/stats/budget",r#"{"amount":25}"#)] {
             let bridge=control.desktop.clone();
             let worker=std::thread::spawn(move || loop {
                 let commands=std::mem::take(&mut *bridge.commands.lock().unwrap());
                 if let Some((command,reply))=commands.into_iter().next() {
-                    let status=match command {Command::Report(v) => {assert_eq!(v["span"],"7d");200}, Command::Quota(v) => {assert_eq!(v["provider"],"codex");202}, Command::Switch(_,v) => {assert_eq!(v["force"],true);409}, Command::Settings(v) => {assert_eq!(v["theme"],"Dark");200}};
+                    let status=match command {Command::Budget(v) => {assert_eq!(v.unwrap()["amount"],25);200}, Command::Report(v) => {assert_eq!(v["span"],"7d");200}, Command::Quota(v) => {assert_eq!(v["provider"],"codex");202}, Command::Switch(_,v) => {assert_eq!(v["force"],true);409}, Command::Settings(v) => {assert_eq!(v["theme"],"Dark");200}};
                     reply.send((status,serde_json::json!({"ok":true}))).unwrap(); break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -894,8 +999,43 @@ pub(super) mod tests {
         }
     }
     #[test]
+    fn private_session_filters_never_match_hidden_fields() {
+        let dir = crate::fsutil::TestDir::new();
+        let temp = dir.0.clone();
+        let control = Arc::new(SessionControl::new(crate::sessions::SessionScanPaths {
+            vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp,
+        }));
+        control.desktop.snapshot.write().unwrap()["settings"] = json!({"privacy":true});
+        let row: SessionSummary = serde_json::from_value(json!({
+            "tool":"codex", "id":"session-a", "status":"Idle", "project_dir":"hidden-project",
+            "account_label":"hidden-account", "title":"hidden-title", "file_size":0, "partial_only":false,
+            "tokens":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":0}
+        })).unwrap();
+        let mut finished = row.clone();
+        finished.id = "session-b".into();
+        finished.status = crate::sessions::SessionStatus::Finished;
+        *control.sessions.write().unwrap() = Arc::new(vec![row, finished]);
+        let web = RemoteServer::start("127.0.0.1:0", "test".into(), control.clone()).unwrap();
+        let fetch = |query| request(web.address, &format!("GET /api/sessions?{query} HTTP/1.0\r\nAuthorization: Bearer test\r\n\r\n"));
+        let data = fetch("status=working");
+        assert!(data.contains("session-a") && !data.contains("session-b") && !data.contains("hidden-"));
+        assert!(fetch("").contains("session-b"));
+        assert!(fetch("q=hidden").ends_with("[]"));
+        assert!(fetch("project=hidden-project").ends_with("[]"));
+        let preferred = Uuid::new_v4();
+        control.desktop.affinity.write().unwrap().insert("codex:hidden-project".into(), preferred);
+        *control.desktop.snapshot.write().unwrap() = json!({"settings":{"privacy":false},
+            "profiles":{"codex":[{"id":preferred,"label":"Preferred"},{"id":Uuid::new_v4(),"label":"Other","active":true}]}});
+        let response = fetch("status=working");
+        let data: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(data[0]["affinity"]["mismatch"], true);
+        assert_eq!(data[0]["affinity"]["options"][0]["id"], preferred.to_string());
+    }
+
+    #[test]
     fn server_requires_auth_and_accepts_login_cookie() {
-        let temp = std::env::temp_dir();
+        let dir = crate::fsutil::TestDir::new();
+        let temp = dir.0.clone();
         let control = Arc::new(SessionControl::new(crate::sessions::SessionScanPaths { vault_root: temp.clone(), codex_home: temp.clone(), claude_config: temp.clone(), gemini_dir: temp }));
         let fixture: SessionSummary = serde_json::from_value(serde_json::json!({
             "tool":"claude", "id":"fixture-session", "project_dir":std::env::temp_dir().to_string_lossy(), "started":null,
@@ -910,7 +1050,8 @@ pub(super) mod tests {
         let login = request(server.address, &format!("POST /login HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         assert!(login.starts_with("HTTP/1.0 303"), "{login}");
         assert!(login.contains("aisw_token=") && login.contains("HttpOnly; SameSite=Strict") && !login.contains("fixture-token"));
-        let sessions = request(server.address, "GET /api/sessions HTTP/1.0\r\nCookie: aisw_token=fixture-token\r\n\r\n");
+        let cookie = login.lines().find_map(|line| line.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
+        let sessions = request(server.address, &format!("GET /api/sessions?status=working HTTP/1.0\r\nCookie: {cookie}\r\n\r\n"));
         assert!(sessions.starts_with("HTTP/1.0 200"), "{sessions}");
         assert!(sessions.contains("fixture-session"));
         assert!(!sessions.split("\r\n\r\n").last().unwrap().contains("fixture-token"));

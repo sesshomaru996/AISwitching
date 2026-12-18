@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
+mod routing;
+pub use routing::{pool, settings_ui};
+
 pub const RATE_LIMIT_PAUSE_SECS: i64 = 30 * 60;
 pub const MAX_BACKOFF_SECS: i64 = 120 * 60;
 
@@ -33,61 +36,18 @@ pub struct Policy {
     pub mode: SwitchMode,
     pub allowed: HashSet<Uuid>,
     same_group: bool,
+    pub strategy: routing::Strategy,
+    rules: HashMap<String, routing::GroupRule>,
+    pub priorities: HashMap<Uuid, u8>,
+    pub manual_only: HashSet<Uuid>,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { adaptive: true, mode: SwitchMode::Suggest, allowed: HashSet::new(), same_group: true }
-    }
-}
-
-pub fn settings_ui(ui: &mut eframe::egui::Ui, policy: &mut Policy, profiles: &[Profile], privacy: bool) {
-    ui.checkbox(&mut policy.adaptive, t("scheduler.adaptive"));
-    if policy.adaptive {
-        ui.small(t("scheduler.adaptive_help"));
-    }
-    ui.strong(t("scheduler.switch"));
-    ui.horizontal_wrapped(|ui| {
-        for (mode, label) in [
-            (SwitchMode::Manual, t("scheduler.manual")),
-            (SwitchMode::Suggest, t("scheduler.suggest")),
-            (SwitchMode::Confirm, t("scheduler.confirm")),
-            (SwitchMode::Automatic, t("scheduler.automatic")),
-        ] {
-            ui.radio_value(&mut policy.mode, mode, label);
-        }
-    });
-    if policy.mode == SwitchMode::Manual {
-        return;
-    }
-    ui.small(t("scheduler.threshold_help"));
-    ui.checkbox(&mut policy.same_group, t("scheduler.same_group"));
-    if policy.mode != SwitchMode::Automatic {
-        return;
-    }
-    ui.label(t("scheduler.optin"));
-    if privacy {
-        ui.small(t("scheduler.private"));
-        return;
-    }
-    for profile in profiles.iter().filter(|p| p.info.auth_kind == "oauth" && p.provider != ProviderId::Agy)
-    {
-        let mut selected = policy.allowed.contains(&profile.id);
-        if ui
-            .push_id(profile.id, |ui| {
-                ui.checkbox(
-                    &mut selected,
-                    format!("{} · {}", profile.provider.display_name(), profile.display_name()),
-                )
-            })
-            .inner
-            .changed()
-        {
-            if selected {
-                policy.allowed.insert(profile.id);
-            } else {
-                policy.allowed.remove(&profile.id);
-            }
+        Self {
+            adaptive: true, mode: SwitchMode::Suggest, allowed: HashSet::new(), same_group: true,
+            strategy: Default::default(), rules: HashMap::new(), priorities: HashMap::new(),
+            manual_only: HashSet::new(),
         }
     }
 }
@@ -141,75 +101,17 @@ pub fn recommend(
     settings: &AppSettings,
     now: DateTime<Utc>,
 ) -> Option<Suggestion> {
-    let policy = &settings.quota_policy;
-    let automatic = policy.mode == SwitchMode::Automatic;
-    if policy.mode == SwitchMode::Manual
-        || settings.archived.contains(&active)
-        || (automatic && !policy.allowed.contains(&active))
-    {
-        return None;
-    }
-    let current = profiles.iter().find(|p| p.id == active && p.info.auth_kind == "oauth")?;
-    if crate::discovery::expiry(&current.info).is_some_and(|at| at <= now) {
-        return None;
-    }
-    let pid = current.provider;
-    if automatic && pid == ProviderId::Agy {
-        return None;
-    }
-    let (source, reached) = usable_windows(quotas.get(pid, active)?, now)?;
-    let threshold = f32::from(settings.low_quota_threshold_percent);
-    let remaining = source.iter().filter(|w| !w.disabled).map(|w| w.remaining_percent).reduce(f32::min)?;
-    if !reached && remaining >= threshold {
-        return None;
-    }
-    let (minimum, _, to) = profiles
-        .iter()
-        .filter_map(|p| {
-            if p.provider != pid
-                || p.id == active
-                || p.info.auth_kind != "oauth"
-                || crate::discovery::expiry(&p.info).is_some_and(|at| at <= now)
-                || settings.archived.contains(&p.id)
-                || (automatic && !policy.allowed.contains(&p.id))
-                || (policy.same_group && settings.groups.get(&p.id) != settings.groups.get(&active))
-            {
-                return None;
-            }
-            let (windows, exhausted) = usable_windows(quotas.get(pid, p.id)?, now)?;
-            if exhausted
-                || source.iter().filter(|w| !w.disabled).any(|w| {
-                    !windows.iter().any(|other| {
-                        !other.disabled
-                            && (w.label == other.label
-                                || crate::i18n::relocalize(&other.label)
-                                    == crate::i18n::relocalize(&w.label))
-                    })
-                })
-            {
-                return None;
-            }
-            let mut minimum = 100_f32;
-            let mut total = 0.;
-            let mut n = 0;
-            for window in windows.iter().filter(|w| !w.disabled) {
-                minimum = minimum.min(window.remaining_percent);
-                total += window.remaining_percent;
-                n += 1;
-            }
-            (minimum > threshold).then_some((minimum, total / n as f32, p.id))
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))?;
-    Some(Suggestion { from: active, to, remaining, minimum })
+    routing::evaluate(profiles, quotas, active, settings, now).suggestion
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SchedulerState {
+    decisions: VecDeque<routing::Record>,
     pub providers: HashMap<ProviderId, ProviderScheduleState>,
     pub alerted_low_windows: HashMap<(Uuid, String), Option<DateTime<Utc>>>,
     profiles: HashMap<Uuid, ProviderScheduleState>,
     queues: HashMap<ProviderId, VecDeque<(Uuid, bool)>>,
-    pub pending: HashSet<ProviderId>,
+    pub pending: HashMap<ProviderId, (Uuid, SwitchMode)>,
     pub last_action: HashMap<ProviderId, DateTime<Utc>>,
 }
 
@@ -286,7 +188,7 @@ impl SchedulerState {
                     return true;
                 }
                 let low = windows.iter().any(|w| {
-                    !w.disabled && w.remaining_percent < f32::from(settings.low_quota_threshold_percent)
+                    !w.disabled && w.remaining_percent < settings.threshold(profile.id)
                 });
                 minutes = if !active {
                     minutes.max(60)
@@ -331,13 +233,13 @@ impl SchedulerState {
         report: &QuotaReport,
         settings: &AppSettings,
     ) -> Vec<LowQuotaAlert> {
-        if !settings.low_quota_alert_enabled {
+        if !settings.low_quota_alert_enabled || settings.muted(profile.id) {
             return Vec::new();
         }
         let QuotaState::Ok { windows, .. } = &report.state else {
             return Vec::new();
         };
-        let threshold = f32::from(settings.low_quota_threshold_percent);
+        let threshold = settings.threshold(profile.id);
         let mut alerts = Vec::new();
 
         for window in windows {
@@ -550,6 +452,50 @@ mod tests {
         assert!(sched.busy(pid));
         assert_eq!(sched.next_job(pid), None);
         assert!(!sched.busy(pid));
+    }
+
+    #[test]
+    fn strategies_rank_only_eligible_accounts_and_respect_group_overrides() {
+        use routing::Strategy::*;
+        let pid = ProviderId::Codex;
+        let profiles = ["A", "B", "C", "D"].map(|name| make_profile(pid, name, "oauth"));
+        let [a,b,c,d] = profiles.each_ref().map(|p| p.id);
+        let mut settings = AppSettings::default();
+        settings.quota_policy.priorities.insert(d, 1);
+        let mut cache = QuotaCache::default();
+        let now = Utc::now();
+        for (id, percent, hours) in [(a, 10., 20), (b, 80., 24), (c, 55., 2), (d, 40., 48)] {
+            let mut data = report(now, &[percent, 99.]);
+            if let QuotaState::Ok { windows, .. } = &mut data.state {
+                windows[0].label = "seven_day".into();
+                windows[0].reset_at = Some(now + Duration::hours(hours));
+                windows[1].label = "5h".into();
+                windows[1].reset_at = Some(now + Duration::minutes(if id == b { 5 } else { 240 }));
+            }
+            cache.record(pid, id, data);
+        }
+        let select = |s: &AppSettings| recommend(&profiles, &cache, a, s, now).map(|item| item.to);
+        for (strategy, expected) in [(Balanced,b), (SmartReset,c), (Pace,c), (Priority,d),
+                                     (LeastUsed,b), (RoundRobin,b)] {
+            settings.quota_policy.strategy = strategy;
+            assert_eq!(select(&settings), Some(expected));
+            settings.quota_policy.manual_only.insert(expected);
+            assert_ne!(select(&settings), Some(expected));
+            settings.quota_policy.manual_only.clear();
+        }
+        settings.groups.extend([a,b,c].map(|id| (id, "team".to_owned())));
+        settings.quota_policy.rules.insert("team".into(), serde_json::from_str(
+            r#"{"mode":"automatic","strategy":"pace","threshold":30,"muted":true}"#
+        ).unwrap());
+        assert_eq!(select(&settings), None);
+        assert_eq!(settings.threshold(a), 30.);
+        assert!(SchedulerState::default().evaluate_low_quota_alerts(
+            &profiles[0], &report(now, &[10.]), &settings
+        ).is_empty());
+        settings.quota_policy.allowed.extend([a,c]);
+        assert_eq!(select(&settings), Some(c));
+        settings.quota_policy.manual_only.insert(a);
+        assert_eq!(select(&settings), None);
     }
 
     #[test]

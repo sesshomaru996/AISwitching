@@ -104,6 +104,18 @@ impl History {
         let left = window.remaining_percent * 60.0 / rate - (now - latest).num_seconds() as f32 / 60.0;
         Some((rate, left.max(0.0).round() as i64, (reset - now).num_minutes()))
     }
+
+    pub(crate) fn estimate(&self, window: &QuotaWindow, now: DateTime<Utc>) -> Option<String> {
+        let (rate, left, reset) = self.forecast(window, now)?;
+        let risk = if left < reset {
+            t("quota.forecast.risk")
+        } else if left < reset + reset / 4 {
+            t("quota.forecast.watch")
+        } else {
+            t("quota.forecast.safe")
+        };
+        Some(tr!("quota.forecast.rate", rate = format!("{rate:.1}"), minutes = left, risk = risk))
+    }
 }
 
 pub fn countdown(reset: DateTime<Utc>) -> String {
@@ -160,20 +172,8 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
             }
         }
         if entry.error.is_none() && !cache::stale(&entry.report, now) {
-            if let Some((rate, left, reset)) = entry.history.forecast(window, now) {
-                let risk = if left < reset {
-                    t("quota.forecast.risk")
-                } else if left < reset + reset / 4 {
-                    t("quota.forecast.watch")
-                } else {
-                    t("quota.forecast.safe")
-                };
-                ui.label(tr!(
-                    "quota.forecast.rate",
-                    rate = format!("{rate:.1}"),
-                    minutes = left,
-                    risk = risk
-                ));
+            if let Some(estimate) = entry.history.estimate(window, now) {
+                ui.label(estimate);
                 continue;
             }
         }

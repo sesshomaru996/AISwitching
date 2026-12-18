@@ -98,7 +98,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         if parsed.title.is_none() {
-                            parsed.title = Some(truncate_text(trimmed, 90));
+                            parsed.title = super::presentation::title(trimmed);
                         }
                         parsed.events.push(SessionEvent {
                             time: ts,
@@ -113,7 +113,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             "text" => {
                                 if let Some(text) = json_str(&block["text"]) {
                                     if parsed.title.is_none() {
-                                        parsed.title = Some(truncate_text(&text, 90));
+                                        parsed.title = super::presentation::title(&text);
                                     }
                                     parsed.events.push(SessionEvent {
                                         time: ts,
@@ -247,7 +247,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
             "last-prompt" => {
                 if parsed.title.is_none() {
                     if let Some(prompt) = json_str(&v["lastPrompt"]) {
-                        parsed.title = Some(truncate_text(&prompt, 90));
+                        parsed.title = super::presentation::title(&prompt);
                     }
                 }
             }

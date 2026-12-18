@@ -154,7 +154,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
             "USER_INPUT" => {
                 if let Some(content) = json_str(&v["content"]) {
                     if parsed.title.is_none() {
-                        parsed.title = Some(truncate_text(&content, 90));
+                        parsed.title = super::presentation::title(&content);
                     }
                     parsed.events.push(SessionEvent {
                         time: ts,

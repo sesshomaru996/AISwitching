@@ -4,10 +4,11 @@ use crate::*;
 
 #[derive(Default)]
 pub struct Bridge {
+    pub affinity: std::sync::RwLock<HashMap<String, Uuid>>,
     pub snapshot: std::sync::RwLock<Value>,
     pub commands: Mutex<Vec<(Command, mpsc::Sender<(u16, Value)>)>>,
 }
-pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value), Report(Value) }
+pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value), Report(Value), Budget(Option<Value>) }
 
 fn activity_snapshot(sessions: &[sessions::SessionSummary], private: bool) -> Value {
     let cutoff = Utc::now() - chrono::Duration::hours(1);
@@ -37,7 +38,7 @@ fn public_settings(s: &settings::AppSettings) -> Value {
         "auto_check_quota":s.auto_check_quota,"quota_interval_minutes":s.quota_interval_minutes,
         "quota_check_scope":s.quota_check_scope,"low_quota_alert_enabled":s.low_quota_alert_enabled,
         "low_quota_threshold_percent":s.low_quota_threshold_percent,"session_notifications_enabled":s.session_notifications_enabled,
-        "session_alerts":s.session_alerts,"switch_policy":s.switch_policy,
+        "session_alerts":s.session_alerts,"switch_policy":s.switch_policy,"quota_strategy":s.quota_policy.strategy,
         "remote":{"claude_permission_mode":s.remote.claude_permission_mode,"codex_sandbox":s.remote.codex_sandbox,"agy_mode":s.remote.agy_mode}})
 }
 fn settings_patch(s: &settings::AppSettings, patch: Value) -> Result<settings::AppSettings, &'static str> {
@@ -45,7 +46,9 @@ fn settings_patch(s: &settings::AppSettings, patch: Value) -> Result<settings::A
     let allowed = public_settings(s);
     let obj = patch.as_object().ok_or("expected object")?;
     for (key, value) in obj {
-        if key == "remote" {
+        if key == "quota_strategy" {
+            full["quota_policy"]["strategy"] = value.clone();
+        } else if key == "remote" {
             let remote = value.as_object().ok_or("invalid remote settings")?;
             for (k, v) in remote {
                 if allowed["remote"].get(k).is_none() { return Err("unknown field"); }
@@ -76,6 +79,12 @@ impl App {
         let commands = std::mem::take(&mut *self.session_control.desktop.commands.lock().unwrap());
         for (command, reply) in commands {
             let result = match command {
+                Command::Budget(input) => {
+                    match self.stats.budget_editor(&self.core.lock().unwrap(), input) {
+                        Ok(data) => (200, data),
+                        Err(error) => (400, json!({"error":error})),
+                    }
+                }
                 Command::Report(query) => {
                     let (rates, privacy) = {
                         let core = self.core.lock().unwrap();
@@ -155,16 +164,21 @@ impl App {
                 let error=entry.and_then(|e|quota_issue(&e.error.as_ref().unwrap_or(&e.report).state));
                 json!({"id":p.id,"label":if core.settings.privacy {cockpit::alias(p.id)} else {logs::mask_secrets(p.display_name())},
                     "active":core.displayed_active_id(pid)==Some(p.id),"plan":logs::mask_secrets(cockpit::plan_label(p,entry)),
-                    "quota_buckets":windows,"checked_at":entry.map(|e|e.report.fetched_at),
+                    "health":self.health(&core, p), "quota_buckets":windows,"checked_at":entry.map(|e|e.report.fetched_at),
                     "stale":entry.is_none_or(|e|quota::cache::stale(&e.report,Utc::now())),"error":error,
+                    "threshold":core.settings.threshold(p.id),
                     "checking":core.quota_loading.contains(&p.id),"eligible":p.info.auth_kind=="oauth","blocked_until":blocked})
             }).collect(); providers.insert(pid.slug().into(),json!(rows));
         }
         let profiles=Value::Object(providers);
+        let pools:serde_json::Map<_,_>=ALL_PROVIDERS.into_iter().filter_map(|pid|
+            scheduler::pool(&core,pid).map(|pool|(pid.slug().to_string(),json!(pool)))).collect();
         let stats=self.stats.remote_snapshot(&core.settings.prices, core.settings.privacy);
-        let mut snapshot = json!({"overview":{"providers":profiles,"running":core.running_count,"attention":core.attention_count,
+        let mut snapshot = json!({"overview":{"providers":profiles,"pools":pools,"running":core.running_count,"attention":core.attention_count,
             "low_quota_threshold":core.settings.low_quota_threshold_percent},"profiles":profiles,"settings":public_settings(&core.settings),"stats":stats});
         let private = core.settings.privacy;
+        if !private { snapshot["overview"]["inventory"] = self.inventory.summary(); }
+        self.session_control.desktop.affinity.write().unwrap().clone_from(&core.settings.project_profiles);
         drop(core);
         let sessions = self.session_control.sessions.read().unwrap().clone();
         snapshot["activity"] = activity_snapshot(&sessions, private);
@@ -182,6 +196,11 @@ mod tests {
         assert!(!public_settings(&original).to_string().contains("secret-fixture"));
         assert!(settings_patch(&original, json!({"remote":{"token":"replacement"}})).is_err());
         assert!(settings_patch(&original, json!({"quota_interval_minutes":1})).is_err());
+        assert!(settings_patch(&original, json!({"quota_policy":{"mode":"automatic"}})).is_err());
+        assert!(settings_patch(&original, json!({"quota_strategy":"bogus"})).is_err());
+        let routed = settings_patch(&original, json!({"quota_strategy":"pace"})).unwrap();
+        assert_eq!(public_settings(&routed)["quota_strategy"], "pace");
+        assert_eq!(routed.quota_policy.mode, original.quota_policy.mode);
         assert!(settings_patch(&original, json!({"session_alerts":{"unknown":true}})).is_err());
         let changed = settings_patch(&original, json!({"theme":"Light"})).unwrap();
         assert_eq!(changed.remote.token, "secret-fixture");

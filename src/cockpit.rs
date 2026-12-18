@@ -306,6 +306,7 @@ impl App {
                 let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
             }
         });
+        self.health_ui(ui);
         let sessions = self.sessions_state.lock().unwrap().sessions.clone();
         let mut running: Vec<_> = sessions
             .iter()
@@ -332,7 +333,7 @@ impl App {
                         issues += 1;
                         attention.push((p.provider, p.id, name(p, c.settings.privacy), t("desk.attention")));
                     } else if !quota::cache::stale(&entry.report, Utc::now())
-                        && matches!(&entry.report.state,QuotaState::Ok{limit_reached,windows,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<c.settings.low_quota_threshold_percent as f32))
+                        && matches!(&entry.report.state,QuotaState::Ok{limit_reached,windows,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<c.settings.threshold(p.id)))
                     {
                         low += 1;
                         attention.push((p.provider, p.id, name(p, c.settings.privacy), t("desk.low")));
@@ -441,6 +442,9 @@ impl App {
                         }
                         self.local_banner(ui, pid);
                         self.suggest(ui, pid, ctx);
+                        if let Some(pool) = scheduler::pool(&self.core.lock().unwrap(), pid) {
+                            pool.show(ui);
+                        }
                     });
             });
         }
@@ -583,7 +587,7 @@ impl App {
             .cloned()
             .collect();
         ui.separator();
-        scheduler::settings_ui(ui, &mut s.quota_policy, &profiles, s.privacy);
+        scheduler::settings_ui(ui, s, &profiles);
         self.render_notification_options(ui, s);
     }
 }
@@ -773,6 +777,7 @@ impl App {
                 ui.heading(pid.display_name());
                 self.suggest(ui, pid, ctx);
                 if ui.button(t("desk.ignore")).clicked() {
+                    self.core.lock().unwrap().record_decision(pid, Some(to), "route.dismissed");
                     self.desk.prompt = None;
                 }
             });

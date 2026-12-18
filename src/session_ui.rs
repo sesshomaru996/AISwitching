@@ -3,6 +3,8 @@ use crate::sessions::format_token_count;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, os::windows::process::CommandExt};
 
+mod markdown;
+
 type Key = (ProviderId, String);
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -52,12 +54,17 @@ impl Notes {
 #[derive(Default, PartialEq, Copy, Clone)]
 enum View {
     #[default]
+    Working,
     All,
-    Live,
     Projects,
     History,
     Favorites,
     Archive,
+}
+impl View {
+    fn accepts(self, status: SessionStatus) -> bool {
+        self != Self::Working || matches!(status, SessionStatus::Running | SessionStatus::Idle)
+    }
 }
 #[derive(Default)]
 struct Filters {
@@ -206,6 +213,8 @@ impl App {
         project: Option<String>,
     ) {
         self.reset_sessions();
+        // Explicit history links may target finished sessions.
+        self.session_workspace.filters.view = View::All;
         self.session_tool_filter = tool;
         self.session_workspace.filters.profile = profile;
         self.session_workspace.filters.project = project;
@@ -355,8 +364,8 @@ impl App {
         let mut clear = false;
         ui.horizontal_wrapped(|ui| {
             for (view, label) in [
+                (View::Working, t("sx.working")),
                 (View::All, t("sx.all")),
-                (View::Live, t("sx.live")),
                 (View::Projects, t("sx.projects")),
                 (View::History, t("sx.history")),
                 (View::Favorites, t("sx.favorites")),
@@ -368,6 +377,7 @@ impl App {
                 if ui.selectable_value(&mut f.view, view, label).changed() {
                     f.project = None;
                     f.period = 0;
+                    self.session_status_filter = None;
                 }
             }
             if let Some(paths) = &f.paths {
@@ -430,7 +440,9 @@ impl App {
                         SessionStatus::Idle,
                         SessionStatus::Finished,
                     ] {
-                        ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
+                        if f.view.accepts(st) {
+                            ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
+                        }
                     }
                 });
             if !private {
@@ -504,11 +516,7 @@ impl App {
             let note = notes.get(s);
             (f.paths.is_some() && f.view == View::All
                 || note.is_some_and(|n| n.archived) == (f.view == View::Archive))
-                && (f.view != View::Live
-                    || s.status != SessionStatus::Finished
-                    || (s.activity.attention()
-                        && s.last_activity
-                            .is_some_and(|ts| (Utc::now() - ts).num_seconds() <= sessions::IDLE_WINDOW_SECS)))
+                && f.view.accepts(s.status)
                 && (f.view != View::Favorites || note.is_some_and(|n| n.favorite))
                 && (f.profile.is_none() || f.profile == s.profile_id)
                 && (f.model.is_none() || f.model == s.model)
@@ -769,10 +777,11 @@ impl App {
                         ui.colored_label(ui.visuals().error_fg_color, tr!("ui.log_error", err = err));
                     }
                     if self.session_workspace.tab < 2 {
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 150.).max(100.)))), |ui| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 174.).max(80.)))), |ui| {
                             self.session_conversation(ui, s, &events);
                         });
-                        self.session_composer(ui, s);
+                        egui::ScrollArea::vertical().id_salt(("composer", s.key())).auto_shrink([false, true])
+                            .show(ui, |ui| self.session_composer(ui, s));
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt(("sx.info", s.key(), self.session_workspace.tab))
@@ -976,6 +985,7 @@ impl App {
                 }
             });
             if self.session_workspace.resume.as_ref() == Some(&key) {
+                self.affinity_ui(ui, s);
                 ui.label(t("sx.confirm_resume"));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(t("sx.resume_now")).clicked() {
@@ -1153,9 +1163,11 @@ impl App {
                                     });
                             });
                     }
-                    Block::User { text, time } | Block::Assistant { text, time } | Block::Thinking { text, time } | Block::System { text, time } => {
+                    Block::User { text, time, .. } | Block::Assistant { text, time, .. } | Block::Thinking { text, time } | Block::System { text, time } => {
                         let kind = match block { Block::User { .. } => EventKind::User, Block::Assistant { .. } => EventKind::Assistant, Block::Thinking { .. } => EventKind::Thinking, _ => EventKind::System };
-                        render_event(ui, &SessionEvent { kind, text: text.clone(), time: *time, tool_name: None });
+                        ui.push_id((s.key(), ws.page, index, time, kind), |ui| {
+                            render_event(ui, &SessionEvent { kind, text: text.clone(), time: *time, tool_name: None });
+                        });
                     }
                 }
             }
@@ -1231,6 +1243,7 @@ impl App {
 
     fn session_composer(&mut self, ui: &mut egui::Ui, s: &SessionSummary) {
         use remote::runner::RunStatus;
+        self.affinity_ui(ui, s);
         let ws = &mut self.session_workspace;
         if ws.composer_key.as_ref() != Some(&s.key()) {
             ws.composer_key = Some(s.key()); ws.composer.clear(); ws.send_confirm = false; ws.run_error = None;
@@ -1419,9 +1432,29 @@ fn is_error(ev: &SessionEvent) -> bool {
 }
 
 fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
+    use sessions::presentation::{Presentation::*, classify};
+    let display = if ev.kind == EventKind::User { classify(&ev.text) } else { None };
+    let (label, body, status) = match &display {
+        Some(Context) => (t("sx.context"), ev.text.as_str(), ""),
+        Some(Task { status, summary }) => (t("sx.task"), *summary, *status),
+        Some(Wake { message }) => (t("sx.mention"), *message, ""),
+        Some(Prompt { message }) => (ev.kind.label(), *message, ""),
+        None => (ev.kind.label(), ev.text.as_str(), ""),
+    };
+    let citations = if ev.kind == EventKind::Assistant { sessions::presentation::citations(body) } else { None };
+    let body = citations.as_ref().map_or(body, |c| c.body);
+    let stamp = ev.time.map(|ts| ts.with_timezone(&Local).format("%H:%M:%S").to_string()).unwrap_or_default();
+    let context = matches!(display, Some(Context)) || (ev.kind == EventKind::System
+        && !is_error(ev) && (body.len() > 240 || body.contains('\n')));
     let v = ui.visuals();
     let accent = if is_error(ev) {
         v.error_fg_color
+    } else if matches!(display, Some(Task { .. })) {
+        match status {
+            "failed" => v.error_fg_color,
+            "completed" => cockpit::positive(ui),
+            _ => v.warn_fg_color,
+        }
     } else {
         match ev.kind {
             EventKind::User => v.hyperlink_color,
@@ -1432,34 +1465,73 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
             EventKind::System => v.text_color(),
         }
     };
-    egui::Frame::group(ui.style())
+    if context || ev.kind == EventKind::Thinking {
+        let title = if context { t("sx.context") } else { label };
+        egui::CollapsingHeader::new(RichText::new(format!("{title}   {stamp}")).color(accent))
+            .id_salt(ui.next_auto_id())
+            .show(ui, |ui| original_input(ui, body));
+        return;
+    }
+    let frame = egui::Frame::group(ui.style())
         .fill(v.faint_bg_color.blend(accent.gamma_multiply(0.07)))
-        .stroke(Stroke::new(1_f32, accent.gamma_multiply(0.40)))
-        .show(ui, |ui| {
+        .stroke(Stroke::new(1_f32, accent.gamma_multiply(0.40)));
+    let prompt = ev.kind == EventKind::User && !matches!(display, Some(Task { .. }));
+    ui.horizontal_top(|ui| {
+        if prompt && ui.available_width() >= 440. {
+            ui.add_space(ui.available_width() * 0.12);
+        }
+        ui.vertical(|ui| frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(ev.kind.label()).strong().color(accent));
+                ui.label(RichText::new(label).strong().color(accent));
+                if !status.is_empty() { ui.colored_label(accent, status); }
                 if let Some(tool) = ev.tool_name.as_deref() {
                     ui.small(tool);
                 }
-                if let Some(ts) = ev.time {
-                    ui.small(ts.with_timezone(&Local).format("%H:%M:%S").to_string());
-                }
+                if !stamp.is_empty() { ui.small(stamp); }
                 if ui.small_button(t("ui.copy")).clicked() {
-                    ui.ctx().copy_text(ev.text.clone());
+                    ui.ctx().copy_text(body.to_owned());
                 }
             });
-            if ev.text.chars().nth(1200).is_some() {
-                ui.add(egui::Label::new(sessions::truncate_text(&ev.text, 600)).wrap());
+            let render = |ui: &mut egui::Ui| {
+                if matches!(ev.kind, EventKind::User | EventKind::Assistant) {
+                    markdown::show(ui, body);
+                } else {
+                    ui.add(egui::Label::new(body).wrap());
+                }
+            };
+            if (prompt && body.chars().nth(1500).is_some()) || body.len() > 64 * 1024 {
+                let preview: String = body.chars().take(280).collect();
+                ui.add(egui::Label::new(format!("{preview}…")).wrap());
                 egui::CollapsingHeader::new(t("sx.full"))
                     .id_salt(ui.next_auto_id())
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(&ev.text).wrap());
-                    });
+                    .show(ui, render);
             } else {
-                ui.add(egui::Label::new(&ev.text).wrap());
+                render(ui);
             }
-        });
+            if display.is_some() {
+                egui::CollapsingHeader::new(t("sx.original"))
+                    .id_salt(ui.next_auto_id())
+                    .show(ui, |ui| original_input(ui, &ev.text));
+            }
+            if let Some(citations) = citations {
+                egui::CollapsingHeader::new(format!("{} ({})", t("sx.sources"), citations.entries.len()))
+                    .id_salt(ui.next_auto_id())
+                    .show(ui, |ui| {
+                        for entry in citations.entries {
+                            ui.add(egui::Label::new(RichText::new(entry.source).monospace()).wrap());
+                            if !entry.note.is_empty() { ui.label(entry.note); }
+                        }
+                        for id in citations.rollout_ids { ui.small(id); }
+                    });
+            }
+        }));
+    });
+}
+
+fn original_input(ui: &mut egui::Ui, body: &str) {
+    if ui.small_button(t("ui.copy")).clicked() { ui.ctx().copy_text(body.to_owned()); }
+    ui.add(egui::Label::new(body).wrap());
 }
 
 fn write_export(path: &Path, sessions: &[SessionSummary]) -> anyhow::Result<()> {
@@ -1517,6 +1589,37 @@ fn resume(s: &SessionSummary, dir: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_is_default_and_never_includes_finished() {
+        let view = Filters::default().view;
+        assert!(view.accepts(SessionStatus::Running));
+        assert!(view.accepts(SessionStatus::Idle));
+        assert!(!view.accepts(SessionStatus::Finished));
+        assert!(View::All.accepts(SessionStatus::Finished));
+    }
+
+    #[test]
+    fn context_is_collapsed_but_prompt_and_task_are_visible() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (kind, text) in [
+                    (EventKind::System, "System\ninternal rules"),
+                    (EventKind::User, "# AGENTS.md instructions\n<INSTRUCTIONS>hidden</INSTRUCTIONS>"),
+                    (EventKind::User, "# Files mentioned by the user:\nfile.txt\n## My request:\n**Hello**"),
+                    (EventKind::User, "<task-notification><status>completed</status><summary>Done</summary></task-notification>"),
+                ] {
+                    render_event(ui, &SessionEvent { kind, text: text.into(), time: None, tool_name: None });
+                }
+            });
+        });
+        let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()), _ => None,
+        }).collect();
+        assert!(labels.contains(&"Hello") && labels.contains(&"Done"));
+        assert!(!labels.iter().any(|s| ["internal rules", "hidden", "file.txt", "<summary>"].iter().any(|hidden| s.contains(hidden))));
+    }
 
     #[test]
     fn project_rows_keep_metrics_clear_of_long_paths() {

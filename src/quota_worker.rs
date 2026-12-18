@@ -9,32 +9,55 @@ pub(super) fn take_action(core: &mut AppCore) -> Option<(ProviderId, scheduler::
     use scheduler::SwitchMode;
     let now = Utc::now();
     for pid in ALL_PROVIDERS {
-        if core.scheduler.busy(pid) || !core.scheduler.pending.remove(&pid) {
+        if core.scheduler.busy(pid) {
             continue;
         }
-        let automatic = match core.settings.quota_policy.mode {
+        let Some((source, mode)) = core.scheduler.pending.remove(&pid) else { continue };
+        let Some(active) = core.displayed_active_id(pid) else {
+            core.record_decision(pid, None, "route.no_active");
+            continue;
+        };
+        if source != active || core.settings.switch_mode(active) != mode {
+            core.record_decision(pid, None, "route.changed");
+            continue;
+        }
+        let decision = core.decision(pid, now);
+        let Some(suggestion) = decision.suggestion else {
+            core.record_decision(pid, None, decision.reason);
+            continue;
+        };
+        let to = Some(suggestion.to);
+        let automatic = match mode {
             SwitchMode::Confirm => false,
             SwitchMode::Automatic => true,
-            _ => continue,
+            _ => {
+                core.record_decision(pid, to, decision.reason);
+                continue;
+            }
         };
-        if core.scheduler.blocked_until(pid, &core.quotas, now).is_some()
-            || core
-                .scheduler
-                .last_action
-                .get(&pid)
-                .is_some_and(|at| now - *at < chrono::Duration::minutes(30))
-        {
+        if core.scheduler.blocked_until(pid, &core.quotas, now).is_some() {
+            core.record_decision(pid, to, "route.pause");
             continue;
         }
-        let Some(suggestion) = recommendation(core, pid) else { continue };
-        let Ok(target) = core.vault.snapshot(suggestion.to) else { continue };
-        if !quota::is_snapshot_oauth(&target) || quota::is_snapshot_token_expired(&target, now) {
+        if core.scheduler.last_action.get(&pid).is_some_and(|at| now - *at < chrono::Duration::minutes(30)) {
+            core.record_decision(pid, to, "route.cooldown");
+            continue;
+        }
+        if !core.vault.snapshot(suggestion.to).is_ok_and(|target| {
+            quota::is_snapshot_oauth(&target) && !quota::is_snapshot_token_expired(&target, now)
+        }) {
+            core.record_decision(pid, to, "route.invalid");
             continue;
         }
         // No unattended replacement of an external login, unverified identity or mismatched snapshot.
         if automatic && !eligible_auto(core, pid, suggestion.from, suggestion.to) {
+            let reason = if core.terminals.contains(&suggestion.from) || core.terminals.contains(&suggestion.to) {
+                "route.busy"
+            } else { "route.identity" };
+            core.record_decision(pid, to, reason);
             continue;
         }
+        core.record_decision(pid, to, if automatic { "route.scanning" } else { "scheduler.confirm" });
         core.scheduler.last_action.insert(pid, now);
         return Some((pid, suggestion, automatic));
     }
@@ -328,12 +351,9 @@ fn check_one(
         }
         guard.record_quota(pid, id, report.clone());
         if matches!(report.state, QuotaState::Ok { .. })
-            && matches!(
-                settings.quota_policy.mode,
-                scheduler::SwitchMode::Confirm | scheduler::SwitchMode::Automatic
-            )
+            && let Some(active) = guard.displayed_active_id(pid)
         {
-            guard.scheduler.pending.insert(pid);
+            guard.scheduler.pending.insert(pid, (active, settings.switch_mode(active)));
         }
         if settings.privacy {
             profile.name = pid.display_name().into();

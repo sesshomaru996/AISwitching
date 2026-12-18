@@ -164,7 +164,7 @@ pub struct SwitchHistoryEntry {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Index {
+pub(crate) struct Index {
     profiles: Vec<Profile>,
     active: BTreeMap<ProviderId, Uuid>,
     #[serde(default)]
@@ -607,10 +607,7 @@ impl Vault {
         }
 
         for p in &mut next.profiles { p.normalize_agy(None); }
-        tx.file(
-            &self.root.join("profiles.json"),
-            Some(serde_json::to_vec_pretty(&next)?),
-        )?;
+        self.stage_index(&mut tx, &next)?;
         self.commit_named_backup("import", tx)?;
         self.index = next;
         Ok(summary)
@@ -700,9 +697,27 @@ impl Vault {
         fsutil::atomic_write(&root.join(timestamp).join("backup.dpapi"), &dpapi::seal(&tx.backup_bytes()?)?)
     }
 
+    fn stage_index(&self, tx: &mut Transaction<'_>, next: &Index) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(next)?;
+        tx.file(&self.root.join("profiles.json.bak"), Some(dpapi::seal(&bytes)?))?;
+        tx.file(&self.root.join("profiles.json"), Some(bytes))
+    }
+
+    pub(crate) fn validate_index(root: &Path, index: Index) -> Result<Index> {
+        let vault = Self { root: root.to_owned(), index, read_only: true };
+        for p in &vault.index.profiles {
+            ensure!(crate::providers::snapshot_matches_provider(p.provider, &vault.snapshot(p.id)?),
+                crate::i18n::t("store.invalid"));
+        }
+        for (pid, id) in &vault.index.active {
+            ensure!(vault.profile(*id)?.provider == *pid, crate::i18n::t("store.invalid"));
+        }
+        Ok(vault.index)
+    }
+
     fn finish(&mut self, provider: ProviderId, mut next: Index, mut tx: Transaction<'_>) -> Result<()> {
         for p in &mut next.profiles { p.normalize_agy(None); }
-        tx.file(&self.root.join("profiles.json"), Some(serde_json::to_vec_pretty(&next)?))?;
+        self.stage_index(&mut tx, &next)?;
         let result = self.commit_with_backup(provider, tx);
         if result.is_ok() {
             self.index = next;
@@ -984,6 +999,26 @@ mod tests {
         assert_eq!(vault.duplicate(&codex, &snap).unwrap(), Some(id));
         assert_eq!(vault.profiles()[0].info.auth_kind, "endpoint");
         assert!(!std::fs::read_to_string(root.0.join("profiles.json")).unwrap().contains("fixture-1234"));
+    }
+
+    #[test]
+    fn recovery_checks_snapshot_presence_and_never_rewrites_credentials() {
+        let root = TestDir::new();
+        let codex = Codex(root.0.join("cli"));
+        let mut vault = Vault::empty(root.0.clone());
+        let snap = Snapshot::Endpoint { provider: ProviderId::Codex, auth: Some(br#"{"OPENAI_API_KEY":"fixture-1234"}"#.to_vec()), config: "openai_base_url = 'https://example.test'\nmodel = 'm'\n".into() };
+        let id = vault.save_with_active(&codex, None, "Example", snap, false).unwrap();
+        let credentials = vault.snapshot_path(id);
+        let original = fs::read(&credentials).unwrap();
+        let file = root.0.join("profiles.json");
+        fs::write(&file, [0; 20]).unwrap();
+        assert_eq!(crate::recovery::startup(&root.0), [("profiles.json","recovery.restored")]);
+        assert_eq!(Vault::load(root.0.clone()).unwrap().profiles()[0].id, id);
+        assert_eq!(fs::read(&credentials).unwrap(), original);
+        fs::remove_file(credentials).unwrap();
+        fs::write(&file, b"broken").unwrap();
+        assert_eq!(crate::recovery::startup(&root.0), [("profiles.json","recovery.failed")]);
+        assert_eq!(fs::read(file).unwrap(), b"broken");
     }
 
     #[test]

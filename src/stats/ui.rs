@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 mod visuals;
+mod budgets;
 
 fn dimensions() -> [&'static str; 4] {
     [
@@ -377,6 +378,7 @@ impl Sum {
 
 #[derive(Default)]
 struct Report {
+    cache_difference: Option<f64>,
     total: Sum,
     series: BTreeMap<String, Sum>,
     details: [BTreeMap<String, Sum>; 4],
@@ -394,6 +396,9 @@ struct Report {
 }
 
 impl Report {
+    fn cache_savings(&self) -> Option<f64> {
+        self.cache_difference.filter(|_| self.total.value(COST).is_some())
+    }
     fn remote_rows(map: &BTreeMap<String, Sum>) -> Vec<Value> {
         map.iter().map(|(name, sum)| serde_json::json!({
             "name":crate::logs::mask_secrets(name), "summary":sum.remote()
@@ -412,7 +417,7 @@ impl Report {
         price: impl Fn(&str, Counts) -> Option<f64>,
         range: (NaiveDate, NaiveDate),
     ) -> Self {
-        let mut out = Self::default();
+        let mut out = Self { cache_difference: Some(0.), ..Default::default() };
         let within = |t: DateTime<Local>| (range.0..=range.1).contains(&t.date_naive());
         let span = range.1 - range.0 + Duration::days(1);
         for r in &data.rows {
@@ -435,6 +440,11 @@ impl Report {
                 continue;
             }
             let cost = price(&r.key[2], r.n);
+            if r.n.read > 0 || r.n.write > 0 {
+                let uncached = Counts { input: r.n.input + r.n.read + r.n.write, read: 0, write: 0, ..r.n };
+                out.cache_difference = out.cache_difference.zip(price(&r.key[2], uncached)).zip(cost)
+                    .map(|((net, full), actual)| net + (full - actual));
+            }
             out.sessions.entry(r.session).or_default().add(r, cost);
             if data.mixed.contains(&r.session) {
                 out.mixed.insert(r.session);
@@ -504,6 +514,8 @@ impl Report {
 }
 
 pub struct Dashboard {
+    budgets: budgets::Budgets,
+    pub budget_alert: bool,
     pricing: Pricing,
     paths: SessionScanPaths,
     root: PathBuf,
@@ -530,6 +542,8 @@ pub struct Dashboard {
 impl Dashboard {
     pub fn new(paths: SessionScanPaths, root: PathBuf, ctx: egui::Context) -> Self {
         Self {
+            budgets: budgets::Budgets::load(&root),
+            budget_alert: false,
             pricing: Pricing::new(&root),
             paths,
             root,
@@ -594,6 +608,7 @@ impl Dashboard {
     pub fn poll(&mut self, core: &Arc<Mutex<AppCore>>) {
         let automatic_prices = core.lock().unwrap().settings.auto_refresh_prices;
         if self.pricing.poll(automatic_prices, &self.ctx) {
+            self.budgets.dirty = true;
             self.cached = None;
             self.remote_cached = None;
         }
@@ -622,6 +637,7 @@ impl Dashboard {
                             }
                             self.indexed = Some(Local::now().date_naive());
                             self.data = data;
+                            self.budgets.dirty = true;
                             self.cached = None;
                             self.remote_cached = None;
                             self.status = tr!(
@@ -639,6 +655,13 @@ impl Dashboard {
                     self.last_attempt = Some(std::time::Instant::now());
                     self.status = translate("stats.interrupted").into();
                 }
+            }
+        }
+        if self.indexed == Some(Local::now().date_naive()) {
+            let core = core.lock().unwrap();
+            if self.budgets.dirty || self.budgets.rates != core.settings.prices {
+                self.budget_alert |= self.budgets.update(&self.data, &self.pricing, &core);
+                self.remote_cached = None;
             }
         }
     }
@@ -716,6 +739,7 @@ impl Dashboard {
         let range = filter.range(today).ok_or("invalid range")?;
         let report = Report::build(&self.data, &filter, |model, n| self.pricing.price(rates, model, n), range);
         Ok(serde_json::json!({"report":{
+            "budgets":self.budgets.remote(privacy), "cache_difference":report.cache_savings(),
             "range":{"start":range.0,"end":range.1},"today_tokens":self.today_tokens(),
             "total":report.total.remote(),"previous":report.prior.remote(),"series":Report::remote_rows(&report.series),
             "choices":choices,"details":report.remote_details(privacy),"privacy":privacy,"skipped_files":self.data.skipped
@@ -738,6 +762,7 @@ impl Dashboard {
         let heat: Vec<_> = report.heat.iter().map(|(&(weekday, hour), sum)| serde_json::json!({"weekday":weekday,"hour":hour,"summary":sum.remote()})).collect();
         let details = report.remote_details(privacy);
         let value = serde_json::json!({
+            "budgets":self.budgets.remote(privacy), "cache_difference":report.cache_savings(),
             "range":{"start":range.0,"end":range.1},
             "group_by":(["hour","day","week","month","year"][self.filter.by]),
             "total":report.total.remote(),"previous":report.prior.remote(),

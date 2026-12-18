@@ -212,7 +212,8 @@
             </div>
             <div class="session-tools">
               <select id="session-status" aria-label="Lọc theo trạng thái" data-en-aria-label="Filter by status">
-                <option value="" data-en="Status">Trạng thái</option>
+                <option value="working" selected data-en="Working · Running + Idle">Đang làm việc · Chạy + Chờ</option>
+                <option value="" data-en="All statuses">Tất cả trạng thái</option>
                 <option value="running" data-en="Running">Đang chạy</option>
                 <option value="recent" data-en="Recent">Gần đây</option>
                 <option value="idle" data-en="Idle">Chờ</option>
@@ -390,6 +391,7 @@
           <div id="settings-banner" class="banner page-banner" hidden></div>
           <section class="stats-section-card">
             <h2 class="stats-section-title" data-en="This browser">Trình duyệt này</h2>
+            <p id="device-role" role="status"></p>
             <div class="report-filters">
               <label><span data-en="Web theme">Giao diện web</span>
                 <select id="web-theme">
@@ -418,6 +420,11 @@
               <button type="button" id="install-web" class="btn btn-sm" hidden data-en="Install app">Cài ứng dụng</button>
             </div>
             <small data-sync></small>
+          </section>
+          <section id="device-admin" class="stats-section-card" data-operation="edit" hidden>
+            <h2 class="stats-section-title" data-en="Paired browsers">Trình duyệt đã ghép</h2>
+            <small data-en="Viewer reads transcripts. Chat adds plan-only prompts. Operator adds quota checks and account switching. Full access includes terminal, tool approval and browser administration. Only trust known devices.">Chỉ xem đọc được nội dung phiên. Chat được gửi ở chế độ lập kế hoạch. Điều hành được kiểm tra quota và đổi tài khoản. Toàn quyền gồm terminal, duyệt công cụ và quản lý thiết bị. Chỉ cấp quyền cho thiết bị tin cậy.</small>
+            <div id="paired-devices"></div>
           </section>
           <form id="settings-form" class="settings-form">
             <div id="settings-sections" class="settings-sections">
@@ -499,7 +506,7 @@
               <span id="new-run-status" class="new-run-status" data-en="Starting session…">Đang khởi tạo phiên…</span>
               <button id="btn-new-stop" type="button" class="btn btn-danger btn-xs" hidden data-en="Stop">Dừng</button>
             </div>
-            <div id="new-run-prompt" class="block-user-text" hidden></div>
+            <div id="new-run-prompt" class="md-body prompt-body" hidden></div>
             <div id="new-run-output" class="new-run-output md-body" hidden></div>
             <div class="run-approval" id="new-approval" hidden></div>
             <div id="new-steer" hidden>

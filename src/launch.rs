@@ -110,7 +110,7 @@ impl App {
         if pid == ProviderId::Agy || self.stats.privacy {
             return;
         }
-        let key = format!("{}:{}", pid.slug(), path.to_lowercase());
+        let key = project_key(pid, path);
         let (profiles, default) = {
             let c = self.core.lock().unwrap();
             let profiles: Vec<_> = c
@@ -130,6 +130,9 @@ impl App {
         if !profiles.iter().any(|p| p.0 == *selected) {
             *selected = first.0;
         }
+        let protected = self.core.lock().unwrap().settings.protected_projects.contains(&key);
+        let mut protect = protected;
+        let mut forget = false;
         let mut save = false;
         let mut launch = false;
         ui.collapsing(t("desk.launch"), |ui| {
@@ -143,12 +146,17 @@ impl App {
                     }
                 });
             save = ui.button(t("desk.default")).clicked();
+            forget = ui.small_button(t("aff.forget")).clicked();
+            ui.checkbox(&mut protect, t("aff.protect"));
             launch = ui.button(t("desk.terminal")).clicked();
         });
         let id = *selected;
-        if save {
+        if save || forget || protected != protect {
             self.edit_preferences(|s| {
-                s.project_profiles.insert(key, id);
+                if save { s.project_profiles.insert(key.clone(), id); }
+                if forget { s.project_profiles.remove(&key); }
+                if protect { s.protected_projects.insert(key); }
+                else { s.protected_projects.remove(&key); }
             });
         }
         if launch {
@@ -183,4 +191,44 @@ fn isolated_codex_never_changes_default_home() {
     assert_eq!(p.capture().unwrap(), snapshot);
     drop(Home(dir.0.clone()));
     assert!(!dir.0.join("auth.json").exists());
+}
+
+pub(crate) fn project_key(pid: ProviderId, path: &str) -> String {
+    format!("{}:{}", pid.slug(), path.to_lowercase())
+}
+
+impl App {
+    pub(super) fn affinity_ui(&mut self, ui: &mut egui::Ui, session: &sessions::SessionSummary) {
+        if session.instance.is_some() || self.stats.privacy { return }
+        let pid = session.tool;
+        let key = session.project_dir.as_deref().map(|dir| project_key(pid, dir));
+        let c = self.core.lock().unwrap();
+        let current = c.displayed_active_id(pid);
+        let preferred = key.as_ref().and_then(|k| c.settings.project_profiles.get(k)).copied();
+        let name = |id| c.vault.profiles().iter().find(|p| Some(p.id) == id && p.provider == pid && !c.settings.archived.contains(&p.id))
+            .map(|p| p.display_name().to_owned());
+        let mut switch = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.small(format!("{}: {}", t("aff.current"), name(current).as_deref().unwrap_or(t("ui.unlinked"))));
+            for (label, id) in [("aff.project", preferred), ("aff.previous", session.profile_id.filter(|v| Some(*v) != preferred))] {
+                let Some(id) = id.filter(|v| Some(*v) != current) else { continue };
+                let account = name(Some(id));
+                let quota = c.quotas.get(pid, id).and_then(|entry| match &entry.report.state {
+                    QuotaState::Ok { windows, .. } if entry.error.is_none() && !quota::cache::stale(&entry.report, Utc::now()) =>
+                        Some(windows.iter().filter(|w| !w.disabled).map(|w| format!("{} {:.0}%",w.label,w.remaining_percent)).collect::<Vec<_>>().join(" · ")),
+                    _ => None,
+                });
+                ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {} {}", t(label), account.as_deref().unwrap_or(t("ui.unlinked")), quota.unwrap_or_default()));
+                if account.is_some() && ui.small_button(t("aff.switch")).clicked() { switch = Some(id); }
+            }
+        });
+        drop(c);
+        if let Some(id) = switch { self.action_request_switch(pid, id, ui.ctx()); }
+    }
+}
+
+#[test]
+fn project_keys_separate_providers_and_ignore_case() {
+    assert_eq!(project_key(ProviderId::Codex,"D:\\Repo"),project_key(ProviderId::Codex,"d:\\repo"));
+    assert_ne!(project_key(ProviderId::Claude,"project"), project_key(ProviderId::Codex,"project"));
 }

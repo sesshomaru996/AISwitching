@@ -80,6 +80,19 @@
 .md-body pre.md-pre, .tool-detail .tool-code { background: #10141c; color: #d8e1f0; }
 .md-table { max-width: 100%; overflow-x: auto; margin: 0 0 10px; }
 .md-table table { border-collapse: collapse; min-width: 100%; }
+.device-row { margin-top: 12px; align-items: end; overflow-wrap: anywhere; }
+body[data-access]:not([data-access="full"]) :is(#btn-session-terminal, #btn-new-terminal, #btn-type-terminal,
+  #live-terminals, #btn-steer, #btn-stop, #btn-new-stop, #btn-settings-save, #settings-actions, .approval-actions,
+  #btn-force-send, .chat-permission, [data-operation="edit"]),
+body[data-access="viewer"] :is(#btn-new-session, #chat-options, #composer-form, #btn-new-start),
+body:is([data-access="viewer"], [data-access="chat"]) :is(.provider-group-head > button, .profile-actions,
+  #btn-accounts-check-all, #btn-overview-check-all, [data-operation="switch"]) { display: none !important; }
+.block-user, .task-event { min-width: 0; overflow-wrap: anywhere; }
+.task-event { padding: 8px 12px; border-inline-start: 3px solid var(--border); background: var(--surface-2); }
+.prompt-body p { white-space: pre-line; }
+.prompt-details { font-size: 12px; }
+.prompt-details summary { cursor: pointer; }
+.prompt-details div, .system-events .block-system { white-space: pre-wrap; max-height: 18rem; overflow: auto; }
 .md-table :is(th, td) { border: 1px solid var(--border); padding: 6px 10px; }
 .md-table th, .md-table tbody tr:nth-child(even) { background: var(--surface-2); }
 .md-task { list-style: none; }

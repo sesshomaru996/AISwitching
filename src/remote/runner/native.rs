@@ -626,6 +626,26 @@ mod tests {
     }
 
     #[test]
+    fn restricted_chat_preserves_prompt_and_forces_plan_without_escalation() {
+        use crate::remote::devices::Role;
+        let prompt = "A **real** prompt\n  context: <example>  ";
+        for role in [Role::Chat, Role::Operator] {
+            for tool in [Claude, Codex, Agy] {
+                let mut body = json!({"permission":"danger-full-access","force":true,"plan":false});
+                role.constrain(&mut body);
+                assert_eq!(body["force"], false);
+                let inv = Invocation::new(tool, Some("existing"), prompt, &RemoteSettings::default(), &body).unwrap();
+                assert_eq!(inv.input.len(), 1);
+                assert_eq!(inv.input[0]["text"], prompt);
+                assert_eq!(inv.resume.as_deref(), Some("existing"));
+                assert_eq!(inv.permission, if tool == Codex { "read-only" } else { "plan" });
+                assert!(!role.allows(&tiny_http::Method::Post, "/api/runs/id/approve"));
+                assert_eq!(role.allows(&tiny_http::Method::Post, "/api/profiles/id/switch"), role == Role::Operator);
+            }
+        }
+    }
+
+    #[test]
     fn codex_persistent_thread_turn_stream_approval_and_steer() {
         let (mut inv, mut entry) = fixture(
             Codex,

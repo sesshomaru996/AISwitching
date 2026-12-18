@@ -54,7 +54,7 @@
     settingsDirty: false,
     settingsSaving: false,
     sessions: [],
-    filters: { tool: '', status: '', q: '' },
+    filters: { tool: '', status: 'working', q: '' },
     selectedKey: null, // { tool, scopedId }
     selectedSession: null,
     transcriptEtag: null,
@@ -457,13 +457,61 @@
     }
   }
 
+  function roleLabels() {
+    return {viewer:tr('Chỉ xem', 'Viewer'), chat:'Chat', operator:tr('Điều hành', 'Operator'), full:tr('Toàn quyền', 'Full access')};
+  }
+
+  async function devices(method = 'GET', change) {
+    if (state.statusInfo?.role !== 'full') return;
+    try {
+      const res = await apiFetch('/api/devices', {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(change)});
+      if (!res.ok) throw Error();
+      const rows = await res.json();
+      const list = $('paired-devices');
+      list.replaceChildren();
+      for (const device of rows) {
+        if (device.current) continue;
+        const line = document.createElement('div');
+        line.className = 'device-row report-filters';
+        const name = device.name + ' · ' + device.id.slice(0, 8);
+        const info = document.createElement('label');
+        info.textContent = name + ' · ' + new Date(device.last_seen * 1000).toLocaleString();
+        const select = document.createElement('select');
+        for (const [value, label] of Object.entries(roleLabels())) select.add(new Option(label, value));
+        select.value = device.role;
+        select.onchange = () => {
+          const role = select.value;
+          select.value = device.role;
+          if (confirm(name + ' → ' + roleLabels()[role] + '?')) devices('PUT', {id:device.id, role});
+        };
+        info.append(select);
+        const revoke = tr('Thu hồi', 'Revoke');
+        line.append(info, makeButton(revoke, 'btn btn-danger btn-sm', () => {
+          if (confirm(revoke + ' · ' + name + '?')) devices('DELETE', {id:device.id});
+        }));
+        list.append(line);
+      }
+      $('device-admin').hidden = !list.childElementCount;
+    } catch {
+      showPageBanner(dom.settingsBanner, tr('Không thể cập nhật thiết bị.', 'Could not refresh paired browsers.'), 'error');
+    }
+  }
+
   async function fetchStatus() {
     try {
       const res = await apiFetch('/api/status');
       if (!res.ok) return;
       const data = await readJsonSafe(res);
       if (data) {
+        if (state.statusInfo && state.statusInfo.role === data.role) return;
         state.statusInfo = data;
+        const role = data.role || 'full';
+        document.body.dataset.access = role;
+        $('settings-form').inert = role !== 'full';
+        const label = roleLabels();
+        if (state.currentPage === 'settings') devices();
+        $('device-role').textContent = [data.device, label[role],
+          ['chat', 'operator'].includes(role) ? tr('Chỉ lập kế hoạch', 'Plan only') : ''].filter(Boolean).join(' · ');
         if (state.selectedKey) buildComposer(false);
         if (!dom.viewNew.hidden) buildComposer(true);
         $('btn-session-terminal').textContent = terminalLabel('open', 'Open terminal');
@@ -608,7 +656,9 @@
     return sessions.filter((s) => {
       if (toolFilter && normTool(s.tool) !== toolFilter) return false;
       const st = normStatus(s.status);
-      if (statusFilter && statusFilter !== 'recent' && st !== statusFilter) return false;
+      if (statusFilter === 'working') {
+        if (st !== 'running' && st !== 'idle') return false;
+      } else if (statusFilter && statusFilter !== 'recent' && st !== statusFilter) return false;
       if (statusFilter === 'recent') {
         const ts = s.last_activity ? new Date(s.last_activity).getTime() : 0;
         const recentWindowMs = 24 * 60 * 60 * 1000;
@@ -751,12 +801,12 @@
     if (!state.selectedKey) return;
     const key = state.selectedKey;
     const match = state.sessions.find((s) => sameKey(sessionKeyOf(s), key));
-    if (!match && !state.selectedSession) {
+    if (!match) {
       apiFetch('/api/sessions?ids=' + encodeURIComponent(sessionRef(key)) + '&limit=1')
         .then(res => res.ok ? res.json() : [])
         .then(rows => {
-          if (!sameKey(key, state.selectedKey) || state.selectedSession || !rows.length) return;
-          state.selectedSession = rows[0];
+          if (!sameKey(key, state.selectedKey)) return;
+          state.selectedSession = rows[0] || null;
           renderSessionHeader();
         }).catch(() => {});
     }
@@ -871,6 +921,22 @@
       dom.sessionMeta.appendChild(accEl);
     }
 
+    if (s?.affinity?.mismatch) {
+      const note = document.createElement('span');
+      note.className = 'meta-pill';
+      note.textContent = affinityText(s);
+      dom.sessionMeta.appendChild(note);
+      if (['full', 'operator'].includes(state.statusInfo?.role)) {
+        for (const option of s.affinity.options || []) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'meta-pill';
+          button.textContent = tr('Chuyển CLI: ', 'Switch CLI: ') + option.label;
+          button.addEventListener('click', () => openSwitchConfirm(key.tool, option));
+          dom.sessionMeta.appendChild(button);
+        }
+      }
+    }
     if (s && s.model) {
       const modelEl = document.createElement('span');
       modelEl.className = 'meta-pill';
@@ -967,7 +1033,9 @@
     for (let i = 0; i < state.transcriptBlocks.length; i += 1) {
       const block = state.transcriptBlocks[i];
       if (!block || !block.type) continue;
-      if (block.type !== 'system') {
+      const isContext = b => (b?.type === 'system' || b?.presentation?.kind === 'context') &&
+        !/^(?:Remote: (?:failed|cancelled|interrupted)|error:|<turn_aborted>)/i.test(b.text?.trim());
+      if (!isContext(block)) {
         frag.appendChild(createBlockElement(block, i));
         continue;
       }
@@ -979,7 +1047,7 @@
       group.open = expanded.has(group.dataset.start);
       group.appendChild(summary);
       let count = 0;
-      while (state.transcriptBlocks[i]?.type === 'system') {
+      while (isContext(state.transcriptBlocks[i])) {
         const event = document.createElement('div');
         event.className = 'block-system';
         event.textContent = state.transcriptBlocks[i++].text || '';
@@ -1060,13 +1128,39 @@
 
   function createBlockElement(block, idx) {
     const type = block.type;
+    if (type === 'system' || block.presentation?.kind === 'context') {
+      const alert = document.createElement('div');
+      alert.className = 'block-system';
+      alert.textContent = block.text.startsWith('<turn_aborted>') ? tr('Đã ngắt lượt', 'Turn interrupted') : block.text;
+      return alert;
+    }
     if (type === 'user') {
       const wrap = document.createElement('div');
-      wrap.className = 'block-user';
+      const view = block.presentation;
+      const task = view?.kind === 'task';
+      wrap.className = task ? 'task-event' : 'block-user';
+      if (task || view?.kind === 'wake') {
+        const label = document.createElement('strong');
+        label.textContent = task
+          ? tr('Tác vụ nền', 'Background task') + ' · ' + view.status
+          : tr('Tin nhắn đến', 'Incoming message');
+        wrap.append(label);
+      }
       const txt = document.createElement('div');
-      txt.className = 'block-user-text';
-      txt.textContent = block.text || '';
-      wrap.appendChild(txt);
+      const message = task ? view.summary : view?.message || block.text || '';
+      txt.className = 'md-body prompt-body';
+      renderMarkdown(txt, message);
+      wrap.append(txt, copyButton(message, tr('Sao chép', 'Copy')));
+      if (view) {
+        const details = document.createElement('details');
+        details.className = 'prompt-details';
+        const label = document.createElement('summary');
+        label.textContent = tr('Dữ liệu gốc', 'Original input');
+        const raw = document.createElement('div');
+        raw.textContent = block.text;
+        details.append(label, raw);
+        wrap.append(details);
+      }
       const t = formatClockTime(block.time);
       if (t) {
         const timeEl = document.createElement('div');
@@ -1082,8 +1176,27 @@
       wrap.className = 'block-assistant';
       const md = document.createElement('div');
       md.className = 'md-body';
-      renderMarkdown(md, block.text || '');
-      wrap.append(md, copyButton(block.text || '', tr('Sao chép phản hồi', 'Copy response')));
+      const response = block.citations?.body ?? block.text ?? '';
+      renderMarkdown(md, response);
+      wrap.append(md, copyButton(response, tr('Sao chép phản hồi', 'Copy response')));
+      if (block.citations) {
+        const details = document.createElement('details');
+        details.className = 'prompt-details';
+        const label = document.createElement('summary');
+        label.textContent = tr('Nguồn bộ nhớ', 'Memory sources') + ' · ' + block.citations.entries.length;
+        details.append(label);
+        for (const {source, note} of block.citations.entries) {
+          const line = document.createElement('div');
+          line.textContent = [source, note].filter(Boolean).join(' — ');
+          details.append(line);
+        }
+        for (const id of block.citations.rollout_ids) {
+          const code = document.createElement('code');
+          code.textContent = id;
+          details.append(code, document.createElement('br'));
+        }
+        wrap.append(details);
+      }
       const t = formatClockTime(block.time);
       if (t) {
         const timeEl = document.createElement('div');
@@ -1423,6 +1536,7 @@
   }
 
   async function refreshLiveTerminals() {
+    if (state.statusInfo?.role && state.statusInfo.role !== 'full') return;
     try {
       const res = await apiFetch('/api/pty');
       if (!res.ok) return;
@@ -1431,8 +1545,8 @@
       $('live-terminal-links').replaceChildren(...terminals.map(({ pty_id, session }) => {
         const link = document.createElement('a');
         link.href = '/terminal#id=' + encodeURIComponent(pty_id);
-        link.textContent = toolLabel(session.tool) + ' · ' + (folderBasename(session.cwd) || session.cwd);
-        link.title = session.cwd;
+        link.textContent = toolLabel(session.tool) + ' · ' + (folderBasename(session.cwd) || pty_id.slice(-8));
+        link.title = session.cwd || '';
         return link;
       }));
     } catch (_err) {
@@ -1695,7 +1809,8 @@
         const permission = row.querySelector('.chat-permission');
         if (permission) permission.disabled = plan.ariaPressed === 'true';
       });
-      plan.ariaPressed = 'false';
+      plan.disabled = Boolean(state.statusInfo.role && state.statusInfo.role !== 'full');
+      plan.ariaPressed = String(plan.disabled);
       plan.title = tr('Chỉ lập kế hoạch', 'Plan only');
       row.append(plan);
     }
@@ -1919,9 +2034,17 @@
     }
   }
 
+  function affinityText(s) {
+    return [tr('CLI hiện tại: ', 'Current CLI: ') + (s.affinity.current || '?'),
+      s.account_label && tr('Trước đây (ước tính): ', 'Previous (estimated): ') + s.account_label,
+      s.affinity.preferred && tr('Ưu tiên dự án: ', 'Project preference: ') + s.affinity.preferred].filter(Boolean).join(' · ');
+  }
+
   async function sendPrompt(text, force) {
     if (!state.selectedKey || !text.trim() || state.authExpired || dom.btnSend.disabled) return;
     const key = state.selectedKey;
+    if (!force && state.selectedSession?.affinity?.mismatch &&
+        !window.confirm(affinityText(state.selectedSession) + '\n' + tr('Tiếp tục với CLI hiện tại?', 'Continue using the current CLI?'))) return;
     const url = sessionBaseUrl(key.tool, key.scopedId) + '/prompt';
     composerError();
     dom.btnSend.disabled = true;
@@ -2102,6 +2225,13 @@
       const url = '/api/folders?path=' + encodeURIComponent(pathQuery || '');
       const res = await apiFetch(url);
       const data = await readJsonSafe(res);
+      if (data?.privacy) {
+        dom.folderStatus.textContent = tr('Chế độ riêng tư · Nhập đường dẫn thủ công', 'Privacy mode · Enter the path manually');
+        dom.folderList.replaceChildren();
+        $('folder-current').textContent = '';
+        renderRecentFolders([]);
+        return;
+      }
       if (!res.ok) {
         dom.folderStatus.textContent = (data && (data.error || data.message)) || tr('Không đọc được thư mục.', 'Cannot read folder.');
         dom.folderList.replaceChildren();
@@ -2305,7 +2435,7 @@
         dom.newRunStatus.textContent = TOOL_LABELS[data.tool] + ' · ' + (RUN_STATE_LABELS[data.state] || data.state);
         const prompt = $('new-run-prompt');
         prompt.hidden = !data.prompt;
-        prompt.textContent = data.prompt || '';
+        renderMarkdown(prompt, data.prompt || '');
         renderMarkdown(dom.newRunOutput, data.output || '');
         dom.newRunOutput.hidden = !data.output;
         if (!ACTIVE_RUN_STATES.has(data.state)) {
@@ -2577,7 +2707,7 @@
       dom.overviewKpi.appendChild(card);
     }
 
-    window.RemoteUI.quotaSummary(providersMap, ov.low_quota_threshold);
+    window.RemoteUI.quotaSummary(providersMap, ov.low_quota_threshold, ov.pools, openSwitchConfirm, ov.inventory);
     renderProviderGroups(dom.overviewProviders, providersMap, { provider: '', q: '' }, dom.overviewBanner);
   }
 
@@ -3008,6 +3138,7 @@
         const switchedLabel = m.profile.label || m.profile.id;
         const switchedTool = providerDisplayName(m.provider);
         closeSwitchConfirm(true);
+        if (state.selectedKey) fetchSessions(true);
         showPageBanner(
           activeBanner,
           tr('Đã chuyển ', 'Switched ') + switchedTool + tr(' sang "', ' to "') + switchedLabel + '".',
@@ -3195,6 +3326,20 @@
       title: tr('Chuyển tài khoản', 'Account switching'),
       fields: [
         {
+          key: 'quota_strategy',
+          type: 'select',
+          label: tr('Chọn tài khoản thay thế', 'Choose an alternative account'),
+          desc: tr('Chính sách riêng của nhóm trên desktop được ưu tiên.', 'Desktop group policies override this default.'),
+          options: [
+            { value: 'balanced', label: tr('Cân bằng', 'Balanced') },
+            { value: 'smart_reset', label: tr('Ưu tiên kỳ đặt lại tuần gần nhất', 'Earliest weekly reset first') },
+            { value: 'pace', label: tr('Nhịp dùng theo tuần', 'Weekly pace') },
+            { value: 'priority', label: tr('Thứ tự ưu tiên', 'Priority order') },
+            { value: 'least_used', label: tr('Ít dùng nhất', 'Least used') },
+            { value: 'round_robin', label: tr('Luân phiên', 'Round robin') },
+          ],
+        },
+        {
           key: 'switch_policy',
           type: 'select',
           label: tr('Chính sách khi có tiến trình đang chạy', 'Running processes'),
@@ -3282,6 +3427,7 @@
 
   async function fetchSettings(silent) {
     if (state.authExpired || state.settingsSaving) return;
+    devices();
     const draft = JSON.stringify(state.settingsDraft);
     try {
       const res = await apiFetch('/api/settings');
@@ -3997,6 +4143,9 @@
     window.RemoteUI.setup(apiFetch, state, fetchStats);
     bindEvents();
     fetchStatus();
+    setInterval(() => {
+      if (!document.hidden && !state.authExpired) fetchStatus();
+    }, 30000);
     applyHashRoute();
     startRefreshLoop();
   }

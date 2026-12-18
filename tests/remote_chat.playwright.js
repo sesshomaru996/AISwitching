@@ -7,6 +7,7 @@ async page => {
   tab.setDefaultTimeout(5000);
   const check = (condition, message) => { if (!condition) throw new Error(message); };
   const errors = [], posts = [];
+  let role = 'full';
   tab.on('pageerror', e => errors.push(e.message));
   const id = '00000000-0000-4000-8000-000000000001';
   const capabilities = {model:true, effort:['low','high'], permissions:['read-only','workspace-write'],
@@ -26,6 +27,12 @@ async page => {
     ].join('\n\n')},
     {type:'system', text:'The following tools are no longer available.'},
     {type:'system', text:'<model_instructions>Fixture metadata</model_instructions>'},
+    {type:'user', text:'# AGENTS.md instructions', presentation:{kind:'context'}},
+    {type:'user', text:'# Files mentioned by the user: files', presentation:{kind:'prompt',message:'**Question**\n\n|a|b|\n|---|---|\n|1|2|'}},
+    {type:'user', text:'<wake/>', presentation:{kind:'wake',message:'Please review'}},
+    {type:'user', text:'<task-notification/>', presentation:{kind:'task',status:'completed',summary:'Tests passed'}},
+    {type:'assistant', text:'Reply <oai-mem-citation>raw</oai-mem-citation>',
+      citations:{body:'Reply', entries:[{source:'notes.md:1',note:'context'}], rollout_ids:['id']}},
     {type:'tools',items:[{name:'Edit',input:'*** Update File: example.js\n-a\n+b',result:'done'}]},
   ]};
   const origin = 'http://127.0.0.1:49099';
@@ -41,7 +48,7 @@ async page => {
     if (path.endsWith('/stream')) return route.fulfill({contentType:'text/event-stream', body:'retry: 30000\n\n'});
     if (path.startsWith('/api/')) {
       const fixtures = {
-        '/api/status':{capabilities:{codex:capabilities, claude:capabilities}},
+        '/api/status':{role, capabilities:{codex:capabilities, claude:capabilities}},
         '/api/sessions':rows, '/api/sessions/codex/fixture/transcript':transcript,
         '/api/pty':[{pty_id:id,session:{tool:'codex',resume_id:'fixture'}}], '/api/folders':{folders:[],recent:[]},
         '/api/runs':{saved:true,runs:run.session_id ? [] : [run]}, ['/api/runs/'+id]:run,
@@ -53,6 +60,7 @@ async page => {
   });
   try {
     await tab.goto(origin + '/#sessions');
+    check(await tab.inputValue('#session-status') === 'working', 'working is default');
     await tab.click('.chat-row .chat-pin');
     await tab.selectOption('#session-order','grouped');
     await tab.click('.project-heading .chat-pin');
@@ -61,10 +69,18 @@ async page => {
     await tab.waitForSelector('#run-approval');
     await tab.click('.tools-summary-btn');
     await tab.click('.tool-item-btn');
-    check(await tab.locator('.code-remove').count() === 1 && await tab.locator('.chat-copy').count() === 4, 'diff and copy');
+    check(await tab.locator('.code-remove').count() === 1 && await tab.locator('.chat-copy').count() === 8, 'diff and copy');
+    const citation = tab.locator('.block-assistant details.prompt-details');
+    check(!await citation.locator('div').isVisible(), 'collapsed memory references');
+    await citation.locator('summary').click();
+    check(await citation.locator('div').innerText() === 'notes.md:1 — context', 'structured memory references');
+    check(await tab.locator('.prompt-body strong').innerText() === 'Question', 'prompt without agent envelope');
+    check(await tab.locator('.prompt-body td').last().innerText() === '2', 'user markdown table');
+    check(await tab.locator('.task-event').innerText().then(v => v.includes('Tests passed')), 'task summary');
+    check(await tab.locator('.prompt-body').nth(1).innerText() === 'Please review', 'wake message');
     check(!await tab.locator('.md-pre b').count(), 'unsafe code HTML');
     check(await tab.locator('#stream-response strong').innerText() === 'Live text', 'Markdown in stream output');
-    const markdown = tab.locator('#transcript-blocks .md-body');
+    const markdown = tab.locator('#transcript-blocks .block-assistant .md-body');
     check(await markdown.locator('strong code').innerText() === 'abc123', 'code inside emphasis');
     check(await markdown.locator('tbody td').first().innerText() === 'QR', 'Markdown table');
     check(await markdown.locator('ol[start="3"] ul input:checked:disabled').count() === 1, 'nested task list');
@@ -164,6 +180,14 @@ async page => {
     await flushed;
     const input = posts.filter(x => x.path.endsWith('/input')).map(x => x.body.data).join('');
     check(input === '\x03\x1bx\x1b[D', 'terminal keyboard controls');
+    role = 'viewer';
+    await tab.goto(origin + '/#session/codex/fixture');
+    await tab.waitForSelector('body[data-access=viewer] .block-assistant');
+    check(!await tab.isVisible('#composer-form') && !await tab.isVisible('#btn-session-terminal'), 'read-only role');
+    role = 'chat';
+    await tab.reload();
+    await tab.waitForSelector('body[data-access=chat] #composer-form');
+    check(!await tab.isVisible('#btn-session-terminal') && await tab.isDisabled('#chat-options .chat-plan'), 'plan-only chat role');
     check(!errors.length, errors.join('\n'));
     return 'Passed: chat, provider controls, 5 widths, active and unlinked run recovery, native session handoff, PTY UI';
   } finally {

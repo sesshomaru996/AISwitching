@@ -39,6 +39,10 @@ The absence of a transcript does not imply an empty conversation. Model informat
 
 ## Sessions workspace and isolated launches
 
+**Working** includes Running and Waiting (the internal `Idle` status), not finished sessions with older alerts. Waiting here means a recently active session, not necessarily an explicit request for user input. Use **All sessions** to see finished sessions. Explicit session links and Statistics selections can open completed work.
+
+Presentation is read-only. A Codex user block such as `# Files mentioned by the user: …` followed by `## My request:` displays the request first; its original text is expandable. Native task notifications show status and summary, and mentions show the triggering message. Setup context and memory citation metadata are collapsed. Search and exports use the underlying redacted text, not the shortened view.
+
 Sessions also reads Codex `archived_sessions` and the CLI homes under `%APPDATA%\AISwitching\instances\<UUID>` with a valid `aiswitching.json` launch marker (`provider` and `profile_id`). The assigned profile describes the launch, not proof of later requests. Scoped sessions are keyed by instance as well as provider and session ID. Global resume and copy-resume are disabled for them. For ordinary sessions, Resume opens a **new terminal using the current CLI login** after confirmation; verify the directory and login first.
 
 Pins, favorites, custom labels, tags and the local archive are stored in `%APPDATA%\AISwitching\session_workspace.json` as local, unencrypted metadata. These actions do not rename, move or delete CLI files. Statistics can still include archived sessions. Historical account labels in Sessions use the switch at session start; Statistics can assign individual events to different accounts. The two views may differ.
