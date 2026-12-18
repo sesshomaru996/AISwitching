@@ -1,10 +1,10 @@
-# AISwitching
+# AI Center
 
 [English](README.md) · [Kiến trúc](docs/ARCHITECTURE.md) · [Lịch sử thay đổi](CHANGELOG.md)
 
-![Biểu tượng AISwitching](assets/icon/aiswitching-128.png)
+![Biểu tượng AI Center](assets/icon/aiswitching-128.png)
 
-AISwitching là ứng dụng Windows giúp bạn lưu và chuyển tài khoản **Codex CLI**, **Claude Code** và **Antigravity (CLI: `agy`)**. Bạn có thể chọn hồ sơ từ cửa sổ hoặc khay hệ thống, kiểm tra quota, xem phiên trên máy và ước tính chi phí sử dụng.
+AI Center là ứng dụng Windows giúp bạn lưu và chuyển tài khoản **Codex CLI**, **Claude Code** và **Antigravity (CLI: `agy`)**. Bạn có thể chọn hồ sơ từ cửa sổ hoặc khay hệ thống, kiểm tra quota, xem phiên trên máy và ước tính chi phí sử dụng.
 
 **Trước khi chuyển, hãy lưu công việc.** Ứng dụng thay đổi thông tin đăng nhập và cấu hình mà CLI sử dụng. Phiên đang chạy có thể vẫn dùng tài khoản cũ. Mỗi hồ sơ không phải là một môi trường làm việc riêng biệt.
 
@@ -25,10 +25,10 @@ git clone https://github.com/sesshomaru996/AISwitching.git
 cd AISwitching
 rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
-.\target\release\aiswitching.exe
+.\target\release\ai-center.exe
 ```
 
-Đặt `aiswitching.exe` ở thư mục cố định trước khi bật chạy cùng Windows. Biểu tượng và bản dịch được nhúng trong ứng dụng. Chạy bằng tài khoản Windows đã đăng nhập các CLI.
+Đặt `ai-center.exe` ở thư mục cố định trước khi bật chạy cùng Windows. Biểu tượng và bản dịch được nhúng trong ứng dụng. Chạy bằng tài khoản Windows đã đăng nhập các CLI.
 
 **Ngôn ngữ:** Mặc định là **English**. Trong **Settings → Language** (Cài đặt → Ngôn ngữ), chọn **English**, **Tiếng Việt** hoặc **Tự động**. Tự động chọn tiếng Việt khi ngôn ngữ vùng của người dùng Windows là tiếng Việt, tiếng Anh trong các trường hợp khác. Lựa chọn được lưu vào `settings.json` và áp dụng ngay cả cho tiêu đề và menu khay. Nội dung nhật ký cũ và đầu ra CLI không bị viết lại.
 
@@ -70,14 +70,18 @@ Bấm **Chuyển** trên hồ sơ hoặc chọn từ khay hệ thống. Khi phá
 - **Quota:** Kiểm tra một hồ sơ hoặc theo phạm vi đã chọn (đang dùng hoặc mọi tài khoản OAuth đủ điều kiện). Kiểm tra tự động mặc định tắt. Chọn chu kỳ cơ sở 5, 15, 30 hoặc 60 phút. Lịch linh hoạt dùng chu kỳ này khi CLI chạy, 5 phút nếu hạn mức thấp, ít nhất 30 phút khi không hoạt động và ít nhất 60 phút cho hồ sơ dự phòng. Ứng dụng kiểm tra lại sau khi đặt lại hạn mức. Tắt lịch linh hoạt để dùng chu kỳ cố định. Lỗi làm chậm lịch của hồ sơ đó; HTTP 429 tạm dừng kiểm tra thủ công lẫn tự động cho cả công cụ ít nhất 30 phút, lâu hơn khi máy chủ yêu cầu. Nếu kiểm tra thất bại, ứng dụng giữ số liệu thành công gần nhất và đánh dấu cũ. Dữ liệu cũng được đánh dấu cũ sau một giờ hoặc khi đến kỳ đặt lại.
   - **Lịch sử:** Chi tiết tài khoản hiển thị tối đa 512 lần đo mỗi hồ sơ trong 30 ngày kiểm tra gần nhất. Để ước tính thời điểm cạn hạn mức cần biết thời điểm đặt lại và có ít nhất ba lần đo trong ít nhất mười phút gần đây cho thấy hạn mức giảm trong cùng kỳ. Đây chỉ là dự báo.
   - **Chuyển hồ sơ:** Mặc định chỉ gợi ý. Hồ sơ thay thế phải có kết quả kiểm tra mới, thành công, còn đủ hạn mức ở mọi kỳ tương ứng. Cần kiểm tra cả hồ sơ dự phòng vì lịch chỉ dành cho tài khoản đang dùng không cập nhật các hồ sơ này. Ngưỡng hạn mức thấp áp dụng cho gợi ý kể cả khi tắt thông báo. Mặc định chỉ xét cùng nhóm. Chế độ thủ công tắt gợi ý. Chế độ hỏi yêu cầu xác nhận. Chế độ tự động thay đổi **đăng nhập CLI trên máy cho phiên mới** khi cả hồ sơ nguồn lẫn đích đã được chọn rõ ràng và xác minh danh tính; không áp dụng cho Antigravity, khi còn phiên đang chạy hoặc không kiểm tra được tiến trình. Chỉ sử dụng tài khoản được phép và tuân thủ điều khoản của nhà cung cấp.
-  - **Antigravity:** Chỉ kiểm tra hồ sơ đang dùng. Lệnh `agy usage --json` chạy ẩn tối đa 20 giây với đăng nhập thật để Antigravity có thể tự làm mới. AISwitching đọc lại kho unified/legacy và chỉ lưu thay đổi khi xác minh được hồ sơ khớp.
-  - **Claude Code:** Trong Cài đặt → Quota, `official_then_app` (mặc định) ưu tiên thông tin do Claude Code làm mới. Lệnh `auth status` chỉ xem trạng thái. Khi không có lệnh làm mới chính thức và token OAuth đang dùng đã hết hạn hoặc còn dưới hai phút, AISwitching có thể làm mới khi kiểm tra quota thủ công hoặc theo lịch. Hồ sơ không đang dùng và hồ sơ endpoint/API key không được tự làm mới. Chọn `official_only` để tắt bước ứng dụng tự làm mới, hoặc `off` để chỉ dùng bản đã lưu. Lựa chọn đã lưu được giữ nguyên.
+  - **Antigravity:** Chỉ kiểm tra hồ sơ đang dùng. Lệnh `agy usage --json` chạy ẩn tối đa 20 giây với đăng nhập thật để Antigravity có thể tự làm mới. AI Center đọc lại kho unified/legacy và chỉ lưu thay đổi khi xác minh được hồ sơ khớp.
+  - **Claude Code:** Trong Cài đặt → Quota, `official_then_app` (mặc định) ưu tiên thông tin do Claude Code làm mới. Lệnh `auth status` chỉ xem trạng thái. Khi không có lệnh làm mới chính thức và token OAuth đang dùng đã hết hạn hoặc còn dưới hai phút, AI Center có thể làm mới khi kiểm tra quota thủ công hoặc theo lịch. Hồ sơ không đang dùng và hồ sơ endpoint/API key không được tự làm mới. Chọn `official_only` để tắt bước ứng dụng tự làm mới, hoặc `off` để chỉ dùng bản đã lưu. Lựa chọn đã lưu được giữ nguyên.
   - App sao lưu thông tin đăng nhập và dữ liệu tài khoản bằng DPAPI. Bấm **Mở thư mục backup** trong Cài đặt để tìm bản sao. Claude Code không dùng chung khóa với ứng dụng nên việc làm mới đồng thời hoặc ghi file thất bại vẫn có thể khiến bạn phải đăng nhập lại. Nếu làm mới thất bại, hãy mở Claude Code một lần và đăng nhập lại nếu được yêu cầu trước khi kiểm tra quota.
 - **Khay hệ thống:** Mặc định đóng cửa sổ chỉ thu ứng dụng xuống khay. Nhấp phải biểu tượng để xem quota, chuyển hồ sơ hoặc thoát. Điều chỉnh khởi động, hành vi khi đóng và thông báo trong Cài đặt.
 - **Phiên:** Lọc theo công cụ, trạng thái hoặc từ khóa. Chọn phiên để xem dòng thời gian, mở thư mục dự án, sao chép lệnh tiếp tục nếu hỗ trợ hoặc xuất Markdown. Trạng thái chỉ là suy đoán. Log lớn có thể chỉ hiện phần gần nhất; Antigravity thiếu bản ghi hội thoại có thể chỉ hiện thông tin tóm tắt. Xem [định dạng phiên](docs/SESSION_FORMATS.md).
   - **Dòng thời gian:** Mở nhóm thao tác trong hội thoại để xem đầu vào, kết quả và dữ liệu chi tiết. Chọn thẻ Dòng thời gian trên Desktop hoặc nút biểu đồ trên Remote để tìm kiếm trong lịch sử đã tải, lọc lỗi và chọn từng thanh. Chế độ thứ tự xếp đều các bước, chế độ thời lượng thu gọn khoảng chờ, còn thời gian thực giữ nguyên khoảng chờ. Ứng dụng không tự ước tính mốc giờ bị thiếu. Bật theo dõi trực tiếp để trở về hoạt động mới nhất.
   - **Giám sát:** Danh sách phiên phân biệt công cụ đang chạy và công cụ gần nhất. Mở menu tác nhân để chuyển sang phiên Codex con có liên kết trong cùng instance. Chế độ riêng tư ẩn phần xem trước và liên kết này, nhưng không ẩn nội dung hội thoại trên Remote.
 - **Thống kê:** Lọc theo công cụ, hồ sơ, mô hình, dự án và ngày địa phương, tính cả hai đầu. Tuần bắt đầu thứ Hai. Bấm Làm mới để đọc thêm log. Tệp CSV/JSON trong `%APPDATA%\AISwitching\stats-*` chứa tên hồ sơ và đường dẫn dự án, không chứa hội thoại. Trong **Cài đặt → Giá API**, bấm **Cập nhật giá API** để tải bảng giá LiteLLM hoặc bật tự cập nhật mỗi 24 giờ. Chọn một dòng từ bảng để sửa giá riêng cho đúng model đó; xóa dòng sửa để dùng lại giá tự động. Với giá tự nhập (USD/triệu token), tiền tố khớp dài nhất được ưu tiên. Thiếu giá thì CSV để trống chi phí, JSON ghi `null`. Ước tính này **không phải** hóa đơn thuê bao hay quota máy chủ.
+
+## Truy cập từ xa
+
+**Dừng máy chủ** tắt truy cập web cho đến khi bạn bật lại, hủy tác vụ từ xa đang chạy hoặc chờ và đóng các terminal web. Tác vụ trên Desktop và CLI mở độc lập vẫn chạy.
 
 ## Bảo mật và quyền riêng tư
 
@@ -91,13 +95,13 @@ Chỉ hỗ trợ Windows và các định dạng lưu trữ CLI được mô t�
 
 ## Chẩn đoán chỉ đọc
 
-Trong PowerShell, chạy `.\aiswitching.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và Antigravity, trạng thái/kích thước mục Credential Manager của Antigravity, kho nguồn được chọn, trạng thái phân tích và email đã che (`a***@domain.com`). Chế độ này tuyệt đối không in token, không gọi mạng và không thay đổi đăng nhập.
+Trong PowerShell, chạy `.\ai-center.exe --diagnose | Out-Host` để đợi bản báo cáo. Chương trình thoát với mã 0, không mở giao diện. Báo cáo liệt kê tên, kích thước và thời điểm sửa đổi (UTC) của các tệp Codex, Claude và Antigravity, trạng thái/kích thước mục Credential Manager của Antigravity, kho nguồn được chọn, trạng thái phân tích và email đã che (`a***@domain.com`). Chế độ này tuyệt đối không in token, không gọi mạng và không thay đổi đăng nhập.
 
 Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác nhận tài khoản đang dùng. Tệp token cục bộ chỉ được dùng dự phòng khi cả hai kho Credential Manager đều không có và có thể thuộc tài khoản trước.
 
 ## Câu hỏi thường gặp và xử lý lỗi
 
-**Vì sao vẫn là tài khoản cũ?** Khởi động lại CLI, kiểm tra thư mục cấu hình, biến môi trường và chế độ lưu tệp của Codex. Nếu không tìm thấy CLI, kiểm tra `PATH`, thoát hẳn AISwitching từ khay rồi mở lại.
+**Vì sao vẫn là tài khoản cũ?** Khởi động lại CLI, kiểm tra thư mục cấu hình, biến môi trường và chế độ lưu tệp của Codex. Nếu không tìm thấy CLI, kiểm tra `PATH`, thoát hẳn AI Center từ khay rồi mở lại.
 
 **Vì sao không có quota?** Hồ sơ endpoint không có quota OAuth. Đăng nhập lại qua CLI chính thức nếu tài khoản hết hạn và cập nhật hồ sơ đã lưu. Lịch kiểm tra tạm dừng khi hết hạn cho tới khi hồ sơ thay đổi. Có thể kiểm tra thủ công sau khi đăng nhập lại, nhưng vẫn phải chờ nếu máy chủ giới hạn tần suất.
 

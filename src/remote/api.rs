@@ -35,6 +35,7 @@ impl RemoteServer {
         let pairing = Arc::new(Mutex::new(None));
         let devices = Arc::new(Mutex::new(control.device_store().map_err(|e| e.to_string())?));
         let terminal_link = Arc::new(Mutex::new(None));
+        let control = control.for_remote();
         let mut threads = Vec::new();
         for _ in 0..4 {
             let (server, stop, control, failures, token) = (server.clone(), stop.clone(), control.clone(), failures.clone(), token.clone());
@@ -44,6 +45,7 @@ impl RemoteServer {
             threads.push(thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(200)) {
+                        if stop.load(Ordering::Relaxed) { break; }
                         handle(request, &token, &control, &failures, stop.clone(), &link, &pairing, &devices);
                     }
                 }

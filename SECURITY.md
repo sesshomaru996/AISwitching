@@ -8,7 +8,7 @@ Include the affected revision, Windows and CLI versions, expected security bound
 
 ## Threat model
 
-AISwitching assumes a trusted Windows account, trusted CLI executables and trustworthy endpoints. It helps protect stored login snapshots from casual disclosure and limits accidental overwrites. It is **not** a sandbox, a password manager for hostile machines or a guarantee of account isolation.
+AI Center assumes a trusted Windows account, trusted CLI executables and trustworthy endpoints. It helps protect stored login snapshots from casual disclosure and limits accidental overwrites. It is **not** a sandbox, a password manager for hostile machines or a guarantee of account isolation.
 
 - Privacy mode is a display aid, not an access control. Project mappings, session notes and usage history are local metadata. A separate CLI home is not a sandbox: its login files may be plaintext while the CLI runs. Use trusted projects only. Normal terminal exit removes the managed login/config files, not CLI-created backups or transcripts. A crash can leave sensitive files under %APPDATA%\AISwitching\instances. Avoid sharing the data directory.
 - Windows user-scoped DPAPI protects snapshots and transaction backups. Code running as that user may also decrypt them. An administrator, malware or a compromised CLI can access live data. File-mode credentials, endpoint configuration and temporary login files may contain plaintext secrets.

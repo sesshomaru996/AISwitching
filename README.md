@@ -1,12 +1,12 @@
-# AISwitching
+# AI Center
 
 [Tiếng Việt](README.vi.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
-![AISwitching icon](assets/icon/aiswitching-128.png)
+![AI Center icon](assets/icon/aiswitching-128.png)
 
-AISwitching is a native Windows desktop app for switching between your **Codex CLI**, **Claude Code** and **Antigravity (CLI: `agy`)** accounts. Save a working login as a profile, then activate it from the window or system tray. You can also check quota, inspect local sessions and estimate usage costs.
+AI Center is a native Windows desktop app for switching between your **Codex CLI**, **Claude Code** and **Antigravity (CLI: `agy`)** accounts. Save a working login as a profile, then activate it from the window or system tray. You can also check quota, inspect local sessions and estimate usage costs.
 
-**Before switching:** save your work. AISwitching changes the credentials and configuration used by the CLI, not just a label in the app. Processes already running may keep the previous login. Profiles are not isolated workspaces.
+**Before switching:** save your work. AI Center changes the credentials and configuration used by the CLI, not just a label in the app. Processes already running may keep the previous login. Profiles are not isolated workspaces.
 
 ```mermaid
 flowchart LR
@@ -18,23 +18,23 @@ flowchart LR
 
 ## Install on Windows
 
-Use Windows 10/11 x64. Install the official CLIs you want to manage and make them available on `PATH`. AISwitching does not install them. To build from source, install Git and [Rust via rustup](https://rustup.rs/), then run in PowerShell:
+Use Windows 10/11 x64. Install the official CLIs you want to manage and make them available on `PATH`. AI Center does not install them. To build from source, install Git and [Rust via rustup](https://rustup.rs/), then run in PowerShell:
 
 ```powershell
 git clone https://github.com/sesshomaru996/AISwitching.git
 cd AISwitching
 rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
-.\target\release\aiswitching.exe
+.\target\release\ai-center.exe
 ```
 
-Copy `aiswitching.exe` to a stable location before enabling startup with Windows. Icons and translations are embedded. Run it as the Windows user who owns the CLI logins.
+Copy `ai-center.exe` to a stable location before enabling startup with Windows. Icons and translations are embedded. Run it as the Windows user who owns the CLI logins.
 
 **Language:** The default is **English**. Under **Settings → Language**, choose **English**, **Tiếng Việt** or **Auto (Windows language)**. Auto selects Vietnamese for a Vietnamese Windows user locale and English otherwise. Changes take effect immediately, including the title and tray menu. The choice is saved in `settings.json`. Existing log entries and CLI output are not rewritten.
 
 ## Account and endpoint checks
 
-- **Antigravity**: quota checks prefer the plan reported by the CLI. If usage omits the plan, AISwitching reads the matched active CLI’s Antigravity tier from an empty ACP session without sending a prompt. The result is cached in memory for up to one hour. Cloud Code eligibility is not a Google AI subscription. Neither remaining quota nor eligible plans establish a subscription.
+- **Antigravity**: quota checks prefer the plan reported by the CLI. If usage omits the plan, AI Center reads the matched active CLI’s Antigravity tier from an empty ACP session without sending a prompt. The result is cached in memory for up to one hour. Cloud Code eligibility is not a Google AI subscription. Neither remaining quota nor eligible plans establish a subscription.
 - **Codex / Claude → Check endpoint**: available in the endpoint form and on saved profiles outside privacy mode. Use only trusted URLs (HTTPS or loopback HTTP). The app sends the key to that URL to list models and compares with an anonymous request. No redirects or inference. A + indicates a partial list. Click a model to fill the form or change a saved profile. In-use profiles also update the local CLI settings. Use the copy button for the ID only. Overview checks the active endpoint’s model list without a key every five minutes while visible outside privacy mode. HTTP 401 indicates a responding server, not an invalid saved key.
 
 **Provider health** under Overview compares the latest quota result, last good reading, retry time, and separate anonymous and keyed catalog checks. The last 12 latency samples for each check type stay in memory. Only an explicit keyed check can verify catalog credentials. Remote shows the latest results, not keys. Settings → MCP · Skills · Instructions lists user-level definitions, duplicate names and missing skill files without launching servers; Remote only shows counts. Project and plugin-specific definitions are not scanned.
@@ -73,8 +73,8 @@ Select **Switch** on a profile or use the tray menu. If activity is detected, ca
   - **Switching:** Smart suggestion is the default. A profile must have a fresh successful check and enough capacity in every comparable window. Check alternatives too: active-only scheduling does not refresh standby profiles. The low-quota threshold controls suggestions independently of notifications. Same-group matching is enabled by default. Manual mode suppresses suggestions. Ask mode requests confirmation. Automatic mode changes the **local CLI login for future sessions** only for explicitly selected source and target profiles with verified identities; it skips Antigravity, busy sessions and failed process checks. Use only your authorized accounts under the provider's terms.
   - **OAuth pool:** Expand a provider’s selection preview in desktop or Remote Overview to see account eligibility, forecast risk when available, plan/window averages, upcoming resets in desktop time, and recent decisions since startup. Previewing does not switch accounts. Averages are percentages for comparable accounts, not combined capacity.
   - **Selection:** Balanced (default) ranks by the lowest remaining window, breaking ties by average. Smart reset prefers the earliest weekly reset, or the next enabled reset on profiles without a weekly window. Pace ranks by weekly percentage remaining per hour until reset. Missing timing data falls back to Balanced among unscored accounts. Priority uses the smallest rank first, Least used the highest average remaining, and Round robin the next eligible saved profile. Change the default strategy in desktop or Remote Settings. On desktop, groups can override strategy, mode and threshold or mute low-quota notifications. Manual-only accounts stay out of routing; automatic switching still requires explicit desktop opt-in for both accounts.
-  - **Antigravity:** Only the active login is checked. Hidden `agy usage --json` (20 s timeout) uses the real login so Antigravity can renew it. AISwitching re-reads the unified/legacy store and saves changed credentials only for a verified match.
-  - **Claude Code:** In Settings → Quota, `official_then_app` (default) uses credentials renewed by Claude Code first. The documented `auth status` only reports status. When no official refresh command is available and the active OAuth token is expired or has less than two minutes left, AISwitching can renew it during a manual or scheduled quota check. Inactive profiles and endpoint/API-key profiles are never renewed. Choose `official_only` to disable app renewal, or `off` to use only the saved snapshot. Explicitly saved settings are preserved.
+  - **Antigravity:** Only the active login is checked. Hidden `agy usage --json` (20 s timeout) uses the real login so Antigravity can renew it. AI Center re-reads the unified/legacy store and saves changed credentials only for a verified match.
+  - **Claude Code:** In Settings → Quota, `official_then_app` (default) uses credentials renewed by Claude Code first. The documented `auth status` only reports status. When no official refresh command is available and the active OAuth token is expired or has less than two minutes left, AI Center can renew it during a manual or scheduled quota check. Inactive profiles and endpoint/API-key profiles are never renewed. Choose `official_only` to disable app renewal, or `off` to use only the saved snapshot. Explicitly saved settings are preserved.
   - Renewal backs up the credentials and account metadata with DPAPI. Use **Open backup folder** in Settings to find the backup. Claude Code does not share the app's lock, so concurrent renewal or a failed write can still require signing in again. If renewal fails, open Claude Code once; if prompted, sign in again before checking quota.
 - **Tray:** Closing the window normally leaves the app running. Right-click the icon to inspect quota, switch profiles or exit. Configure startup, close behavior and notifications in Settings.
 - **Sessions:** **Working** opens by default and includes Running and Waiting. Use **All sessions** to include finished sessions. Filter by tool, status or text, inspect the timeline, open a project, copy a supported resume command or export Markdown. Status is inferred, not proof of activity. Large logs may show only recent events; Antigravity without a transcript may show only metadata. See [session formats](docs/SESSION_FORMATS.md).
@@ -93,6 +93,8 @@ For ordinary sessions the composer and Resume dialog compare the observed CLI lo
 Continuing a thread passes its session ID and the new prompt to the native adapter, not the rendered transcript. Explicit files are additional inputs. Provider context limits, compaction, agent instructions, permissions, model choices and availability of the original session can change the result. A new chat starts a different session.
 
 ## Remote access
+
+**Stop server** disables web access until you enable it again, cancels queued and running remote tasks and closes web terminals. Desktop tasks and independently launched CLIs keep running.
 
 Enable **Remote access** on the desktop. The default IPv4 listener is **0.0.0.0:8787**. Use the displayed **LAN** or **Tailscale** address, not 0.0.0.0. After Tailscale connects, the desktop refreshes its address list within about 30 seconds. Windows Firewall must allow the running executable on that network profile and Tailnet policy must permit TCP to the configured port. For local-only access bind to 127.0.0.1.
 
@@ -121,13 +123,13 @@ Windows only. Only the supported CLI storage formats are managed. Updates to a C
 
 ## Read-only diagnostics
 
-In PowerShell, run `.\aiswitching.exe --diagnose | Out-Host` to wait for the report from the GUI executable. It exits with code 0 without opening the app. The report lists file names, sizes and UTC modification times for Codex, Claude and Antigravity, Antigravity Credential Manager entry presence/sizes, the selected source store, parse status, and redacted emails (`a***@domain.com`). It never prints tokens, contacts remote services, or modifies sign-ins.
+In PowerShell, run `.\ai-center.exe --diagnose | Out-Host` to wait for the report from the GUI executable. It exits with code 0 without opening the app. The report lists file names, sizes and UTC modification times for Codex, Claude and Antigravity, Antigravity Credential Manager entry presence/sizes, the selected source store, parse status, and redacted emails (`a***@domain.com`). It never prints tokens, contacts remote services, or modifies sign-ins.
 
 An empty `antigravity-unified-session` file is a marker, not proof of an active account. Local fallback token files are only used when neither Credential Manager entry is present and may belong to a previous account.
 
 ## FAQ and troubleshooting
 
-**Why is the old account still active?** Restart the CLI, check its configuration directory and environment overrides, and verify Codex uses file storage. If the app cannot find a CLI, check `PATH` and restart AISwitching from the tray.
+**Why is the old account still active?** Restart the CLI, check its configuration directory and environment overrides, and verify Codex uses file storage. If the app cannot find a CLI, check `PATH` and restart AI Center from the tray.
 
 **Why is quota missing?** Endpoint profiles do not provide OAuth quota. Reauthenticate expired accounts through the official CLI and refresh the saved profile. Scheduled checks pause on expiry until the profile changes. You can retry manually after signing in. A provider cooldown applies even to manual checks.
 

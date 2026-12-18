@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "AISwitching Remote",
-  "short_name": "AISwitching",
+  "name": "AI Center Remote",
+  "short_name": "AI Center",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -60,10 +60,10 @@ fn version_info() -> Vec<u8> {
     let fixed: Vec<_> = [0xfeef04bd, 0x10000, hi, lo, hi, lo, 0x3f, 0, 0x40004, 1, 0, 0, 0]
         .into_iter().flat_map(u32::to_le_bytes).collect();
     let strings = [
-        ("ProductName", "AISwitching"),
-        ("FileDescription", "AISwitching — CLI account manager"),
-        ("CompanyName", "AISwitching"),
-        ("LegalCopyright", "AISwitching"),
+        ("ProductName", "AI Center"),
+        ("FileDescription", "AI Center — CLI account manager"),
+        ("CompanyName", "AI Center"),
+        ("LegalCopyright", "AI Center"),
         ("FileVersion", env!("CARGO_PKG_VERSION")),
         ("ProductVersion", env!("CARGO_PKG_VERSION")),
     ].map(|(k, v)| block(k, true, &wide(v), &[]));

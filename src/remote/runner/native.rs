@@ -616,7 +616,7 @@ mod tests {
                 usage: None,
             },
             buffer: VecDeque::new(),
-            cancel: false,
+            remote: false, cancel: false,
             started: Instant::now(),
             requests: VecDeque::new(),
             outbox: VecDeque::new(),

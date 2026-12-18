@@ -8,7 +8,7 @@ For vulnerabilities, follow SECURITY.md instead. Never attach real credentials, 
 
 ## Environment
 
-- AISwitching revision:
+- AI Center revision:
 - Windows and CLI versions:
 - Tool, profile type and UI language:
 

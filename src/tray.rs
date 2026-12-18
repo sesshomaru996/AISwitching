@@ -107,7 +107,7 @@ pub fn build_tray_model(
     active: &HashMap<ProviderId, Uuid>,
     quotas: &QuotaCache,
 ) -> TrayModel {
-    let mut tooltip = String::from("AISwitching");
+    let mut tooltip = String::from("AI Center");
     let mut tools = Vec::new();
     for pid in ALL_PROVIDERS {
         let profiles: Vec<_> = profiles
@@ -163,7 +163,7 @@ impl TrayModel {
     // Evaluate age at popup time, even if the main window has been hidden for hours.
     fn dashboard(&self) -> Vec<MenuItem> {
         let mut rows = vec![MenuItem::plain(
-            &format!("AISwitching · {}: {}", crate::i18n::t("desk.running"), self.running),
+            &format!("AI Center · {}: {}", crate::i18n::t("desk.running"), self.running),
             Some(TrayAction::OpenWindow),
         )];
         if self.attention > 0 {
@@ -191,7 +191,7 @@ impl TrayModel {
     }
 
     fn menu(&self, now: DateTime<Utc>) -> Vec<MenuItem> {
-        let mut rows = vec![MenuItem::plain("AISwitching", None)];
+        let mut rows = vec![MenuItem::plain("AI Center", None)];
         for tool in &self.tools {
             let pid = tool.pid;
             let name = tool

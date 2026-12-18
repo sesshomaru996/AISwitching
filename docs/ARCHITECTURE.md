@@ -1,6 +1,6 @@
 # Architecture
 
-AISwitching is a per-user Windows application, not an authentication proxy. The official tools still perform login and consume the live credentials. The application keeps named snapshots and changes the tool's local state on request.
+AI Center is a per-user Windows application, not an authentication proxy. The official tools still perform login and consume the live credentials. The application keeps named snapshots and changes the tool's local state on request.
 
 ## Components and data flow
 

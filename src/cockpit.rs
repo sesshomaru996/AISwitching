@@ -174,7 +174,7 @@ impl App {
                     ui.add_space(4.);
                     ui.horizontal(|ui| {
                         ui.image((self.logo.id(), egui::vec2(28., 28.)));
-                        ui.heading("AISwitching");
+                        ui.heading("AI Center");
                     });
                     ui.add_space(8.);
                     if nav_button(ui, '\u{E721}', t("desk.search_action"), "Ctrl+K", self.desk.palette) {

@@ -155,6 +155,7 @@ pub struct Run {
     pub usage: Option<Value>,
 }
 struct Entry {
+    remote: bool,
     run: Run, buffer: VecDeque<u8>, cancel: bool, started: Instant,
     requests: VecDeque<approvals::Request>, outbox: VecDeque<Value>, turn: Option<String>,
 }
@@ -185,12 +186,12 @@ fn external_session(session: &sessions::SessionSummary) -> bool {
 
 /// Shared process manager. Construct one instance and share it between callers.
 #[derive(Clone)]
-pub struct SessionControl { pub(super) registry: Arc<super::registry::Registry>, pub desktop: Arc<super::desktop::Bridge>, state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths, pub sessions: Arc<RwLock<Arc<Vec<sessions::SessionSummary>>>>, pub settings: Arc<RwLock<RemoteSettings>>, pub status: Arc<RwLock<serde_json::Value>>, pub clients: Arc<AtomicUsize>, pub last_request: Arc<AtomicU64> }
+pub struct SessionControl { remote: bool, pub(super) registry: Arc<super::registry::Registry>, pub desktop: Arc<super::desktop::Bridge>, state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths, pub sessions: Arc<RwLock<Arc<Vec<sessions::SessionSummary>>>>, pub settings: Arc<RwLock<RemoteSettings>>, pub status: Arc<RwLock<serde_json::Value>>, pub clients: Arc<AtomicUsize>, pub last_request: Arc<AtomicU64> }
 impl SessionControl {
     pub(super) fn device_store(&self) -> anyhow::Result<super::devices::Devices> {
         super::devices::Devices::load(&self.paths.vault_root)
     }
-    pub fn new(paths: sessions::SessionScanPaths) -> Self { Self { registry: Arc::new(super::registry::Registry::new(&paths.vault_root)), desktop: Default::default(), state: Arc::new(Mutex::new(State::default())), paths, sessions: Default::default(), settings: Default::default(), status: Default::default(), clients: Default::default(), last_request: Default::default() } }
+    pub fn new(paths: sessions::SessionScanPaths) -> Self { Self { remote: false, registry: Arc::new(super::registry::Registry::new(&paths.vault_root)), desktop: Default::default(), state: Arc::new(Mutex::new(State::default())), paths, sessions: Default::default(), settings: Default::default(), status: Default::default(), clients: Default::default(), last_request: Default::default() } }
     pub fn submit(&self, session: &sessions::SessionSummary, text: &str, force: bool, settings: &RemoteSettings) -> Result<Uuid, String> {
         self.submit_with_options(session, text, force, settings, &Value::Null)
     }
@@ -292,7 +293,7 @@ impl SessionControl {
         };
         self.registry.begin(&run, &pending.invocation.text);
         state.entries.insert(id, Entry {
-            run, buffer: VecDeque::new(), cancel: false, started: Instant::now(),
+            remote: self.remote, run, buffer: VecDeque::new(), cancel: false, started: Instant::now(),
             requests: VecDeque::new(), outbox: VecDeque::new(), turn: None,
         });
         state.pending.push_back(pending);
@@ -312,6 +313,30 @@ impl SessionControl {
             thread::spawn(move || { control.execute(pending); });
         }
     }
+    pub(super) fn for_remote(&self) -> Self {
+        Self { remote: true, ..self.clone() }
+    }
+
+    // Called after the HTTP workers exit, so no new remote work can enter the queue.
+    pub fn stop_remote_work(&self) {
+        self.desktop.commands.lock().unwrap().clear();
+        let mut state = self.state.lock().unwrap();
+        for terminal in state.terminals.drain(..) { terminal.kill(); }
+        let State { entries, pending, .. } = &mut *state;
+        pending.retain(|p| !entries[&p.id].remote);
+        for entry in entries.values_mut().filter(|e| e.remote) {
+            match entry.run.status {
+                RunStatus::Running => entry.cancel = true,
+                RunStatus::Queued => {
+                    entry.run.status = RunStatus::Cancelled;
+                    self.registry.record(&entry.run);
+                }
+                _ => {}
+            }
+        }
+        self.schedule(&mut state);
+    }
+
     pub fn cancel(&self, id: Uuid) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(entry) = state.entries.get_mut(&id) else { return false };
@@ -391,6 +416,19 @@ mod process_tests {
     pub(super) fn wait(control: &SessionControl, id: Uuid) -> Run {
         let start = Instant::now();
         loop { let run = control.get_run(id).unwrap(); if !matches!(run.status, RunStatus::Running | RunStatus::Queued) { return run; } assert!(start.elapsed() < Duration::from_secs(15)); thread::sleep(Duration::from_millis(25)); }
+    }
+    #[test]
+    fn stopping_remote_cancels_only_web_work() {
+        let root = crate::fsutil::TestDir::new();
+        let desktop = control(&root.0);
+        let web = desktop.for_remote();
+        let running = fake(&web, "same", "ping -n 9 127.0.0.1 >nul").unwrap();
+        let queued = fake(&web, "same", "echo remote").unwrap();
+        let local = fake(&desktop, "same", "echo local").unwrap();
+        desktop.stop_remote_work();
+        assert_eq!(wait(&desktop, queued).status, RunStatus::Cancelled);
+        assert_eq!(wait(&desktop, running).status, RunStatus::Cancelled);
+        assert_eq!(wait(&desktop, local).status, RunStatus::Completed);
     }
     #[test]
     fn queue_limit_fifo_and_cancel() {

@@ -149,7 +149,7 @@
       toast(title, hash);
       // Keep private chat titles out of the OS notification center.
       if (alerts.value === 'system' && !document.hasFocus() && supported && Notification.permission === 'granted') {
-        navigator.serviceWorker.ready.then(reg => reg.showNotification('AISwitching', {
+        navigator.serviceWorker.ready.then(reg => reg.showNotification('AI Center', {
           body: title, tag: hash, data: {hash}, icon: '/icon.svg',
         })).catch(() => { alerts.value = 'tab'; });
       }

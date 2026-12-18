@@ -144,7 +144,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "AISwitching",
+        "AI Center",
         options,
         Box::new(move |cc| {
             let app = App::new(cc, paths, initial_size, settings);
@@ -1366,6 +1366,9 @@ impl App {
         let restart = self.remote_applied.as_ref().is_none_or(|old| old.enabled != remote.enabled || old.bind != remote.bind || old.port != remote.port || old.token != remote.token);
         if !restart { return; }
         self.remote_server = None;
+        if !remote.enabled {
+            self.session_control.stop_remote_work();
+        }
         self.remote_error = None;
         if remote.enabled {
             match remote::api::RemoteServer::start(&format!("{}:{}", remote.bind, remote.port), remote.token.clone(), self.session_control.clone()) {
@@ -1389,6 +1392,10 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("remote.title"));
             ui_theme::status_pill(ui, status_tone, status_text);
+            if self.remote_server.is_some() && ui.add(ui_theme::danger_button(ui, t("remote.stop")))
+                .on_hover_text(t("remote.stop_hint")).clicked() {
+                settings.remote.enabled = false;
+            }
         });
         ui.add_space(6.0);
 
@@ -2439,7 +2446,7 @@ impl App {
                                 ui.add(
                                     egui::TextEdit::singleline(path)
                                         .desired_width(310.0)
-                                        .hint_text(r"C:\...\aiswitching-vault.aiswitch"),
+                                        .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
                                 if ui.button(t("ui.choose_file")).clicked() {
                                     if let Some(p) = vault_crypto::pick_export_file_path(owner_hwnd) {
@@ -2498,7 +2505,7 @@ impl App {
                                 ui.add(
                                     egui::TextEdit::singleline(path)
                                         .desired_width(310.0)
-                                        .hint_text(r"C:\...\aiswitching-vault.aiswitch"),
+                                        .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
                                 if ui.button(t("ui.choose_file")).clicked() {
                                     if let Some(p) = vault_crypto::pick_import_file_path(owner_hwnd) {
@@ -2773,7 +2780,7 @@ fn run_controller(
                 }
                 TrayAction::Quit => {
                     if !core.lock().unwrap().terminals.is_empty(){
-                        show_tray_balloon(&tray,"AISwitching",t("desk.close_instances"),true);
+                        show_tray_balloon(&tray,"AI Center",t("desk.close_instances"),true);
                         continue;
                     }
                     allow_exit.store(true, Ordering::SeqCst);
@@ -2810,7 +2817,7 @@ fn run_controller(
                     } else {
                         show_tray_balloon(
                             &tray,
-                            "AISwitching",
+                            "AI Center",
                             &tr!("main.no_active", tool=pid.display_name()),
                             false,
                         );
@@ -3025,7 +3032,7 @@ fn suggested_profile_name(provider: &dyn Provider, snapshot: &Snapshot) -> Strin
 
 fn format_switch_notification(provider: ProviderId, profile_name: &str) -> (String, String) {
     (
-        "AISwitching".to_owned(),
+        "AI Center".to_owned(),
         tr!("main.balloon", tool=provider.display_name(), name=profile_name),
     )
 }
@@ -3199,7 +3206,7 @@ mod endpoint_form_tests {
     #[test]
     fn switch_notification_formats_message_without_secrets() {
         let (title, body) = format_switch_notification(ProviderId::Codex, "work@example.com");
-        assert_eq!(title, "AISwitching");
+        assert_eq!(title, "AI Center");
         assert!(body.contains("Codex"));
         assert!(body.contains("work@example.com"));
     }

@@ -5,9 +5,13 @@ edition = "2024"
 description = "Windows desktop profile switcher and session monitor for Codex, Claude Code, and agy"
 repository = "https://github.com/sesshomaru996/AISwitching"
 readme = "README.md"
-authors = ["AISwitching contributors"]
+authors = ["AI Center contributors"]
 keywords = ["windows", "codex", "claude", "agy", "profiles"]
 categories = ["gui", "development-tools"]
+
+[[bin]]
+name = "ai-center"
+path = "src/main.rs"
 
 [dependencies]
 aes-gcm = "0.10"

@@ -292,7 +292,7 @@ fn open_file_dialog(owner_hwnd: isize, save: bool) -> Option<PathBuf> {
 
     let mut file_buf = vec![0u16; 1024];
     if save {
-        let default_name: Vec<u16> = "aiswitching-vault.aiswitch".encode_utf16().collect();
+        let default_name: Vec<u16> = "ai-center-vault.aiswitch".encode_utf16().collect();
         let copy_len = default_name.len().min(file_buf.len() - 1);
         file_buf[..copy_len].copy_from_slice(&default_name[..copy_len]);
     }

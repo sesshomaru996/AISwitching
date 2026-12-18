@@ -329,7 +329,7 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
                     })
                     .collect();
             }
-            assert!(texts.iter().any(|s| s == "AISwitching"));
+            assert!(texts.iter().any(|s| s == "AI Center"));
             assert!(!texts.iter().any(|s| s.contains("claude.exe")));
             if page == ActivePage::Overview {
                 assert!(texts.iter().any(|s| s == "PRO"));
@@ -431,6 +431,43 @@ fn discovery_matches_active_agy_credential_across_legacy_and_unified_stores() {
         core.observe(pid, Some(&unverified));
         assert_eq!(core.displayed_active_id(pid), None);
     }
+}
+
+#[test]
+fn remote_stop_button_disables_listener_and_persists() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0), MIN_WINDOW_SIZE, Ok(Default::default()));
+    {
+        let mut core = app.core.lock().unwrap();
+        core.settings.remote.enabled = true;
+        core.settings.remote.bind = "127.0.0.1".into();
+        core.settings.remote.port = 0;
+    }
+    app.go(ActivePage::Remote);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_WINDOW_SIZE.into())),
+        ..Default::default()
+    };
+    let out = ctx.run(input.clone(), |ctx| app.update(ctx, &mut frame));
+    let addr = app.remote_server.as_ref().unwrap().address;
+    let pos = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(label) if label.galley.text() == t("remote.stop") =>
+            Some(label.pos + label.galley.size() * 0.5),
+        _ => None,
+    }).unwrap();
+    for pressed in [true, false] {
+        input.events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        }];
+        let _ = ctx.run(input.clone(), |ctx| app.update(ctx, &mut frame));
+    }
+    app.sync_remote_server();
+    assert!(app.remote_server.is_none());
+    assert!(!settings::load_settings(&fixture(&dir.0).vault_root).unwrap().remote.enabled);
+    let _listener = std::net::TcpListener::bind(addr).unwrap();
 }
 
 #[test]

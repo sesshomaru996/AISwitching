@@ -1,4 +1,4 @@
-# Contributing to AISwitching
+# Contributing to AI Center
 
 Start with the [architecture](docs/ARCHITECTURE.md). Keep changes focused and describe the user-visible behavior, including what happens on failure.
 
@@ -12,7 +12,7 @@ cargo +stable-x86_64-pc-windows-gnu test --locked
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
 ```
 
-The executable is `target\release\aiswitching.exe`. Follow surrounding Rust conventions, avoid unrelated formatting churn and keep blocking I/O outside the UI loop. Add regression tests for observable behavior. Note which checks actually ran and distinguish compilation from GUI testing.
+The executable is `target\release\ai-center.exe`. Follow surrounding Rust conventions, avoid unrelated formatting churn and keep blocking I/O outside the UI loop. Add regression tests for observable behavior. Note which checks actually ran and distinguish compilation from GUI testing.
 
 **Never use real authentication data for development, tests, fixtures, screenshots, issues or pull requests.** Use temporary roots, invented records, fake credential and registry implementations, and stubbed network responses. Do not point tests at installed CLI data, terminate real processes or upload an encrypted vault. Review staged changes for private paths, prompts and identifiers.
 

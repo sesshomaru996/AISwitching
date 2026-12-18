@@ -4,7 +4,7 @@ Status: draft for implementation. Extends SPEC v1/v2 and the existing `sessions/
 
 ## Goal
 
-The owner uses AISwitching alone and wants to manage Claude Code, Codex CLI and agy on their Windows PC while away from home, from a phone or laptop browser. The app opens a port and serves a web UI that can:
+The owner uses AI Center alone and wants to manage Claude Code, Codex CLI and agy on their Windows PC while away from home, from a phone or laptop browser. The app opens a port and serves a web UI that can:
 
 1. List past and running sessions of all three tools (same data as the Sessions workspace).
 2. Show a session's transcript the way the official apps do: user prompts, AI replies and thinking are visible; tool calls and tool results are **collapsed by default** and expand on click.
