@@ -212,12 +212,15 @@
             </div>
             <div class="session-tools">
               <select id="session-status" aria-label="Lọc theo trạng thái" data-en-aria-label="Filter by status">
-                <option value="working" selected data-en="Working · Running + Idle">Đang làm việc · Chạy + Chờ</option>
+                <option value="working" selected data-en="Open sessions">Phiên đang mở</option>
                 <option value="" data-en="All statuses">Tất cả trạng thái</option>
                 <option value="running" data-en="Running">Đang chạy</option>
                 <option value="recent" data-en="Recent">Gần đây</option>
-                <option value="idle" data-en="Idle">Chờ</option>
-                <option value="finished" data-en="Finished">Đã xong</option>
+                <option value="waiting" data-en="Waiting">Chờ phản hồi</option>
+                <option value="completed" data-en="Completed">Đã hoàn thành</option>
+                <option value="idle" data-en="Idle">Rảnh</option>
+                <option value="error" data-en="Error">Lỗi</option>
+                <option value="finished" data-en="Finished">Đã kết thúc</option>
               </select>
               <select id="session-order" aria-label="Hiển thị phiên" data-en-aria-label="Session view">
                 <option value="latest" data-en="Latest">Mới nhất</option>

@@ -67,6 +67,20 @@ impl View {
         self != Self::Working || matches!(status, SessionStatus::Running | SessionStatus::Idle)
     }
 }
+
+impl SessionFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => SessionStatus::Running.label(),
+            Self::Waiting => t("sx.activity.wait"),
+            Self::Completed => t("sx.activity.done"),
+            Self::Idle => SessionStatus::Idle.label(),
+            Self::Error => t("remote.error"),
+            Self::Finished => SessionStatus::Finished.label(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Filters {
     view: View,
@@ -437,11 +451,14 @@ impl App {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.session_status_filter, None, t("ui.all_statuses"));
                     for st in [
-                        SessionStatus::Running,
-                        SessionStatus::Idle,
-                        SessionStatus::Finished,
+                        SessionFilter::Running,
+                        SessionFilter::Waiting,
+                        SessionFilter::Completed,
+                        SessionFilter::Idle,
+                        SessionFilter::Error,
+                        SessionFilter::Finished,
                     ] {
-                        if f.view.accepts(st) {
+                        if f.view != View::Working || st != SessionFilter::Finished {
                             ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
                         }
                     }

@@ -46,7 +46,7 @@ use crate::{
     quota::{QuotaReport, QuotaState, QuotaWindow, claude_refresh, cache::{QuotaCache, Severity, message, severity}},
     scheduler::SchedulerState,
     sessions::{
-        EventKind, SessionEvent, SessionMonitor, SessionScanPaths, SessionStats, SessionStatus,
+        EventKind, SessionEvent, SessionFilter, SessionMonitor, SessionScanPaths, SessionStats, SessionStatus,
         SessionSummary,
     },
     settings::{ALLOWED_INTERVALS, AppSettings, ClaudeRefreshMode, QuotaCheckScope},
@@ -619,7 +619,7 @@ struct App {
     filter: ProfileFilter,
     session_query: String,
     session_tool_filter: Option<ProviderId>,
-    session_status_filter: Option<SessionStatus>,
+    session_status_filter: Option<SessionFilter>,
     session_workspace: session_ui::Workspace,
     session_auto_scroll: bool,
     show_log_panel: bool,

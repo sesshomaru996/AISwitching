@@ -430,7 +430,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                         "working" => matches!(s.status, crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Idle),
                         "recent" => s.status == crate::sessions::SessionStatus::Running
                             || s.last_activity.is_some_and(|time| time >= recent),
-                        _ => format!("{:?}", s.status).to_lowercase() == status,
+                        _ => format!("{:?}", s.filter_status()).eq_ignore_ascii_case(&status),
                     }
                     && (q.is_empty() || format!("{} {} {} {} {} {}", if private { "" } else { &s.title }, if private { "" } else { s.project_dir.as_deref().unwrap_or("") },
                         s.model.as_deref().unwrap_or(""), if private { "" } else { s.account_label.as_deref().unwrap_or("") }, s.id, s.scoped_id())
@@ -456,7 +456,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 let missing_dir = !s.project_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_dir());
                 serde_json::json!({
                 "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": if private { "" } else { &s.title },
-                "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "last_activity": s.last_activity,
+                "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "filter_status": s.filter_status(), "last_activity": s.last_activity,
                 "model": s.model, "affinity":affinity, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
                 "execution": s.execution_label(private, chrono::Utc::now()),
                 "agents": if private { &[][..] } else { s.agents.as_slice() },
@@ -1011,7 +1011,7 @@ pub(super) mod tests {
         }));
         control.desktop.snapshot.write().unwrap()["settings"] = json!({"privacy":true});
         let row: SessionSummary = serde_json::from_value(json!({
-            "tool":"codex", "id":"session-a", "status":"Idle", "project_dir":"hidden-project",
+            "tool":"codex", "id":"session-a", "status":"Idle", "activity":"Completed", "project_dir":"hidden-project",
             "account_label":"hidden-account", "title":"hidden-title", "file_size":0, "partial_only":false,
             "tokens":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":0}
         })).unwrap();
@@ -1023,6 +1023,10 @@ pub(super) mod tests {
         let fetch = |query| request(web.address, &format!("GET /api/sessions?{query} HTTP/1.0\r\nAuthorization: Bearer test\r\n\r\n"));
         let data = fetch("status=working");
         assert!(data.contains("session-a") && !data.contains("session-b") && !data.contains("hidden-"));
+        assert!(fetch("status=waiting").ends_with("[]"));
+        assert!(fetch("status=idle").ends_with("[]"));
+        assert!(fetch("status=completed").contains(r#""filter_status":"completed""#));
+        assert!(fetch("status=finished").contains("session-b"));
         assert!(fetch("").contains("session-b"));
         assert!(fetch("q=hidden").ends_with("[]"));
         assert!(fetch("project=hidden-project").ends_with("[]"));

@@ -26,8 +26,11 @@
 
   const STATUS_LABELS = {
     running: tr('Đang chạy', 'Running'),
-    idle: tr('Chờ', 'Idle'),
-    finished: tr('Đã xong', 'Finished'),
+    waiting: tr('Chờ phản hồi', 'Waiting'),
+    completed: tr('Đã hoàn thành', 'Completed'),
+    idle: tr('Rảnh', 'Idle'),
+    error: tr('Lỗi', 'Error'),
+    finished: tr('Đã kết thúc', 'Finished'),
   };
 
   const RUN_STATE_LABELS = {
@@ -298,9 +301,8 @@
     return String(status || '').toLowerCase();
   }
 
-  function statusLabel(status) {
-    const key = normStatus(status);
-    return STATUS_LABELS[key] || String(status || '');
+  function sessionStatus(s) {
+    return normStatus(s.filter_status || s.status);
   }
 
   function sessionKeyOf(session) {
@@ -657,7 +659,7 @@
       const st = normStatus(s.status);
       if (statusFilter === 'working') {
         if (st !== 'running' && st !== 'idle') return false;
-      } else if (statusFilter && statusFilter !== 'recent' && st !== statusFilter) return false;
+      } else if (statusFilter && statusFilter !== 'recent' && sessionStatus(s) !== statusFilter) return false;
       if (statusFilter === 'recent') {
         const ts = s.last_activity ? new Date(s.last_activity).getTime() : 0;
         const recentWindowMs = 24 * 60 * 60 * 1000;
@@ -735,8 +737,9 @@
       left.className = 'session-card-left';
 
       const dot = document.createElement('span');
-      dot.className = 'status-dot ' + (normStatus(s.status) || 'finished');
-      dot.title = statusLabel(s.status);
+      const status = sessionStatus(s);
+      dot.className = 'status-dot ' + (status || 'finished');
+      dot.title = STATUS_LABELS[status] || status;
 
       const badge = document.createElement('span');
       badge.className = 'tool-badge tool-' + key.tool;
@@ -906,9 +909,10 @@
       const stWrap = document.createElement('span');
       stWrap.className = 'meta-pill';
       const dot = document.createElement('span');
-      dot.className = 'status-dot ' + normStatus(s.status);
+      const status = sessionStatus(s);
+      dot.className = 'status-dot ' + status;
       const txt = document.createElement('span');
-      txt.textContent = statusLabel(s.status);
+      txt.textContent = STATUS_LABELS[status] || status;
       stWrap.append(dot, txt);
       dom.sessionMeta.appendChild(stWrap);
     }

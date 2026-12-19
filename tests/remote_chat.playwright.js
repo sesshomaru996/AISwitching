@@ -70,6 +70,17 @@ async page => {
     await tab.goto(origin + '/#sessions');
     check(await tab.inputValue('#session-status') === 'working', 'working is default');
     check((await tab.innerText('.execution-preview')).includes('cargo test'), 'live tool on session card');
+    for (const filter_status of ['waiting', 'completed', 'idle', 'error']) {
+      rows.push({tool:'codex', id:filter_status, title:filter_status, status:'Idle', filter_status});
+    }
+    for (const filter of ['waiting', 'completed', 'idle', 'error']) {
+      await tab.selectOption('#session-status', filter);
+      await tab.waitForSelector('.session-card .status-dot.' + filter);
+      check((await tab.locator('.session-card-title').allTextContents()).join() === filter, filter + ' excludes other activities');
+    }
+    rows.length = 1;
+    await tab.selectOption('#session-status', 'working');
+    await tab.waitForSelector('.execution-preview');
     await tab.click('.chat-row .chat-pin');
     await tab.selectOption('#session-order','grouped');
     await tab.click('.project-heading .chat-pin');

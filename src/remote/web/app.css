@@ -603,8 +603,20 @@ button {
   box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.2);
 }
 
-.status-dot.idle {
+.status-dot.waiting {
   background: var(--warning);
+}
+
+.status-dot.completed {
+  background: var(--cyan);
+}
+
+.status-dot.error {
+  background: var(--danger);
+}
+
+.status-dot.idle {
+  background: var(--text-muted);
 }
 
 .status-dot.finished {

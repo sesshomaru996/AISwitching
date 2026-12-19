@@ -172,7 +172,30 @@ pub struct SessionSummary {
     pub note: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionFilter {
+    Running,
+    Waiting,
+    Completed,
+    Idle,
+    Error,
+    Finished,
+}
+
 impl SessionSummary {
+    pub fn filter_status(&self) -> SessionFilter {
+        match (self.status, self.activity) {
+            // Failures remain actionable even after the process exits.
+            (_, Activity::Error) => SessionFilter::Error,
+            (SessionStatus::Finished, _) => SessionFilter::Finished,
+            (_, Activity::Approval | Activity::Input) => SessionFilter::Waiting,
+            (_, Activity::Completed) => SessionFilter::Completed,
+            (SessionStatus::Running, _) => SessionFilter::Running,
+            (SessionStatus::Idle, _) => SessionFilter::Idle,
+        }
+    }
+
     pub fn scoped_id(&self) -> std::borrow::Cow<'_, str> {
         match self.instance {
             Some(id) => format!("@{id}:{}", self.id).into(),
@@ -629,7 +652,7 @@ pub fn filter_sessions<'a>(
     sessions: &'a [SessionSummary],
     query: &str,
     tool: Option<ProviderId>,
-    status: Option<SessionStatus>,
+    status: Option<SessionFilter>,
     extra_match: impl Fn(&SessionSummary, &str) -> bool,
 ) -> Vec<&'a SessionSummary> {
     let q = query.trim().to_lowercase();
@@ -642,7 +665,7 @@ pub fn filter_sessions<'a>(
                 }
             }
             if let Some(st) = status {
-                if s.status != st {
+                if s.filter_status() != st {
                     return false;
                 }
             }
@@ -925,15 +948,13 @@ mod tests {
         assert_eq!(determine_status(true, true, None, now), Finished);
     }
 
-    #[test]
-    fn monitors_session_finished_and_stalled_alerts() {
-        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let make_summary = |id: &str, status: SessionStatus, last: DateTime<Utc>| SessionSummary {
+    fn make_summary(id: &str, status: SessionStatus, last: DateTime<Utc>) -> SessionSummary {
+        SessionSummary {
             pid: None,
             tool: ProviderId::Codex,
             id: id.into(),
             project_dir: Some("C:\\Projects\\demo".into()),
-            started: Some(t0 - chrono::Duration::minutes(20)),
+            started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap() - chrono::Duration::minutes(20)),
             last_activity: Some(last),
             status,
             agents: Vec::new(),
@@ -949,8 +970,34 @@ mod tests {
             tokens: TokenUsage::default(),
             partial_only: false,
             note: None,
-        };
+        }
+    }
 
+    #[test]
+    fn waiting_only_matches_open_sessions_needing_input_or_approval() {
+        use SessionStatus::*;
+        for (status, activity, expected) in [
+            (Running, Activity::Tool, SessionFilter::Running),
+            (Running, Activity::Approval, SessionFilter::Waiting),
+            (Idle, Activity::Input, SessionFilter::Waiting),
+            (Idle, Activity::Completed, SessionFilter::Completed),
+            (Idle, Activity::Inferred, SessionFilter::Idle),
+            (Finished, Activity::Error, SessionFilter::Error),
+            (Finished, Activity::Input, SessionFilter::Finished),
+            (Finished, Activity::Completed, SessionFilter::Finished),
+        ] {
+            let mut row = make_summary("s", status, Utc::now());
+            row.activity = activity;
+            assert_eq!(row.filter_status(), expected);
+            let rows = [row];
+            let waiting = filter_sessions(&rows, "", None, Some(SessionFilter::Waiting), |_, _| false);
+            assert_eq!(!waiting.is_empty(), expected == SessionFilter::Waiting);
+        }
+    }
+
+    #[test]
+    fn monitors_session_finished_and_stalled_alerts() {
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let mut monitor = SessionMonitor::default();
         // Initial baseline emits no alerts
         assert!(monitor
