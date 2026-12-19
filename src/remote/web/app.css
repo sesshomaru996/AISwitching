@@ -328,10 +328,9 @@ button {
 }
 
 .brand-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: linear-gradient(135deg, var(--primary), var(--cyan));
+  width: 22px;
+  height: 22px;
+  background: url('/icon.svg') center / contain no-repeat;
   flex-shrink: 0;
 }
 
