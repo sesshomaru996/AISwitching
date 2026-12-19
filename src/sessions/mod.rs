@@ -652,7 +652,7 @@ pub fn filter_sessions<'a>(
     sessions: &'a [SessionSummary],
     query: &str,
     tool: Option<ProviderId>,
-    status: Option<SessionFilter>,
+    statuses: &[SessionFilter],
     extra_match: impl Fn(&SessionSummary, &str) -> bool,
 ) -> Vec<&'a SessionSummary> {
     let q = query.trim().to_lowercase();
@@ -664,10 +664,8 @@ pub fn filter_sessions<'a>(
                     return false;
                 }
             }
-            if let Some(st) = status {
-                if s.filter_status() != st {
-                    return false;
-                }
+            if !statuses.is_empty() && !statuses.contains(&s.filter_status()) {
+                return false;
             }
             if q.is_empty() || extra_match(s, &q) {
                 return true;
@@ -990,8 +988,12 @@ mod tests {
             row.activity = activity;
             assert_eq!(row.filter_status(), expected);
             let rows = [row];
-            let waiting = filter_sessions(&rows, "", None, Some(SessionFilter::Waiting), |_, _| false);
+            let waiting = filter_sessions(&rows, "", None, &[SessionFilter::Waiting], |_, _| false);
             assert_eq!(!waiting.is_empty(), expected == SessionFilter::Waiting);
+            let selected = [SessionFilter::Waiting, SessionFilter::Error];
+            let matches = filter_sessions(&rows, "", None, &selected, |_, _| false);
+            assert_eq!(!matches.is_empty(), selected.contains(&expected));
+            assert_eq!(filter_sessions(&rows, "", None, &[], |_, _| false).len(), 1);
         }
     }
 

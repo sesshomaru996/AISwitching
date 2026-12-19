@@ -214,7 +214,7 @@ impl App {
         self.session_workspace.resume = None;
         self.session_query.clear();
         self.session_tool_filter = None;
-        self.session_status_filter = None;
+        self.session_status_filter.clear();
     }
 
     pub(super) fn open_sessions(
@@ -392,7 +392,7 @@ impl App {
                 if ui.selectable_value(&mut f.view, view, label).changed() {
                     f.project = None;
                     f.period = 0;
-                    self.session_status_filter = None;
+                    self.session_status_filter.clear();
                 }
             }
             if let Some(paths) = &f.paths {
@@ -441,15 +441,19 @@ impl App {
                         ui.selectable_value(&mut self.session_tool_filter, Some(p), p.display_name());
                     }
                 });
+            let statuses = &mut self.session_status_filter;
             egui::ComboBox::from_id_salt("sx.status")
-                .width(78.)
-                .selected_text(
-                    self.session_status_filter
-                        .map(|st| st.label())
-                        .unwrap_or(t("ui.all_statuses")),
-                )
+                .width(110.)
+                .close_behavior(egui::popup::PopupCloseBehavior::CloseOnClickOutside)
+                .selected_text(match statuses.as_slice() {
+                    [] => t("ui.all_statuses").to_owned(),
+                    [only] => only.label().to_owned(),
+                    [first, rest @ ..] => format!("{} +{}", first.label(), rest.len()),
+                })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.session_status_filter, None, t("ui.all_statuses"));
+                    if ui.selectable_label(statuses.is_empty(), t("ui.all_statuses")).clicked() {
+                        statuses.clear();
+                    }
                     for st in [
                         SessionFilter::Running,
                         SessionFilter::Waiting,
@@ -459,7 +463,14 @@ impl App {
                         SessionFilter::Finished,
                     ] {
                         if f.view != View::Working || st != SessionFilter::Finished {
-                            ui.selectable_value(&mut self.session_status_filter, Some(st), st.label());
+                            let mut checked = statuses.contains(&st);
+                            if ui.checkbox(&mut checked, st.label()).changed() {
+                                if checked {
+                                    statuses.push(st);
+                                } else {
+                                    statuses.retain(|item| *item != st);
+                                }
+                            }
                         }
                     }
                 });
@@ -523,7 +534,7 @@ impl App {
             &all,
             &self.session_query,
             self.session_tool_filter,
-            self.session_status_filter,
+            &self.session_status_filter,
             |s, q| {
                 notes
                     .get(s)

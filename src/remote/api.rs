@@ -425,13 +425,12 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 (tool.is_empty() || s.tool.slug() == tool)
                     && (project.is_empty() || !private && s.project_dir.as_deref() == Some(&project))
                     && (pinned.is_empty() || pinned.contains(super::runner::session_key(s.tool, s.instance, &s.id).as_str()))
-                    && match status.as_str() {
-                        "" => true,
+                    && (status.is_empty() || status.split(',').any(|key| match key.trim() {
                         "working" => matches!(s.status, crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Idle),
                         "recent" => s.status == crate::sessions::SessionStatus::Running
                             || s.last_activity.is_some_and(|time| time >= recent),
-                        _ => format!("{:?}", s.filter_status()).eq_ignore_ascii_case(&status),
-                    }
+                        value => format!("{:?}", s.filter_status()).eq_ignore_ascii_case(value),
+                    }))
                     && (q.is_empty() || format!("{} {} {} {} {} {}", if private { "" } else { &s.title }, if private { "" } else { s.project_dir.as_deref().unwrap_or("") },
                         s.model.as_deref().unwrap_or(""), if private { "" } else { s.account_label.as_deref().unwrap_or("") }, s.id, s.scoped_id())
                         .to_lowercase().contains(q.trim()))
@@ -1027,6 +1026,10 @@ pub(super) mod tests {
         assert!(fetch("status=idle").ends_with("[]"));
         assert!(fetch("status=completed").contains(r#""filter_status":"completed""#));
         assert!(fetch("status=finished").contains("session-b"));
+        let combined = fetch("status=completed%2Cfinished");
+        assert!(combined.contains("session-a") && combined.contains("session-b"));
+        let limited = fetch("status=waiting%2Cfinished&limit=1");
+        assert!(limited.contains("session-b") && !limited.contains("session-a"));
         assert!(fetch("").contains("session-b"));
         assert!(fetch("q=hidden").ends_with("[]"));
         assert!(fetch("project=hidden-project").ends_with("[]"));

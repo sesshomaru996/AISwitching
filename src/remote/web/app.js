@@ -57,7 +57,7 @@
     settingsDirty: false,
     settingsSaving: false,
     sessions: [],
-    filters: { tool: '', status: 'working', q: '' },
+    filters: { tool: '', statuses: ['working'], q: '' },
     selectedKey: null, // { tool, scopedId }
     selectedSession: null,
     transcriptEtag: null,
@@ -603,7 +603,7 @@
   function buildSessionsQueryUrl() {
     const params = new URLSearchParams();
     params.set('tool', state.filters.tool);
-    params.set('status', state.filters.status);
+    params.set('status', state.filters.statuses.join(','));
     params.set('q', state.filters.q);
     const view = $('session-order').value;
     params.set('limit', String(pageSize + 1));
@@ -651,20 +651,19 @@
 
   function filterSessionsClientSide(sessions) {
     const toolFilter = state.filters.tool;
-    const statusFilter = state.filters.status;
+    const statuses = state.filters.statuses;
     const query = state.filters.q.trim().toLowerCase();
 
     return sessions.filter((s) => {
       if (toolFilter && normTool(s.tool) !== toolFilter) return false;
       const st = normStatus(s.status);
-      if (statusFilter === 'working') {
+      if (statuses.includes('working')) {
         if (st !== 'running' && st !== 'idle') return false;
-      } else if (statusFilter && statusFilter !== 'recent' && sessionStatus(s) !== statusFilter) return false;
-      if (statusFilter === 'recent') {
+      } else if (statuses.includes('recent')) {
         const ts = s.last_activity ? new Date(s.last_activity).getTime() : 0;
         const recentWindowMs = 24 * 60 * 60 * 1000;
         if (st !== 'running' && (!ts || Date.now() - ts > recentWindowMs)) return false;
-      }
+      } else if (statuses.length && !statuses.includes(sessionStatus(s))) return false;
       if (query) {
         const hay = [
           s.title,
@@ -4128,9 +4127,50 @@
       });
     });
 
-    $('session-status').addEventListener('change', event => {
-      state.filters.status = event.target.value;
+    const statusMenu = $('session-status');
+    const summary = statusMenu.querySelector('summary');
+    const choices = {
+      working: tr('Phiên đang mở', 'Open sessions'),
+      '': tr('Tất cả trạng thái', 'All statuses'),
+      recent: tr('Gần đây', 'Recent'),
+      ...STATUS_LABELS,
+    };
+    const boxes = [];
+    for (const [value, title] of Object.entries(choices)) {
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = value;
+      boxes.push(box);
+      label.append(box, title);
+      statusMenu.querySelector('div').append(label);
+    }
+    function updateStatusMenu() {
+      const selected = state.filters.statuses;
+      for (const box of boxes) box.checked = selected.length ? selected.includes(box.value) : !box.value;
+      summary.textContent = selected.length > 1
+        ? tr(selected.length + ' trạng thái', selected.length + ' statuses')
+        : choices[selected[0] || ''];
+      summary.title = selected.map(key => choices[key]).join(', ') || choices[''];
+    }
+    updateStatusMenu();
+    statusMenu.addEventListener('change', event => {
+      const { value, checked } = event.target;
+      // Open, Recent and All are shortcuts, not individual statuses.
+      state.filters.statuses = value in STATUS_LABELS
+        ? boxes.filter(box => box.checked && box.value in STATUS_LABELS).map(box => box.value)
+        : checked && value ? [value] : [];
+      updateStatusMenu();
       refreshFirstPage();
+    });
+    document.addEventListener('click', event => {
+      if (!statusMenu.contains(event.target)) statusMenu.open = false;
+    });
+    statusMenu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        statusMenu.open = false;
+        summary.focus();
+      }
     });
 
     // Search (Sessions)

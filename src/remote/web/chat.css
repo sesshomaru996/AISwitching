@@ -25,9 +25,19 @@
 .list-header .brand-row { flex-wrap: wrap; }
 #btn-new-session { white-space: nowrap; }
 .session-meta .status-dot { margin: 3px 6px 3px 3px; }
-.session-tools select { flex: 1; }
+.session-tools select, #session-status { flex: 1; }
+#session-status { position: relative; min-width: 0; }
+#session-status summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#session-status > div {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 10;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); box-shadow: 0 6px 20px #0003;
+  width: 190px; padding: 4px; max-height: 45vh; overflow-y: auto;
+}
+#session-status label { display: flex; align-items: center; gap: 8px; padding: 0 8px; min-height: 38px; cursor: pointer; }
+#session-status label:hover { background: var(--border); }
 .session-tools .btn { min-width: 34px; font-size: 16px; }
-.chat-controls input, .chat-controls select, .session-tools select, .run-approval :is(input, select) {
+.chat-controls input, .chat-controls select, .session-tools select, #session-status summary, .run-approval :is(input, select) {
   min-width: 0;
   color: var(--text);
   background: var(--bg);

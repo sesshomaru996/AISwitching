@@ -68,18 +68,31 @@ async page => {
   });
   try {
     await tab.goto(origin + '/#sessions');
-    check(await tab.inputValue('#session-status') === 'working', 'working is default');
+    const statusBox = key => tab.locator('#session-status input[value="' + key + '"]');
+    check(await statusBox('working').isChecked(), 'working is default');
     check((await tab.innerText('.execution-preview')).includes('cargo test'), 'live tool on session card');
     for (const filter_status of ['waiting', 'completed', 'idle', 'error']) {
       rows.push({tool:'codex', id:filter_status, title:filter_status, status:'Idle', filter_status});
     }
+    await tab.click('#session-status summary');
     for (const filter of ['waiting', 'completed', 'idle', 'error']) {
-      await tab.selectOption('#session-status', filter);
-      await tab.waitForSelector('.session-card .status-dot.' + filter);
+      await statusBox(filter).check();
+      await tab.waitForFunction(key => document.querySelectorAll('.session-card').length === 1 &&
+        document.querySelector('.session-card .status-dot.' + key), filter);
       check((await tab.locator('.session-card-title').allTextContents()).join() === filter, filter + ' excludes other activities');
+      await statusBox(filter).uncheck();
     }
+    await statusBox('waiting').check();
+    const request = tab.waitForRequest(req => new URL(req.url()).searchParams.get('status') === 'waiting,error');
+    await statusBox('error').check();
+    await request;
+    await tab.waitForFunction(() => document.querySelectorAll('.session-card').length === 2);
+    check((await tab.locator('.session-card-title').allTextContents()).sort().join() === 'error,waiting', 'combined status filter');
+    await statusBox('').check();
+    await tab.waitForFunction(() => document.querySelectorAll('.session-card').length === 5);
     rows.length = 1;
-    await tab.selectOption('#session-status', 'working');
+    await statusBox('working').check();
+    await tab.keyboard.press('Escape');
     await tab.waitForSelector('.execution-preview');
     await tab.click('.chat-row .chat-pin');
     await tab.selectOption('#session-order','grouped');
