@@ -976,7 +976,7 @@
   "devices.permission": "Quyền cho mã này",
   "devices.revoke": "Thu hồi",
   "remote.network_note": "Chọn địa chỉ mà điện thoại truy cập được. Ưu tiên Tailscale; HTTP trên LAN không mã hóa. Không mở cổng ra Internet.",
-  "remote.no_tail": "Chưa thấy địa chỉ Tailscale trên cổng này. Kiểm tra Tailscale và địa chỉ lắng nghe trên máy tính.",
+  "remote.no_address": "Không tìm thấy IP cho cổng này. Kiểm tra kết nối mạng và địa chỉ lắng nghe.",
   "remote.pair": "Tạo QR và mã",
   "remote.pair_note": "Dùng một lần · Tối đa 5 lần thử",
   "remote.copy_pin": "Sao chép mã",

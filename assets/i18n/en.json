@@ -976,7 +976,7 @@
   "devices.permission": "Access for this code",
   "devices.revoke": "Revoke",
   "remote.network_note": "Choose an address reachable from your phone. Prefer Tailscale; LAN HTTP is unencrypted. Do not expose this port to the Internet.",
-  "remote.no_tail": "No Tailscale address detected for this listener. Check Tailscale and the bind address on this computer.",
+  "remote.no_address": "No address found for this listener. Check your network connection and bind address.",
   "remote.pair": "Create QR and code",
   "remote.pair_note": "Single use · Up to 5 attempts",
   "remote.copy_pin": "Copy code",

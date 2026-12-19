@@ -1478,14 +1478,16 @@ impl App {
                         server.pair_role.select(ui, "pair-role");
                     });
                     ui.label(RichText::new(t("remote.network_note")).size(12.0).color(p.text_muted));
-                    let endpoints = remote::endpoints(server.address);
-                    if !endpoints.iter().any(|(kind, _)| *kind == remote::Network::Tailscale) {
+                    let endpoints = remote::endpoints(server.address, ui.ctx());
+                    if endpoints.is_none() {
+                        ui.spinner();
+                    } else if endpoints.as_ref().is_some_and(Vec::is_empty) {
                         ui.add_space(4.0);
-                        ui_theme::banner(ui, ui_theme::Tone::Warning, t("remote.no_tail"), |_| {});
+                        ui_theme::banner(ui, ui_theme::Tone::Warning, t("remote.no_address"), |_| {});
                     }
                     ui.add_space(6.0);
                     let mut pairing = server.pairing.lock().unwrap();
-                    for (kind, addr) in endpoints {
+                    for (kind, addr) in endpoints.unwrap_or_default() {
                         let url = format!("http://{addr}/");
                         ui_theme::inset_box(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
