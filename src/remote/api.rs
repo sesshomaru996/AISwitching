@@ -59,17 +59,26 @@ impl RemoteServer {
         *self.terminal_link.lock().unwrap() = Some(TerminalLink {
             id, authenticated: false, created: Instant::now(), session: session.clone(), draft: draft.into(),
         });
+        let addr = self.local_address();
+        format!("http://{addr}/login?terminal#ticket={id}")
+    }
+
+    fn local_address(&self) -> SocketAddr {
         let mut addr = self.address;
         if addr.ip().is_unspecified() {
             addr.set_ip(if addr.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
         }
-        format!("http://{addr}/login?terminal#ticket={id}")
+        addr
     }
 }
 impl Drop for RemoteServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for thread in self.threads.drain(..) { let _ = thread.join(); }
+        // Windows rejects tiny_http 0.12's wake-up connection to a wildcard address.
+        if cfg!(windows) && self.address.ip().is_unspecified() {
+            let _ = std::net::TcpStream::connect_timeout(&self.local_address(), Duration::from_millis(100));
+        }
     }
 }
 

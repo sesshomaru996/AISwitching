@@ -442,7 +442,7 @@ fn remote_stop_button_disables_listener_and_persists() {
     {
         let mut core = app.core.lock().unwrap();
         core.settings.remote.enabled = true;
-        core.settings.remote.bind = "127.0.0.1".into();
+        core.settings.remote.bind = "0.0.0.0".into();
         core.settings.remote.port = 0;
     }
     app.go(ActivePage::Remote);
@@ -467,7 +467,11 @@ fn remote_stop_button_disables_listener_and_persists() {
     app.sync_remote_server();
     assert!(app.remote_server.is_none());
     assert!(!settings::load_settings(&fixture(&dir.0).vault_root).unwrap().remote.enabled);
-    let _listener = std::net::TcpListener::bind(addr).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while let Err(error) = std::net::TcpListener::bind(addr) {
+        assert!(std::time::Instant::now() < deadline, "{addr}: {error}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
