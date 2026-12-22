@@ -118,3 +118,7 @@ Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác n
 Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết cách kiểm thử trên Windows, dịch giao diện, thêm công cụ và tạo dữ liệu giả lập.
 
 Giấy phép: Chờ người duy trì quyết định.
+
+## Phông chữ
+
+AI Center tích hợp IBM Plex Sans và IBM Plex Mono theo [Giấy phép phông chữ mở SIL 1.1](assets/fonts/OFL.txt). Xem [nguồn phông chữ và mã kiểm tra](assets/fonts/README.md).

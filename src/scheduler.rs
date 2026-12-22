@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 mod routing;
-pub use routing::{pool, settings_ui};
+pub use routing::{account_rules, pool, settings_ui};
 
 pub const RATE_LIMIT_PAUSE_SECS: i64 = 30 * 60;
 pub const MAX_BACKOFF_SECS: i64 = 120 * 60;

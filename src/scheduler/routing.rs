@@ -113,7 +113,11 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
     crate::ui_theme::toggle_row(ui, &mut policy.same_group, t("scheduler.same_group"), None);
     if settings.privacy {
         let p = crate::ui_theme::palette(ui);
-        ui.label(egui::RichText::new(t("scheduler.private")).size(12.0).color(p.text_muted));
+        ui.label(
+            egui::RichText::new(t("scheduler.private"))
+                .size(12.0)
+                .color(p.text_muted),
+        );
         return;
     }
     let oauth = profiles.iter().filter(|p| p.info.auth_kind == "oauth");
@@ -126,35 +130,7 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
         crate::ui_theme::inset_box(ui, |ui| {
             ui.collapsing(t("route.groups"), |ui| {
                 for name in groups {
-                    ui.push_id(name, |ui| {
-                        let mut enabled = policy.rules.contains_key(name);
-                        if ui.checkbox(&mut enabled, name.as_str()).changed() {
-                            if enabled {
-                                policy.rules.insert(
-                                    name.clone(),
-                                    GroupRule {
-                                        strategy: policy.strategy,
-                                        mode: policy.mode,
-                                        threshold: settings.low_quota_threshold_percent,
-                                        muted: false,
-                                    },
-                                );
-                            } else {
-                                policy.rules.remove(name);
-                            }
-                        }
-                        if let Some(rule) = policy.rules.get_mut(name) {
-                            selection_ui(ui, &mut rule.mode, &mut rule.strategy);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut rule.threshold, 1..=95)
-                                        .suffix("%")
-                                        .text(t("desk.low")),
-                                );
-                                ui.checkbox(&mut rule.muted, t("route.mute"));
-                            });
-                        }
-                    });
+                    group_controls(ui, policy, name, settings.low_quota_threshold_percent);
                 }
             });
         });
@@ -166,7 +142,12 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             .any(|r| r.mode == SwitchMode::Automatic);
     if auto {
         ui.add_space(4.0);
-        crate::ui_theme::banner(ui, crate::ui_theme::Tone::Info, t("scheduler.optin"), |_| {});
+        crate::ui_theme::banner(
+            ui,
+            crate::ui_theme::Tone::Info,
+            t("scheduler.optin"),
+            |_| {},
+        );
     }
     ui.add_space(6.0);
     crate::ui_theme::inset_box(ui, |ui| {
@@ -175,49 +156,7 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             .show(ui, |ui| {
                 ui.small(t("route.order_hint"));
                 for profile in oauth {
-                    ui.push_id(profile.id, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let id = profile.id;
-                            let mut priority = policy.priorities.get(&id).copied().unwrap_or(50);
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut priority)
-                                        .range(1..=99)
-                                        .prefix("#"),
-                                )
-                                .changed()
-                            {
-                                policy.priorities.insert(id, priority);
-                            }
-                            let mut manual = policy.manual_only.contains(&id);
-                            if ui.checkbox(&mut manual, t("scheduler.manual")).changed() {
-                                if manual {
-                                    policy.manual_only.insert(id);
-                                    policy.allowed.remove(&id);
-                                } else {
-                                    policy.manual_only.remove(&id);
-                                }
-                            }
-                            if auto && profile.provider != ProviderId::Agy && !manual {
-                                let mut selected = policy.allowed.contains(&id);
-                                if ui
-                                    .checkbox(&mut selected, t("scheduler.automatic"))
-                                    .changed()
-                                {
-                                    if selected {
-                                        policy.allowed.insert(id);
-                                    } else {
-                                        policy.allowed.remove(&id);
-                                    }
-                                }
-                            }
-                            ui.label(format!(
-                                "{} · {}",
-                                profile.provider.display_name(),
-                                profile.display_name()
-                            ));
-                        });
-                    });
+                    profile_controls(ui, policy, profile, auto);
                 }
             });
     });
@@ -658,4 +597,96 @@ pub fn pool(core: &AppCore, pid: ProviderId) -> Option<Pool> {
         history,
         candidate: decision.suggestion.map(|item| item.to),
     })
+}
+
+fn group_controls(ui: &mut egui::Ui, policy: &mut super::Policy, name: &String, threshold: u8) {
+    ui.push_id(name, |ui| {
+        let mut enabled = policy.rules.contains_key(name);
+        if ui.checkbox(&mut enabled, name.as_str()).changed() {
+            if enabled {
+                policy.rules.insert(
+                    name.clone(),
+                    GroupRule {
+                        strategy: policy.strategy,
+                        mode: policy.mode,
+                        threshold,
+                        muted: false,
+                    },
+                );
+            } else {
+                policy.rules.remove(name);
+            }
+        }
+        if let Some(rule) = policy.rules.get_mut(name) {
+            selection_ui(ui, &mut rule.mode, &mut rule.strategy);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut rule.threshold, 1..=95)
+                        .suffix("%")
+                        .text(t("desk.low")),
+                );
+                ui.checkbox(&mut rule.muted, t("route.mute"));
+            });
+        }
+    });
+}
+fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Profile, auto: bool) {
+    ui.push_id(profile.id, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let id = profile.id;
+            let mut priority = policy.priorities.get(&id).copied().unwrap_or(50);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut priority)
+                        .range(1..=99)
+                        .prefix("#"),
+                )
+                .changed()
+            {
+                policy.priorities.insert(id, priority);
+            }
+            let mut manual = policy.manual_only.contains(&id);
+            if ui.checkbox(&mut manual, t("scheduler.manual")).changed() {
+                if manual {
+                    policy.manual_only.insert(id);
+                    policy.allowed.remove(&id);
+                } else {
+                    policy.manual_only.remove(&id);
+                }
+            }
+            if auto && profile.provider != ProviderId::Agy && !manual {
+                let mut selected = policy.allowed.contains(&id);
+                if ui
+                    .checkbox(&mut selected, t("scheduler.automatic"))
+                    .changed()
+                {
+                    if selected {
+                        policy.allowed.insert(id);
+                    } else {
+                        policy.allowed.remove(&id);
+                    }
+                }
+            }
+            ui.label(format!(
+                "{} · {}",
+                profile.provider.display_name(),
+                profile.display_name()
+            ));
+        });
+    });
+}
+pub fn account_rules(ui: &mut egui::Ui, settings: &mut AppSettings, profile: &Profile) {
+    let policy = &mut settings.quota_policy;
+    if let Some(group) = settings.groups.get(&profile.id) {
+        ui.small(t("route.groups"));
+        group_controls(ui, policy, group, settings.low_quota_threshold_percent);
+    } else {
+        ui.small(t("seven.group_hint"));
+    }
+    let auto = policy.mode == SwitchMode::Automatic
+        || policy
+            .rules
+            .values()
+            .any(|r| r.mode == SwitchMode::Automatic);
+    profile_controls(ui, policy, profile, auto);
 }

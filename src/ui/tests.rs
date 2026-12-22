@@ -27,10 +27,6 @@ fn colors_live_in_the_palette() {
                 concat!("rect,6.0,egui::Color32::", "WHITE"),
                 concat!("splat(cell)),0.0,egui::Color32::", "BLACK"),
             ][..],
-            "src/accounts.rs" => &[
-                concat!("Color32::", "from_rgb(r,g,b)"),
-                concat!("Color32::", "from_rgb(r/4,g/4,b/4)"),
-            ][..],
             _ => &[],
         };
         for s in literals {
@@ -315,7 +311,7 @@ fn compact_rows_and_controls_preserve_hit_targets() {
                 assert_eq!(toggle.rect.size(), vec2(48., 44.));
                 let mut value = String::new();
                 text_input(ui, label, &mut value, Some(label));
-                search_input(ui, &mut value);
+                search_input(ui, &mut value, label);
                 segmented(ui, &mut 0, &[(0, label), (1, label)]);
                 select(ui, label, &mut 0, &[(0, label), (1, label)]);
                 tabs(ui, &mut 0, &[label, label]);

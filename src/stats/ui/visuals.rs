@@ -10,7 +10,6 @@ enum Action {
 impl Dashboard {
     pub fn show(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading(translate("stats.title"));
             if !self.back.is_empty() && ui.button(translate("stats.back")).clicked() {
                 (self.filter, self.page) = self.back.pop().unwrap();
             }

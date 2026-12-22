@@ -1,4 +1,4 @@
-﻿use eframe::egui::{self, IconData};
+﻿use eframe::egui::IconData;
 use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -36,13 +36,6 @@ fn decode(bytes: &[u8]) -> IconData {
 
 pub fn window_icon() -> IconData {
     decode(png!(256))
-}
-
-pub fn sidebar_logo(ctx: &egui::Context) -> egui::TextureHandle {
-    let icon = decode(png!(64));
-    let size = [icon.width as usize, icon.height as usize];
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
-    ctx.load_texture("AISwitching", image, egui::TextureOptions::LINEAR)
 }
 
 pub fn tray_png(px: i32, warning: bool) -> &'static [u8] {
@@ -92,10 +85,9 @@ mod tests {
     }
 
     #[test]
-    fn window_sidebar_and_dpi_sizes() {
+    fn window_and_dpi_sizes() {
         let icon = window_icon();
         assert_eq!((icon.width, icon.height), (256, 256));
-        assert_eq!(sidebar_logo(&egui::Context::default()).size(), [64, 64]);
         for (px, size) in [(16, 16), (20, 24), (24, 24), (32, 32), (40, 48), (64, 64)] {
             let icon = decode(tray_png(px, false));
             assert_eq!((icon.width, icon.height), (size, size));

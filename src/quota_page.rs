@@ -1,0 +1,1324 @@
+use super::*;
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use egui::{Align2, FontId, Rect, Ui, pos2, vec2};
+use ui_theme as ds;
+
+fn position(today: NaiveDate, at: NaiveDateTime) -> f32 {
+    ((at.date() - today).num_days() as f32 + at.time().num_seconds_from_midnight() as f32 / 86400.)
+        / 7.
+}
+fn label_left(tick: f32, width: f32, end: f32) -> f32 {
+    if tick + ds::SM + width <= end {
+        tick + ds::SM
+    } else {
+        tick - ds::SM - width
+    }
+}
+fn day(d: NaiveDate) -> &'static str {
+    t([
+        "seven.mon",
+        "seven.tue",
+        "seven.wed",
+        "seven.thu",
+        "seven.fri",
+        "seven.sat",
+        "seven.sun",
+    ][d.weekday().num_days_from_monday() as usize])
+}
+fn main_window(pid: ProviderId, windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
+    let enabled = windows.iter().filter(|w| !w.disabled);
+    enabled
+        .clone()
+        .filter(|w| {
+            quota::is_seven_day_label(&w.label)
+                || pid == ProviderId::Agy && {
+                    let label = w.label.to_ascii_lowercase();
+                    label.contains("seven_day")
+                        || label.contains("7 day")
+                        || label
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|s| matches!(s, "week" | "weekly" | "7d" | "168h"))
+                }
+        })
+        .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
+        .or_else(|| enabled.max_by_key(|w| w.reset_at))
+}
+fn reason(
+    pid: ProviderId,
+    active: bool,
+    checking: bool,
+    expired: bool,
+    paused: Option<DateTime<Utc>>,
+    state: Option<&QuotaState>,
+) -> String {
+    if checking {
+        return t("ui.checking").into();
+    }
+    if expired
+        || matches!(state,Some(QuotaState::Message(m)) if i18n::matches("quota.mod.expired",m))
+    {
+        return t("seven.sign_in").into();
+    }
+    if let Some(at) = paused {
+        return tr!("ui.paused", time = at.with_timezone(&Local).format("%H:%M"));
+    }
+    state.map_or_else(|| t("seven.unchecked").into(), |s| message(s, pid, active))
+}
+
+struct Row {
+    profile: Profile,
+    active: bool,
+    attention: bool,
+    checking: bool,
+    low: bool,
+    name: String,
+    percent: String,
+    reset: Option<DateTime<Utc>>,
+    depletion: Option<DateTime<Utc>>,
+    forecast: String,
+    reason: String,
+    stale: Option<String>,
+    main: String,
+}
+impl Row {
+    fn endpoint(&self) -> bool {
+        matches!(self.profile.info.auth_kind.as_str(), "endpoint" | "apikey")
+    }
+    fn risk(&self) -> bool {
+        matches!((self.depletion,self.reset),(Some(a),Some(b)) if a<b)
+    }
+    fn new(c: &AppCore, p: &Profile, now: DateTime<Utc>, paused: Option<DateTime<Utc>>) -> Self {
+        let pid = p.provider;
+        let active = c.displayed_active_id(pid) == Some(p.id);
+        let checking = c.quota_loading.contains(&p.id);
+        let expired = discovery::expiry(&p.info).is_some_and(|d| d <= now);
+        let threshold = c.settings.threshold(p.id);
+        let entry = c
+            .quotas
+            .get(pid, p.id)
+            .filter(|_| p.info.auth_kind == "oauth");
+        let state = entry.map(|e| &e.report.state);
+        let stale = entry.filter(|e| e.error.is_some() || quota::cache::stale(&e.report, now));
+        let mut attention = expired || stale.is_some();
+        let window = match state {
+            Some(QuotaState::Ok {
+                windows,
+                limit_reached,
+                ..
+            }) => {
+                attention |= *limit_reached
+                    || windows
+                        .iter()
+                        .any(|w| !w.disabled && w.remaining_percent < threshold);
+                main_window(pid, windows)
+            }
+            _ => {
+                attention |= state.is_some();
+                None
+            }
+        };
+        let reset = window.and_then(|w| w.reset_at);
+        let depletion = entry
+            .zip(window)
+            .filter(|_| stale.is_none())
+            .and_then(|(e, w)| e.history.depletion(w, now));
+        let forecast = match depletion.zip(reset) {
+            Some((at, r)) if at < r => tr!(
+                "seven.risk",
+                when = format_local_short(at),
+                reset = format_local_short(r)
+            ),
+            Some(_) => t("seven.safe").into(),
+            None => t("seven.unknown").into(),
+        };
+        let reason = if window.is_some() && reset.is_none() {
+            t("seven.no_reset").into()
+        } else {
+            reason(
+                pid,
+                active,
+                checking,
+                expired,
+                paused,
+                entry
+                    .and_then(|e| e.error.as_ref())
+                    .map(|r| &r.state)
+                    .or(state),
+            )
+        };
+        Self {
+            profile: p.clone(),
+            active,
+            attention,
+            checking,
+            low: window.is_some_and(|w| w.remaining_percent < threshold),
+            name: cockpit::name(p, c.settings.privacy),
+            percent: window.map_or_else(|| "–".into(), |w| format!("{:.0}%", w.remaining_percent)),
+            main: window.map_or_else(String::new, |w| i18n::relocalize(&w.label)),
+            reset,
+            depletion,
+            forecast,
+            reason,
+            stale: stale.map(|e| {
+                tr!(
+                    "seven.stale",
+                    minutes = (now - e.report.fetched_at).num_minutes().max(0)
+                )
+            }),
+        }
+    }
+}
+enum Line {
+    Tool(ProviderId),
+    Account(Row),
+}
+#[derive(PartialEq)]
+struct Stamp(
+    Uuid,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    bool,
+);
+fn stamp(c: &AppCore, p: &Profile) -> Stamp {
+    let e = c.quotas.get(p.provider, p.id);
+    Stamp(
+        p.id,
+        p.updated_at,
+        p.last_used,
+        e.map(|e| e.report.fetched_at),
+        e.and_then(|e| e.error.as_ref().map(|r| r.fetched_at)),
+        c.quota_loading.contains(&p.id),
+    )
+}
+#[derive(Default)]
+pub(super) struct Schedule {
+    pub overlay: bool,
+    lines: Arc<Vec<Line>>,
+    stamps: Vec<Stamp>,
+    settings: Option<AppSettings>,
+    filter: ProfileFilter,
+    group: String,
+    archived: bool,
+    active: HashMap<ProviderId, Uuid>,
+    minute: i64,
+    lang: &'static str,
+    paused: [Option<DateTime<Utc>>; 3],
+}
+impl Schedule {
+    fn rows(
+        &mut self,
+        c: &AppCore,
+        filter: &ProfileFilter,
+        group: &str,
+        archived: bool,
+        now: DateTime<Utc>,
+    ) -> Arc<Vec<Line>> {
+        let profiles = c.vault.profiles();
+        let minute = now.timestamp() / 60;
+        let active = c.active_map();
+        let paused = ALL_PROVIDERS.map(|pid| c.scheduler.blocked_until(pid, &c.quotas, now));
+        if self.settings.as_ref() == Some(&c.settings)
+            && self.minute == minute
+            && self.active == active
+            && self.paused == paused
+            && self.lang == t("seven.title")
+            && self.filter == *filter
+            && self.group == group
+            && self.archived == archived
+            && self.stamps.len() == profiles.len()
+            && self
+                .stamps
+                .iter()
+                .zip(profiles)
+                .all(|(s, p)| *s == stamp(c, p))
+        {
+            return self.lines.clone();
+        }
+        self.stamps = profiles.iter().map(|p| stamp(c, p)).collect();
+        self.settings = Some(c.settings.clone());
+        self.minute = minute;
+        self.active = active;
+        self.paused = paused;
+        self.lang = t("seven.title");
+        self.filter = filter.clone();
+        self.group = group.into();
+        self.archived = archived;
+        let reports = profiles
+            .iter()
+            .filter_map(|p| {
+                let e = c.quotas.get(p.provider, p.id)?;
+                Some((
+                    p.id,
+                    if filter.sort == ProfileSort::Health {
+                        e.error.as_ref().unwrap_or(&e.report)
+                    } else {
+                        &e.report
+                    }
+                    .clone(),
+                ))
+            })
+            .collect();
+        let mut sorted = store::filter_and_sort_profiles(profiles, filter, &reports);
+        sorted.retain(|p| {
+            c.settings.archived.contains(&p.id) == archived
+                && (group.is_empty() || c.settings.groups.get(&p.id).is_some_and(|g| g == group))
+        });
+        sorted.sort_by_key(|p| {
+            (
+                self.active.get(&p.provider) != Some(&p.id),
+                filter.sort == ProfileSort::Default && !c.settings.favorites.contains(&p.id),
+            )
+        });
+        let mut lines = vec![];
+        for (pid, pause) in ALL_PROVIDERS.into_iter().zip(paused) {
+            let mut accounts = sorted.iter().filter(|p| p.provider == pid).peekable();
+            if accounts.peek().is_none() {
+                continue;
+            }
+            lines.push(Line::Tool(pid));
+            lines.extend(accounts.map(|p| Line::Account(Row::new(c, p, now, pause))));
+        }
+        self.lines = Arc::new(lines);
+        self.lines.clone()
+    }
+}
+
+struct Columns {
+    account: Rect,
+    percent: Rect,
+    axis: Rect,
+}
+impl Columns {
+    fn new(r: Rect) -> Self {
+        let col = |a, b| Rect::from_x_y_ranges(r.left() + a..=r.left() + b, r.y_range());
+        Self {
+            account: col(0., 210.),
+            percent: col(222., 286.),
+            axis: col(298., r.width()),
+        }
+    }
+}
+fn cell(ui: &Ui, r: Rect, text: &str, font: FontId, color: Color32, align: Align2) {
+    let painter = ui.painter_at(r);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
+    let g = painter.layout_job(job);
+    let pos = align.align_size_within_rect(g.size(), r).min;
+    painter.galley(pos, g, color);
+}
+fn small() -> FontId {
+    FontId::proportional(ds::SECONDARY)
+}
+fn axis_header(ui: &mut Ui, today: NaiveDate) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::hover());
+    let cols = Columns::new(r);
+    let p = ds::palette(ui);
+    cell(
+        ui,
+        cols.account,
+        t("seven.account"),
+        small(),
+        p.text_muted,
+        Align2::LEFT_CENTER,
+    );
+    cell(
+        ui,
+        cols.percent,
+        t("seven.left"),
+        small(),
+        p.text_muted,
+        Align2::RIGHT_CENTER,
+    );
+    let w = cols.axis.width() / 7.;
+    for i in 0..7 {
+        let d = today + chrono::Duration::days(i);
+        let a = cols.axis.left() + w * i as f32;
+        let rect = Rect::from_x_y_ranges(a..=a + w, r.y_range());
+        cell(
+            ui,
+            rect,
+            &format!("{} {}", day(d), d.day()),
+            small(),
+            p.text_muted,
+            Align2::CENTER_CENTER,
+        );
+    }
+}
+fn grid(ui: &Ui, axis: Rect, now: f32) {
+    let p = ds::palette(ui);
+    for i in 0..7 {
+        ui.painter().vline(
+            axis.left() + axis.width() * i as f32 / 7.,
+            axis.y_range(),
+            Stroke::new(1_f32, p.divider),
+        );
+    }
+    ui.painter().vline(
+        axis.left() + axis.width() * now,
+        axis.y_range(),
+        Stroke::new(1_f32, p.accent),
+    );
+}
+fn paint_row(
+    ui: &Ui,
+    r: Rect,
+    row: &Row,
+    selected: bool,
+    hover: bool,
+    now: DateTime<Utc>,
+    endpoint: Option<String>,
+) -> String {
+    let cols = Columns::new(r);
+    let p = ds::palette(ui);
+    let bg = if hover {
+        p.surface_hover
+    } else if selected {
+        p.row_selected
+    } else {
+        p.canvas
+    };
+    let paint = ui.painter_at(r);
+    paint.rect_filled(r, ds::RADIUS, bg);
+    if row.active {
+        paint.circle_filled(pos2(r.left() + 9., r.center().y), 4., p.active_dot);
+    }
+    let mut name = cols.account;
+    name.min.x += 20.;
+    if let Some(age) = &row.stale {
+        let mut bottom = name;
+        bottom.min.y = r.center().y;
+        name.max.y = r.center().y;
+        cell(ui, bottom, age, small(), p.text_muted, Align2::LEFT_CENTER);
+    }
+    cell(
+        ui,
+        name,
+        &row.name,
+        FontId::proportional(ds::BODY),
+        p.text,
+        Align2::LEFT_CENTER,
+    );
+    cell(
+        ui,
+        cols.percent,
+        &row.percent,
+        FontId::monospace(ds::BODY),
+        if row.low { p.warning } else { p.text_strong },
+        Align2::RIGHT_CENTER,
+    );
+    let axis = cols.axis;
+    let today = now.with_timezone(&Local).date_naive();
+    let fraction = |dt: DateTime<Utc>| position(today, dt.with_timezone(&Local).naive_local());
+    let current = fraction(now);
+    grid(ui, axis, current);
+    let start = axis.left() + axis.width() * current;
+    let Some(reset) = row.reset.filter(|_| endpoint.is_none()) else {
+        let text = endpoint.unwrap_or_else(|| row.reason.clone());
+        let area = Rect::from_x_y_ranges(start + ds::SM..=axis.right(), axis.y_range());
+        cell(ui, area, &text, small(), p.text_muted, Align2::LEFT_CENTER);
+        return text;
+    };
+    let x = |dt| axis.left() + axis.width() * fraction(dt).clamp(current, 1.);
+    let tick = x(reset).min(axis.right() - 1.);
+    let y = axis.center().y;
+    let dt = reset.with_timezone(&Local);
+    let label = if fraction(reset) >= 1. || reset <= now {
+        dt.format("%d/%m %H:%M").to_string()
+    } else {
+        format!("{} {}", day(dt.date_naive()), dt.format("%H:%M"))
+    };
+    let g = paint.layout_no_wrap(label.clone(), FontId::monospace(ds::SECONDARY), p.text);
+    let left = label_left(tick, g.size().x, axis.right());
+    // Keep a late reset label above the bar so it cannot hide a short hatch.
+    let before = left < tick;
+    let bar = |a, b| {
+        Rect::from_x_y_ranges(
+            a..=b,
+            if before {
+                y + 1.0..=y + 15.
+            } else {
+                y - 9.0..=y + 9.
+            },
+        )
+    };
+    let end = row
+        .depletion
+        .filter(|_| row.risk())
+        .map(x)
+        .unwrap_or(tick)
+        .min(tick);
+    let color = if row.active {
+        p.bar_active
+    } else {
+        p.bar_other
+    };
+    if end > start {
+        paint.rect_filled(
+            bar(start, end),
+            ds::RADIUS,
+            if row.stale.is_some() {
+                color.gamma_multiply(0.5)
+            } else {
+                color
+            },
+        );
+    }
+    if row.risk() {
+        ds::hatch(&paint, bar(end, tick), p.hatch);
+    }
+    paint.vline(tick, y - 14.0..=y + 14., Stroke::new(2_f32, p.text_strong));
+    let top = if before {
+        y - g.size().y - 1.
+    } else {
+        y - g.size().y / 2.
+    };
+    let rect = Rect::from_min_size(pos2(left, top), g.size());
+    paint.rect_filled(rect.expand(1.), 2., bg);
+    paint.galley(rect.min, g, p.text);
+    label
+}
+
+impl App {
+    fn add_account(&mut self, ui: &mut Ui) {
+        if ds::enabled_primary(ui, !self.stats.privacy, t("ui.add_account")).clicked() {
+            self.login_session = None;
+            self.login_handled = false;
+            self.modal = Some(Modal::AddAccount {
+                provider: ProviderId::Codex,
+            });
+        }
+    }
+    fn clear_filters(&mut self) {
+        self.filter = Default::default();
+        self.desk.archived = false;
+        self.desk.group.clear();
+    }
+    pub(super) fn quota_actions(&mut self, ui: &mut Ui) {
+        self.add_account(ui);
+        self.import_menu(ui);
+        let busy = {
+            let c = self.core.lock().unwrap();
+            !c.quota_loading.is_empty() || ALL_PROVIDERS.iter().any(|&pid| c.scheduler.busy(pid))
+        };
+        if ui
+            .add_enabled_ui(!busy, |ui| {
+                ds::button(
+                    ui,
+                    t(if busy {
+                        "ui.checking"
+                    } else {
+                        "seven.check_all"
+                    }),
+                )
+            })
+            .inner
+            .clicked()
+        {
+            let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+        }
+        ui.menu_button(ds::semibold(t("seven.filter")), |ui| {
+            ui.set_width(300.);
+            ds::search_input(ui, &mut self.filter.query, t("ui.search_profiles"));
+            let mut tags = vec![(None, t("ui.all_tags"))];
+            tags.extend(
+                ALL_COLOR_TAGS
+                    .into_iter()
+                    .filter(|tag| *tag != ColorTag::None)
+                    .map(|tag| (Some(tag), tag.label())),
+            );
+            ds::select(ui, t("ui.color_tag"), &mut self.filter.color_tag, &tags);
+            ds::select(
+                ui,
+                t("seven.sort"),
+                &mut self.filter.sort,
+                &ProfileSort::ALL.map(|s| (s, s.label())),
+            );
+            if !self.stats.privacy {
+                let c = self.core.lock().unwrap();
+                let mut choices = vec![(String::new(), t("desk.all"))];
+                choices.extend(
+                    c.settings
+                        .groups
+                        .values()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .map(|g| (g.clone(), g.as_str())),
+                );
+                ds::select(ui, t("desk.group"), &mut self.desk.group, &choices);
+            }
+            ds::toggle_row(ui, &mut self.desk.archived, t("desk.archived"), None);
+            if ds::quiet_button(ui, t("ui.clear_filters")).clicked() {
+                self.clear_filters();
+            }
+        });
+    }
+    fn chips(&mut self, ui: &mut Ui) {
+        if self.filter == ProfileFilter::default()
+            && !self.desk.archived
+            && self.desk.group.is_empty()
+        {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut remove = |s: &str| ds::quiet_button(ui, &format!("{s} ×")).clicked();
+            if !self.filter.query.is_empty() && remove(&self.filter.query) {
+                self.filter.query.clear();
+            }
+            if let Some(tag) = self.filter.color_tag
+                && remove(tag.label())
+            {
+                self.filter.color_tag = None;
+            }
+            if self.filter.sort != ProfileSort::Default && remove(self.filter.sort.label()) {
+                self.filter.sort = ProfileSort::Default;
+            }
+            if !self.desk.group.is_empty() && remove(&self.desk.group) {
+                self.desk.group.clear();
+            }
+            if self.desk.archived && remove(t("desk.archived")) {
+                self.desk.archived = false;
+            }
+        });
+    }
+    fn tool_line(&self, ui: &Ui, r: Rect, pid: ProviderId) {
+        let c = self.core.lock().unwrap();
+        let mut labels = vec![c.local_status(pid).to_string()];
+        if let Some(s) = c.statuses.get(&pid) {
+            labels.push(
+                t(if s.installed {
+                    "ui.installed"
+                } else {
+                    "ui.missing"
+                })
+                .into(),
+            );
+            if !c.settings.privacy {
+                if pid == ProviderId::Agy && !s.logged_in {
+                    labels.push(agy_read_message(
+                        s.warning.as_deref(),
+                        c.running_procs.get(&pid).is_some_and(|p| !p.is_empty()),
+                    ));
+                } else if let Some(w) = &s.warning {
+                    labels.push(w.clone());
+                }
+            }
+        }
+        if pid == ProviderId::Codex
+            && let Some(mode) = &c.codex_mode
+        {
+            labels.push(mode.clone());
+        }
+        if let Some(at) = c.scheduler.blocked_until(pid, &c.quotas, Utc::now()) {
+            labels.insert(
+                0,
+                tr!("ui.paused", time = at.with_timezone(&Local).format("%H:%M")),
+            );
+        }
+        let p = ds::palette(ui);
+        let mut top = r;
+        top.max.y = r.center().y + 1.;
+        cell(
+            ui,
+            top,
+            pid.display_name(),
+            FontId::new(ds::SECTION, ds::named("semibold")),
+            p.text_strong,
+            Align2::LEFT_CENTER,
+        );
+        let mut bottom = r;
+        bottom.min.y = top.max.y;
+        cell(
+            ui,
+            bottom,
+            &labels.join(" · "),
+            small(),
+            p.text_muted,
+            Align2::LEFT_CENTER,
+        );
+    }
+    pub(super) fn quota_page(&mut self, ui: &mut Ui) {
+        self.chips(ui);
+        let now = Utc::now();
+        let (lines, empty, compact) = {
+            let c = self.core.lock().unwrap();
+            (
+                self.desk.schedule.rows(
+                    &c,
+                    &self.filter,
+                    &self.desk.group,
+                    self.desk.archived,
+                    now,
+                ),
+                c.vault.profiles().is_empty(),
+                c.settings.compact,
+            )
+        };
+        let accounts = || {
+            lines.iter().enumerate().filter_map(|(i, l)| match l {
+                Line::Account(row) => Some((i, row)),
+                _ => None,
+            })
+        };
+        let Some(first) = accounts().min_by_key(|(_, r)| (!r.attention, !r.active && !r.attention))
+        else {
+            self.desk.schedule.overlay = false;
+            if empty {
+                ds::empty_state(ui, t("seven.empty"), t("seven.hint"), |ui| {
+                    self.import_menu(ui);
+                    self.add_account(ui);
+                });
+            } else {
+                ds::empty_state(ui, t("ui.no_matches"), "", |ui| {
+                    if ds::button(ui, t("ui.clear_filters")).clicked() {
+                        self.clear_filters();
+                    }
+                });
+            }
+            return;
+        };
+        let mut selected = accounts()
+            .find(|(_, r)| Some(r.profile.id) == self.desk.detail)
+            .unwrap_or(first);
+        let wide = ui.ctx().screen_rect().width() >= 1100.;
+        let mut moved = false;
+        if !ui.ctx().wants_keyboard_input()
+            && !self.desk.busy()
+            && self.modal.is_none()
+            && (wide || !self.desk.schedule.overlay)
+        {
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown))
+                && let Some(next) = accounts().find(|(i, _)| *i > selected.0)
+            {
+                selected = next;
+                moved = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
+                && let Some(prev) = accounts().take_while(|(i, _)| *i < selected.0).last()
+            {
+                selected = prev;
+                moved = true;
+            }
+        }
+        if !wide
+            && !self.desk.schedule.overlay
+            && !self.desk.busy()
+            && self.modal.is_none()
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            self.desk.schedule.overlay = true;
+        }
+        self.desk.detail = Some(selected.1.profile.id);
+        let mut open = wide || self.desk.schedule.overlay;
+        ds::detail_panel(ui, &mut open, |ui| {
+            let mut body = |ui: &mut Ui| {
+                ui.push_id(selected.1.profile.id, |ui| {
+                    self.account_panel(ui, selected.1)
+                });
+            };
+            if wide {
+                egui::ScrollArea::vertical()
+                    .id_salt("account_detail")
+                    .auto_shrink([false, false])
+                    .show(ui, body);
+            } else {
+                body(ui);
+            }
+        });
+        self.desk.schedule.overlay = !wide
+            && open
+            && self.page == ActivePage::Quota
+            && self.modal.is_none()
+            && self.pre_switch_rx.is_none();
+        let h = if compact { 40. } else { 48. };
+        axis_header(ui, now.with_timezone(&Local).date_naive());
+        let max = (ui.available_height() - 90.).max(h);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("seven_days")
+                .max_height(max)
+                .auto_shrink([false, false]);
+            if moved {
+                scroll = scroll
+                    .vertical_scroll_offset((selected.0 as f32 * h - (max - h) * 0.5).max(0.));
+            }
+            scroll.show_rows(ui, h, lines.len(), |ui, range| {
+                for i in range {
+                    match &lines[i] {
+                        Line::Tool(pid) => {
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), h),
+                                egui::Sense::hover(),
+                            );
+                            self.tool_line(ui, rect, *pid);
+                        }
+                        Line::Account(row) => {
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), h),
+                                egui::Sense::click(),
+                            );
+                            let chosen = i == selected.0;
+                            let endpoint = row
+                                .endpoint()
+                                .then(|| self.live_status(&row.profile, ui.ctx(), false));
+                            let reset =
+                                paint_row(ui, rect, row, chosen, response.hovered(), now, endpoint);
+                            let label = format!(
+                                "{} · {} · {reset} · {}",
+                                row.name, row.percent, row.forecast
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    chosen,
+                                    &label,
+                                )
+                            });
+                            if response.clicked() {
+                                self.desk.detail = Some(row.profile.id);
+                                self.desk.schedule.overlay = !wide;
+                                response.surrender_focus();
+                                ui.ctx().request_repaint();
+                            }
+                            response.on_hover_text(label);
+                        }
+                    }
+                }
+            });
+        });
+        self.legend(ui);
+    }
+    fn legend(&mut self, ui: &mut Ui) {
+        let p = ds::palette(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 20.;
+            for (i, key) in ["desk.in_use", "seven.dry", "seven.reset"]
+                .into_iter()
+                .enumerate()
+            {
+                let (r, _) = ui.allocate_exact_size(
+                    vec2(if i == 2 { 2. } else { 22. }, 12.),
+                    egui::Sense::hover(),
+                );
+                match i {
+                    0 => {
+                        ui.painter().rect_filled(r, 3., p.bar_active);
+                    }
+                    1 => ds::hatch(ui.painter(), r, p.hatch),
+                    _ => {
+                        ui.painter().rect_filled(r, 0., p.text_strong);
+                    }
+                }
+                ui.label(
+                    RichText::new(t(key))
+                        .size(ds::SECONDARY)
+                        .color(p.text_muted),
+                );
+            }
+            ui.label(
+                RichText::new(t("seven.legend"))
+                    .size(ds::SECONDARY)
+                    .color(p.text_muted),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            let count = self
+                .sessions_state
+                .lock()
+                .unwrap()
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.in_tab(sessions::SessionTab::Working)
+                        || s.activity.attention() && s.status != SessionStatus::Finished
+                })
+                .count();
+            let terminals = self.core.lock().unwrap().terminals.len();
+            if ds::quiet_button(ui, &format!("{} · {count}", t("seven.open"))).clicked() {
+                self.open_sessions(None, None, None);
+            }
+            if terminals > 0 {
+                ui.label(format!("{}: {terminals}", t("desk.active_terminals")));
+            }
+            if let Some(n) = self.stats.today_tokens()
+                && ds::quiet_button(
+                    ui,
+                    &format!("{} · {}", t("desk.today"), sessions::format_token_count(n)),
+                )
+                .clicked()
+            {
+                self.stats.filter_day(Local::now().date_naive());
+                self.go(ActivePage::Stats);
+            }
+            if let Some(week) = self.stats.week() {
+                ui.menu_button(ds::semibold(t("desk.trend")), |ui| {
+                    let peak = week.iter().copied().max().unwrap_or(0).max(1) as f32;
+                    for (i, n) in week.into_iter().enumerate() {
+                        let (track, _) =
+                            ui.allocate_exact_size(vec2(180., ds::SM), egui::Sense::hover());
+                        let fill = Rect::from_min_size(
+                            track.min,
+                            vec2(track.width() * n as f32 / peak, track.height()),
+                        );
+                        ui.painter().rect_filled(track, ds::RADIUS, p.divider);
+                        ui.painter().rect_filled(fill, ds::RADIUS, p.bar_active);
+                        let date = Local::now().date_naive() - chrono::Duration::days(6 - i as i64);
+                        if ds::quiet_button(
+                            ui,
+                            &format!("{date} · {}", sessions::format_token_count(n)),
+                        )
+                        .clicked()
+                        {
+                            self.stats.filter_day(date);
+                            self.go(ActivePage::Stats);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn menu_entries(
+    active: bool,
+    archived: bool,
+    oauth: bool,
+    pinned: bool,
+    private: bool,
+) -> Vec<&'static str> {
+    let mut keys = vec![
+        "desk.sessions",
+        "main.stats",
+        if pinned { "desk.unpin" } else { "desk.pin" },
+    ];
+    if archived {
+        keys.push("desk.restore");
+    } else if !active {
+        keys.push("desk.archive");
+    }
+    if !private {
+        if active {
+            keys.push("ui.update_current");
+        }
+        if oauth {
+            keys.push("seven.login");
+        }
+        keys.extend(["ui.edit", "desk.group", "ui.delete"]);
+    }
+    keys
+}
+impl App {
+    fn more(&mut self, ui: &mut Ui, row: &Row, s: &AppSettings) {
+        let p = &row.profile;
+        let id = p.id;
+        let archived = s.archived.contains(&id);
+        let pinned = s.favorites.contains(&id);
+        ui.menu_button(ds::semibold(t("seven.more")), |ui| {
+            for key in menu_entries(
+                row.active,
+                archived,
+                p.info.auth_kind == "oauth",
+                pinned,
+                s.privacy,
+            ) {
+                if key == "desk.group" {
+                    let mut group = s.groups.get(&id).cloned().unwrap_or_default();
+                    if ds::text_input(ui, t(key), &mut group, None).changed() {
+                        group = group.chars().take(48).collect();
+                        self.edit_preferences(|s| {
+                            if group.is_empty() {
+                                s.groups.remove(&id);
+                            } else {
+                                s.groups.insert(id, group);
+                            }
+                        });
+                    }
+                    continue;
+                }
+                let response = if key == "ui.delete" {
+                    ui.add(ds::danger_button(ui, t(key)))
+                } else {
+                    ds::button(ui, t(key))
+                };
+                if !response.clicked() {
+                    continue;
+                }
+                ui.close_menu();
+                match key {
+                    "desk.sessions" => self.open_sessions(Some(p.provider), Some(id), None),
+                    "main.stats" => {
+                        self.stats.filter_profile(id);
+                        self.go(ActivePage::Stats);
+                    }
+                    "desk.pin" | "desk.unpin" => self.edit_preferences(|s| {
+                        if pinned {
+                            s.favorites.remove(&id);
+                        } else {
+                            s.favorites.insert(id);
+                        }
+                    }),
+                    "desk.archive" | "desk.restore" => {
+                        self.edit_preferences(|s| {
+                            if archived {
+                                s.archived.remove(&id);
+                            } else {
+                                s.archived.insert(id);
+                            }
+                        });
+                        self.desk.archived = !archived;
+                    }
+                    "ui.update_current" => self.action_update_from_current(p.provider, id, &p.name),
+                    "seven.login" => {
+                        self.modal = Some(Modal::AddAccount {
+                            provider: p.provider,
+                        })
+                    }
+                    "ui.edit" => {
+                        self.modal = Some(Modal::EditProfile {
+                            id,
+                            name: p.name.clone(),
+                            note: p.note.clone().unwrap_or_default(),
+                            color_tag: p.color_tag,
+                        })
+                    }
+                    "ui.delete" => {
+                        self.modal = Some(Modal::ConfirmDelete {
+                            id,
+                            name: p.name.clone(),
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+    }
+    fn account_panel(&mut self, ui: &mut Ui, row: &Row) {
+        let p = &row.profile;
+        let id = p.id;
+        let pid = p.provider;
+        let palette = ds::palette(ui);
+        let (s, entry) = {
+            let c = self.core.lock().unwrap();
+            (c.settings.clone(), c.quotas.get(pid, id).cloned())
+        };
+        let e = entry.as_ref();
+        ui.colored_label(
+            palette.text_muted,
+            format!("{} · {}", pid.display_name(), cockpit::plan_label(p, e)),
+        );
+        ui.add(egui::Label::new(ds::semibold(&row.name).size(ds::PANEL)).wrap());
+        if !s.privacy {
+            if let Some(email) = p
+                .info
+                .email
+                .as_ref()
+                .or(p.label.as_ref())
+                .filter(|email| **email != row.name && !row.endpoint())
+            {
+                ui.label(i18n::profile_label(email));
+            }
+            if p.name != row.name {
+                ui.label(&p.name);
+            }
+            if let Some(note) = &p.note {
+                ui.label(note);
+            }
+            if let Some(group) = s.groups.get(&id) {
+                ui.small(group);
+            }
+            if s.favorites.contains(&id) {
+                ui.small(t("desk.pinned"));
+            }
+            if p.color_tag != ColorTag::None {
+                ui.small(p.color_tag.label());
+            }
+        }
+        if row.endpoint() {
+            ui.label(t("seven.endpoint"));
+            if !s.privacy {
+                if let Some(url) = &p.info.base_url {
+                    let key = ui.id().with("hide_url");
+                    let hidden = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+                    if ds::quiet_button(
+                        ui,
+                        t(if hidden {
+                            "seven.show_url"
+                        } else {
+                            "seven.hide_url"
+                        }),
+                    )
+                    .clicked()
+                    {
+                        ui.data_mut(|d| d.insert_temp(key, !hidden));
+                    }
+                    if !hidden {
+                        ui.label(tr!(
+                            "ui.endpoint_info",
+                            url = url,
+                            model = p.info.model.as_deref().unwrap_or("–")
+                        ));
+                    }
+                }
+                let refresh = ds::button(ui, t("seven.probe"))
+                    .on_hover_text(t("ep.probe"))
+                    .clicked();
+                ui.label(ds::mono(self.live_status(p, ui.ctx(), refresh)));
+                self.endpoint_panel(ui, p);
+            }
+        } else {
+            if pid == ProviderId::Agy && !row.main.is_empty() {
+                ui.label(ds::semibold(&row.main));
+            }
+            ui.colored_label(
+                if row.risk() {
+                    palette.warning
+                } else {
+                    palette.text_muted
+                },
+                &row.forecast,
+            );
+            if row.reset.is_none() {
+                ui.label(&row.reason);
+            }
+            if row.reset.is_some() && discovery::expiry(&p.info).is_some_and(|at| at <= Utc::now())
+            {
+                ui.label(t("seven.sign_in"));
+            }
+            if let Some(e) = e {
+                if let QuotaState::Ok { windows, .. } = &e.report.state {
+                    for w in windows {
+                        let label = if quota::is_five_hour_label(&w.label) && pid != ProviderId::Agy
+                        {
+                            t("seven.short").into()
+                        } else if quota::is_seven_day_label(&w.label) {
+                            t("stats.week").into()
+                        } else {
+                            i18n::relocalize(&w.label)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(label);
+                            let text = if w.disabled {
+                                t("seven.disabled").into()
+                            } else {
+                                format!(
+                                    "{:.0}% · {}",
+                                    w.remaining_percent,
+                                    w.reset_at
+                                        .map(format_local_short)
+                                        .unwrap_or_else(|| "–".into())
+                                )
+                            };
+                            ui.label(ds::mono(text));
+                        });
+                    }
+                }
+                ui.label(
+                    ds::mono(e.age(Utc::now()))
+                        .size(ds::SECONDARY)
+                        .color(palette.text_muted),
+                );
+                render_cached_error(ui, e, pid, row.active);
+            }
+        }
+        ui.separator();
+        if ds::enabled_primary(
+            ui,
+            !row.active && !s.archived.contains(&id),
+            t(if row.active {
+                "desk.in_use"
+            } else {
+                "seven.switch"
+            }),
+        )
+        .clicked()
+        {
+            self.action_request_switch(pid, id, ui.ctx());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !row.endpoint()
+                && ui
+                    .add_enabled_ui(!row.checking, |ui| {
+                        ds::button(
+                            ui,
+                            t(if row.checking {
+                                "ui.checking"
+                            } else {
+                                "seven.check"
+                            }),
+                        )
+                    })
+                    .inner
+                    .clicked()
+            {
+                self.start_quota_check(p, ui.ctx());
+            }
+            self.more(ui, row, &s);
+        });
+        ui.separator();
+        let sessions: Vec<_> = self
+            .sessions_state
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|v| {
+                v.tool == pid && v.profile_id == Some(id) && v.status != SessionStatus::Finished
+            })
+            .map(|v| {
+                (
+                    v.key(),
+                    if s.privacy {
+                        "•••".into()
+                    } else {
+                        v.title.clone()
+                    },
+                    if s.privacy || v.project_dir.is_none() {
+                        v.activity.label(v.status).to_owned()
+                    } else {
+                        format!(
+                            "{} · {}",
+                            v.activity.label(v.status),
+                            session_ui::project_text(v)
+                        )
+                    },
+                )
+            })
+            .collect();
+        if ds::quiet_button(ui, &format!("{} · {}", t("seven.open"), sessions.len())).clicked() {
+            self.open_sessions(Some(pid), Some(id), None);
+        }
+        for (key, title, status) in sessions {
+            if ds::list_row(ui, false, &title, "", &status).clicked() {
+                self.open_session(key);
+            }
+        }
+        ui.collapsing(ds::semibold(t("seven.routing")), |ui| {
+            if let Some(pool) = scheduler::pool(&self.core.lock().unwrap(), pid) {
+                pool.show(ui);
+            } else {
+                ui.label(t("seven.no_route"));
+            }
+        });
+        ui.collapsing(ds::semibold(t("seven.history")), |ui| {
+            if !s.privacy {
+                ui.label(ds::mono(
+                    p.last_used
+                        .map(|dt| tr!("ui.last_used", time = format_local_dt(dt)))
+                        .unwrap_or_else(|| t("ui.never_used").into()),
+                ));
+            }
+            self.account_history(ui, p, e, &s);
+            if let Some(e) = e {
+                self.stats.quota(ui, id, &e.report);
+            }
+            for line in self.health(&self.core.lock().unwrap(), p) {
+                ui.small(line);
+            }
+        });
+        if !s.privacy && p.info.auth_kind == "oauth" {
+            ui.collapsing(ds::semibold(t("seven.rules")), |ui| {
+                let mut next = s.clone();
+                scheduler::account_rules(ui, &mut next, p);
+                if s.quota_policy != next.quota_policy {
+                    self.edit_preferences(|s| s.quota_policy = next.quota_policy);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wall_clock_days_and_label_bounds() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        for offset in 0..=7 {
+            let date = today + chrono::Duration::days(offset);
+            assert_eq!(
+                position(today, date.and_hms_opt(0, 0, 0).unwrap()),
+                offset as f32 / 7.
+            );
+            assert_eq!(
+                position(today, date.and_hms_opt(12, 0, 0).unwrap()),
+                (offset as f32 + 0.5) / 7.
+            );
+        }
+        for tick in [0., 100., 256., 320., 359.] {
+            let x = label_left(tick, 92., 360.);
+            assert!(x >= 0. && x + 92. <= 360.);
+            assert!(x >= tick + 8. || x + 92. <= tick - 8.);
+        }
+    }
+    #[test]
+    fn windows_and_reasons() {
+        let now = Utc::now();
+        let window = |label: &str, pct, h| QuotaWindow {
+            label: label.into(),
+            remaining_percent: pct,
+            reset_at: Some(now + chrono::Duration::hours(h)),
+            disabled: false,
+        };
+        let mut windows = [
+            window("5h", 1., 5),
+            window("seven_day", 50., 2),
+            window("Model (weekly)", 10., 3),
+        ];
+        assert_eq!(main_window(ProviderId::Codex, &windows), Some(&windows[1]));
+        assert_eq!(main_window(ProviderId::Agy, &windows), Some(&windows[2]));
+        windows[1].disabled = true;
+        assert_eq!(main_window(ProviderId::Claude, &windows), Some(&windows[0]));
+        assert!(main_window(ProviderId::Codex, &[]).is_none());
+        let why = |busy, expired, pause, state| {
+            reason(ProviderId::Claude, true, busy, expired, pause, state)
+        };
+        assert_eq!(why(false, false, None, None), t("seven.unchecked"));
+        assert_eq!(why(true, false, None, None), t("ui.checking"));
+        assert_eq!(why(false, true, None, None), t("seven.sign_in"));
+        assert!(
+            why(false, false, Some(now), None)
+                .contains(&now.with_timezone(&Local).format("%H:%M").to_string())
+        );
+        assert_eq!(
+            why(
+                false,
+                false,
+                None,
+                Some(&QuotaState::Error("fixture".into()))
+            ),
+            "fixture"
+        );
+    }
+    #[test]
+    fn inventory_for_account_states() {
+        for (pid, active, archived, oauth) in [
+            (ProviderId::Codex, true, false, true),
+            (ProviderId::Claude, false, false, true),
+            (ProviderId::Claude, false, true, true),
+            (ProviderId::Codex, false, false, false),
+            (ProviderId::Agy, false, false, true),
+        ] {
+            let keys = menu_entries(active, archived, oauth, archived, false);
+            assert_eq!(keys.last(), Some(&"ui.delete"), "{pid:?}");
+            for key in [
+                "desk.sessions",
+                "main.stats",
+                "ui.edit",
+                "desk.group",
+                if archived { "desk.unpin" } else { "desk.pin" },
+            ] {
+                assert!(keys.contains(&key));
+            }
+            assert_eq!(keys.contains(&"desk.archive"), !active && !archived);
+            assert_eq!(keys.contains(&"desk.restore"), archived);
+            assert_eq!(keys.contains(&"seven.login"), oauth);
+            assert_eq!(keys.contains(&"ui.update_current"), active);
+            assert!(!menu_entries(active, archived, oauth, false, true).contains(&"ui.delete"));
+        }
+    }
+}

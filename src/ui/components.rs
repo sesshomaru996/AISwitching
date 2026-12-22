@@ -9,6 +9,8 @@ pub enum Icon {
     Stats,
     Remote,
     Settings,
+    Back,
+    Refresh,
     Close,
 }
 pub struct RailItem<'a> {
@@ -63,6 +65,23 @@ fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
                 line(&[(x + 2., y), (20., y)]);
                 paint.circle_stroke(pt(x, y), 2. * 20. / 24., stroke);
             }
+        }
+        Icon::Back => {
+            line(&[(11., 5.), (4., 12.), (11., 19.)]);
+            line(&[(4., 12.), (21., 12.)]);
+        }
+        Icon::Refresh => {
+            line(&[
+                (20., 10.),
+                (17., 5.),
+                (10., 4.),
+                (5., 8.),
+                (4., 14.),
+                (9., 20.),
+                (16., 19.),
+                (20., 15.),
+            ]);
+            line(&[(20., 4.), (20., 10.), (14., 10.)]);
         }
         Icon::Close => {
             line(&[(6., 6.), (18., 18.)]);
@@ -349,13 +368,18 @@ pub fn select<T: PartialEq + Clone>(
         .iter()
         .find(|(v, _)| v == current)
         .map_or("", |(_, s)| *s);
-    egui::ComboBox::from_label(label)
-        .selected_text(semibold(text))
-        .show_ui(ui, |ui| {
-            for (value, s) in choices {
-                ui.selectable_value(current, value.clone(), *s);
-            }
-        });
+    ui.horizontal(|ui| {
+        let caption = ui.label(label);
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(semibold(text))
+            .show_ui(ui, |ui| {
+                for (value, s) in choices {
+                    ui.selectable_value(current, value.clone(), *s);
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+    });
 }
 pub fn text_input(ui: &mut Ui, label: &str, value: &mut String, error: Option<&str>) -> Response {
     let caption = ui.label(label);
@@ -365,13 +389,21 @@ pub fn text_input(ui: &mut Ui, label: &str, value: &mut String, error: Option<&s
     }
     r
 }
-pub fn search_input(ui: &mut Ui, value: &mut String) -> Response {
-    let label = t("desk.search_action");
+pub fn search_input(ui: &mut Ui, value: &mut String, label: &str) -> Response {
     let r = ui.add(egui::TextEdit::singleline(value).hint_text(label));
     r.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, ui.is_enabled(), label));
     r
 }
 pub fn notice(ui: &mut Ui, tone: Tone, text: &str, action: Option<&str>) -> (bool, bool) {
+    notice_actions(ui, tone, text, action, Some(t("ui.close")))
+}
+pub fn notice_actions(
+    ui: &mut Ui,
+    tone: Tone,
+    text: &str,
+    action: Option<&str>,
+    secondary: Option<&str>,
+) -> (bool, bool) {
     let mut clicked = false;
     let mut dismissed = false;
     let (fill, border, fg) = palette(ui).tone(tone);
@@ -383,7 +415,13 @@ pub fn notice(ui: &mut Ui, tone: Tone, text: &str, action: Option<&str>) -> (boo
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    dismissed = icon_button(ui, Icon::Close, t("ui.close")).clicked();
+                    if let Some(label) = secondary {
+                        dismissed = if label == t("ui.close") {
+                            icon_button(ui, Icon::Close, label).clicked()
+                        } else {
+                            quiet_button(ui, label).clicked()
+                        };
+                    }
                     if let Some(label) = action {
                         clicked = quiet_button(ui, label).clicked();
                     }

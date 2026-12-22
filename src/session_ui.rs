@@ -180,7 +180,7 @@ fn project_row(ui: &mut egui::Ui, p: &str, count: usize, running: usize, tokens:
     response.on_hover_text(path).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn project_text(s: &SessionSummary) -> &str {
+pub(super) fn project_text(s: &SessionSummary) -> &str {
     s.project_dir
         .as_deref()
         .and_then(|dir| Path::new(dir).file_name()?.to_str())
@@ -334,7 +334,6 @@ impl App {
             )
         };
         ui.horizontal_wrapped(|ui| {
-            ui.heading(t("ui.session_title"));
             if !private && ui.button(t("desktop.new")).clicked() {
                 self.session_workspace.new_open = true;
                 self.session_workspace.new_tool = None;
@@ -344,9 +343,6 @@ impl App {
             ui.label(crate::ui_theme::mono(tr!("ui.total_sessions", count = all.len())));
             ui.label(crate::ui_theme::mono(tr!("ui.tokens_total", count = format_token_count(total))).small())
                 .on_hover_text(t("sx.sampled"));
-            if ui.button(t("ui.refresh_now")).clicked() {
-                let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-            }
             ui.label(crate::ui_theme::mono(
                 last.map(format_local_short)
                     .unwrap_or_else(|| t("ui.scanning").into()),

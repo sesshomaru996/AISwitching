@@ -20,7 +20,7 @@ pub(super) struct SwitchNotice {
     count: Option<usize>,
 }
 
-const UNDO_WINDOW: Duration = Duration::from_secs(60);
+pub(super) const UNDO_WINDOW: Duration = Duration::from_secs(60);
 
 impl AppCore {
     pub(super) fn switch_profile(
@@ -77,7 +77,8 @@ impl AppCore {
                             t("providers.agy.stale")
                         );
                         let name = self.unique_name(pid, snapshot);
-                        previous = Some(self.save_explicit(pid, None, &name, snapshot.clone(), true)?);
+                        previous =
+                            Some(self.save_explicit(pid, None, &name, snapshot.clone(), true)?);
                     }
                 } else if matches!(intent, Confirmed { .. }) {
                     anyhow::bail!(t("fsutil.changed"));
@@ -85,7 +86,8 @@ impl AppCore {
             }
         }
         let name = self.commit_switch(pid, id, live.as_ref())?;
-        if self.settings.switch_policy == Policy::Now && matches!(intent, Manual | Confirmed { .. }) {
+        if self.settings.switch_policy == Policy::Now && matches!(intent, Manual | Confirmed { .. })
+        {
             self.switches.insert(
                 pid,
                 SwitchNotice {
@@ -115,7 +117,11 @@ impl App {
             if let Err(error) = &result {
                 c.set_notice(NoticeKind::Error, tr!("main.not_switched", error = error));
             }
-            (result, c.tray_model(), c.switches.get(&pid).map(|n| n.started))
+            (
+                result,
+                c.tray_model(),
+                c.switches.get(&pid).map(|n| n.started),
+            )
         };
         sync_tray_model(&self.tray, model);
         let name = match result {
@@ -159,13 +165,20 @@ impl App {
             let count = scan.as_ref().ok().and_then(|_| {
                 let state = state.lock().unwrap();
                 state.last_refreshed?;
-                Some(sessions::SessionCounts::open_for_switch(&state.sessions, pid))
+                Some(sessions::SessionCounts::open_for_switch(
+                    &state.sessions,
+                    pid,
+                ))
             });
             let mut c = core.lock().unwrap();
             if let Ok(scan) = scan {
                 c.running_procs.insert(pid, scan.labels_for(pid));
             }
-            if let Some(n) = c.switches.get_mut(&pid).filter(|n| Some(n.started) == started) {
+            if let Some(n) = c
+                .switches
+                .get_mut(&pid)
+                .filter(|n| Some(n.started) == started)
+            {
                 n.count = count;
             }
             ctx.request_repaint();
@@ -173,42 +186,33 @@ impl App {
         true
     }
 
-    pub(super) fn switch_notices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut undo = None;
+    pub(super) fn switch_notice(&mut self, ui: &mut egui::Ui, pid: ProviderId) {
         let mut c = self.core.lock().unwrap();
-        if c.settings.show_switch_migration {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t("switch.migration"));
-                if ui.button(t("ui.close")).clicked() {
-                    c.settings.show_switch_migration = false;
-                }
-            });
-        }
-        c.switches.retain(|_, n| n.started.elapsed() < UNDO_WINDOW);
-        for (&pid, n) in &c.switches {
-            ctx.request_repaint_after(UNDO_WINDOW.saturating_sub(n.started.elapsed()));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(crate::ui_theme::semibold(pid.display_name()));
-                ui.label(match n.count {
-                    Some(count) => tr!("switch.sessions", count = count),
-                    None => t("switch.unknown").into(),
-                });
-                if let Some(id) = n.previous {
-                    if ui
-                        .add_enabled(
-                            self.pre_switch_rx.is_none() && self.modal.is_none(),
-                            egui::Button::new(t("switch.undo")),
-                        )
-                        .clicked()
-                    {
-                        undo = Some((pid, id));
-                    }
-                }
-            });
+        let Some(n) = c.switches.get(&pid) else {
+            return;
+        };
+        ui.ctx()
+            .request_repaint_after(UNDO_WINDOW.saturating_sub(n.started.elapsed()));
+        let detail = match n.count {
+            Some(count) => tr!("switch.sessions", count = count),
+            None => t("switch.unknown").into(),
+        };
+        let previous = n.previous;
+        let action = previous
+            .filter(|_| self.pre_switch_rx.is_none() && self.modal.is_none())
+            .map(|_| t("switch.undo"));
+        let (undo, close) = ui_theme::notice(
+            ui,
+            ui_theme::Tone::Success,
+            &format!("{} · {detail}", pid.display_name()),
+            action,
+        );
+        if close {
+            c.switches.remove(&pid);
         }
         drop(c);
-        if let Some((pid, id)) = undo {
-            self.perform_switch_profile(pid, id, ctx, SwitchIntent::Undo);
+        if undo && let Some(id) = previous {
+            self.perform_switch_profile(pid, id, ui.ctx(), SwitchIntent::Undo);
         }
     }
 }

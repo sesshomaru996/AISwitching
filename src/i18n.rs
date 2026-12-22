@@ -48,6 +48,15 @@ pub fn activate(choice: Language) {
     VI_ACTIVE.store(lang == Lang::Vi, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static TEST_VI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+fn vietnamese() -> bool {
+    #[cfg(test)]
+    if TEST_VI.get() { return true; }
+    VI_ACTIVE.load(Ordering::Relaxed)
+}
+
 type Catalog = BTreeMap<&'static str, String>;
 static EN: LazyLock<Catalog> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/i18n/en.json")).unwrap());
 static VI: LazyLock<Catalog> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/i18n/vi.json")).unwrap());
@@ -57,7 +66,7 @@ fn lookup<'a>(catalog: &'a Catalog, key: &'a str) -> &'a str {
 }
 
 pub fn t(key: &'static str) -> &'static str {
-    lookup(if VI_ACTIVE.load(Ordering::Relaxed) { &VI } else { &EN }, key)
+    lookup(if vietnamese() { &VI } else { &EN }, key)
 }
 
 pub fn matches(key: &str, value: &str) -> bool {
@@ -66,7 +75,7 @@ pub fn matches(key: &str, value: &str) -> bool {
 
 // Older caches contain rendered labels rather than message IDs.
 pub fn relocalize(value: &str) -> String {
-    let other = if VI_ACTIVE.load(Ordering::Relaxed) { &EN } else { &VI };
+    let other = if vietnamese() { &EN } else { &VI };
     for (&key, template) in other.range("quota."..).take_while(|(key, _)| key.starts_with("quota.")) {
         if template == value { return t(key).into(); }
         // Codex window lengths and HTTP errors can contain a numeric argument.

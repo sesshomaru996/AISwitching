@@ -3,7 +3,7 @@
 #[macro_use]
 mod i18n;
 use i18n::{Language, t};
-mod accounts;
+mod quota_page;
 mod endpoint;
 mod cockpit;
 mod discovery;
@@ -11,6 +11,8 @@ mod switching;
 use switching::SwitchIntent;
 #[cfg(test)]
 mod desktop_tests;
+#[cfg(test)]
+mod shots;
 mod launch;
 mod autostart;
 mod branding;
@@ -159,7 +161,7 @@ fn main() -> eframe::Result<()> {
             let app = App::new(cc, paths, initial_size, settings);
             if !recovered.is_empty() {
                 let mut core = app.core.lock().unwrap();
-                let text = format!("{} · {}", recovered.iter().map(|(file, key)| format!("{file}: {}", t(key))).collect::<Vec<_>>().join(" · "), core.notice.text);
+                let text = format!("{} · {}", recovered.iter().map(|(file, key)| format!("{file}: {}", t(key))).collect::<Vec<_>>().join(" · "), core.notices[0].1.text);
                 core.set_notice(NoticeKind::Warning, text);
             }
             Ok(Box::new(app))
@@ -205,8 +207,7 @@ impl AppPaths {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
-    Overview,
-    Provider(ProviderId),
+    Quota,
     Sessions,
     Stats,
     Remote,
@@ -373,7 +374,7 @@ struct AppCore {
     settings: AppSettings,
     scheduler: SchedulerState,
     logs: LogBuffer,
-    notice: Notice,
+    notices: std::collections::VecDeque<(Instant, Notice)>,
 }
 
 impl AppCore {
@@ -453,7 +454,7 @@ impl AppCore {
             settings,
             scheduler: SchedulerState::default(),
             logs,
-            notice,
+            notices: [(Instant::now(), notice)].into(),
         };
         if !cfg!(test) {core.refresh_all_statuses();}
         core
@@ -510,7 +511,8 @@ impl AppCore {
             NoticeKind::Error => LogLevel::Error,
         };
         self.logs.push(level, &text);
-        self.notice = Notice { kind, text };
+        self.notices.push_front((Instant::now(), Notice { kind, text }));
+        self.notices.truncate(32);
     }
 
     fn log(&mut self, level: LogLevel, text: &str) {
@@ -616,7 +618,6 @@ struct App {
     endpoint_draft:endpoint::Check,
     desk: cockpit::Desk,
     stats: stats::Dashboard,
-    logo: egui::TextureHandle,
     core: Arc<Mutex<AppCore>>,
     tray: Arc<Mutex<Option<TrayHandle>>>,
     cmd_tx: Sender<ControllerCmd>,
@@ -725,7 +726,6 @@ impl App {
             endpoint_checks:HashMap::new(),
             endpoint_live: HashMap::new(),
             endpoint_draft:Default::default(),
-            logo: branding::sidebar_logo(&cc.egui_ctx),
             stats,
             core,
             tray,
@@ -743,7 +743,7 @@ impl App {
             hwnd_captured: cfg!(test),
             startup_hide_applied: false,
             desk: cockpit::Desk::default(),
-            page: ActivePage::Overview,
+            page: ActivePage::Quota,
             modal: None,
             filter: ProfileFilter::default(),
             session_query: String::new(),
@@ -1200,94 +1200,11 @@ impl eframe::App for App {
         self.remote_desktop_tick(ctx);
         self.poll_background_events(ctx);
 
-        let (notice, log_count, switch_notices) = {
-            let core = self.core.lock().unwrap();
-            (if core.settings.privacy { Notice { kind:core.notice.kind, text:t("desk.privacy").into() } } else { core.notice.clone() }, core.logs.len(),
-                core.settings.show_switch_migration || !core.switches.is_empty())
-        };
-
-        if switch_notices || !self.desk.imports.is_empty() {
-            egui::TopBottomPanel::bottom("account_notices").show(ctx, |ui| {
-                self.import_results(ui);
-                self.switch_notices(ui, ctx);
-            });
-        }
-
-        // Bottom status bar
-        let bar_p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(bar_p.surface)
-                    .stroke(Stroke::new(1.0_f32, bar_p.border))
-                    .inner_margin(egui::Margin::symmetric(14, 7)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let dot_color = match notice.kind {
-                        NoticeKind::Info => ui.visuals().hyperlink_color,
-                        NoticeKind::Success => cockpit::positive(ui),
-                        NoticeKind::Warning => ui.visuals().warn_fg_color,
-                        NoticeKind::Error => ui.visuals().error_fg_color,
-                    };
-                    ui.colored_label(dot_color, "●");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let log_btn_label = if self.show_log_panel {
-                            tr!("main.hide_logs", count=log_count)
-                        } else {
-                            tr!("main.logs", count=log_count)
-                        };
-                        if ui.add_enabled(!self.stats.privacy, egui::Button::new(log_btn_label)).clicked() {
-                            self.show_log_panel = !self.show_log_panel;
-                        }
-                        if ui.button(t("main.backup")).clicked() {
-                            self.open_backup_folder();
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&notice.text).size(12.5).color(bar_p.text))
-                                    .truncate(),
-                            )
-                            .on_hover_text(&notice.text);
-                        });
-                    });
-                });
-            });
-
         if self.show_log_panel && !self.stats.privacy {
             self.render_log_panel(ctx);
         }
-
-        self.sidebar(ctx);
-
-        // Main panel
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin::same(18)),
-            )
-            .show(ctx, |ui| match self.page {
-                ActivePage::Overview => self.overview(ui,ctx),
-                ActivePage::Provider(pid) => {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("profiles", pid))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.render_main_panel(ui, ctx, pid));
-                }
-                ActivePage::Sessions => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("sessions")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.render_sessions_panel(ui, ctx));
-                }
-                ActivePage::Stats => self.stats.show(ui, &self.core),
-                ActivePage::Remote => {
-                    egui::ScrollArea::vertical().id_salt("remote").auto_shrink([false, false])
-                        .show(ui, |ui| self.render_remote(ui));
-                }
-                ActivePage::Settings => self.render_settings_panel(ui),
-            });
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode).canvas))
+            .show(ctx, |ui| self.shell(ui));
 
         self.desktop_actions(ctx);
         // Modals
@@ -1370,7 +1287,6 @@ impl App {
             (ui_theme::Tone::Neutral, t("remote.off"))
         };
         ui.horizontal_wrapped(|ui| {
-            ui.heading(t("remote.title"));
             ui_theme::status_pill(ui, status_tone, status_text);
             if self.remote_server.is_some() && ui.add(ui_theme::danger_button(ui, t("remote.stop")))
                 .on_hover_text(t("remote.stop_hint")).clicked() {
@@ -1586,7 +1502,6 @@ impl App {
     fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
         let loading_count = self.core.lock().unwrap().quota_loading.len();
         ui.horizontal(|ui| {
-            ui.heading(t("ui.settings"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui_theme::enabled_primary(ui, loading_count == 0, t("ui.check_now"))
                     .clicked()
@@ -1869,6 +1784,9 @@ impl App {
                                 }
                                 if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.import_action"))).clicked() {
                                     open_import = true;
+                                }
+                                if !settings.privacy && ui_theme::button(ui,t("desk.activity")).clicked() {
+                                    self.show_log_panel = true;
                                 }
                                 if ui.button(t("main.backup")).clicked() {
                                     open_backup = true;
@@ -3011,20 +2929,6 @@ fn show_tray_balloon(
     }
 }
 
-// P4 removes this adapter along with the legacy account cards.
-fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
-    // Allocate the badge as one widget so wrapping moves its background too.
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(fg))
-            .sense(egui::Sense::hover())
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(ui_theme::RADIUS)
-            .truncate(),
-    )
-    .on_hover_text(text);
-}
-
 fn manual_endpoint(
     pid: ProviderId,
     name: &str,
@@ -3103,7 +3007,7 @@ fn long_session_badges_stay_inside_the_column() {
             let right = ui.max_rect().right();
             let row = ui.horizontal_wrapped(|ui| {
                 for text in ["Claude", "Running", &"account".repeat(60)] {
-                    badge(ui, text, ui.visuals().panel_fill, ui.visuals().text_color());
+                    ui_theme::status_pill(ui, ui_theme::Tone::Neutral, text);
                 }
             });
             assert!(row.response.rect.right() <= right + 1.0);
@@ -3152,89 +3056,6 @@ fn render_cached_error(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
     if let (Some(error), Some(label)) = (&entry.error, entry.error_label(pid, active)) {
         ui.colored_label(quota_color(ui, &error.state, active), label);
     }
-}
-
-fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: ProviderId, active: bool) {
-    let checked = entry.age(Utc::now());
-    let report = &entry.report;
-    let p = ui_theme::palette(ui);
-    ui_theme::inset_box(ui, |ui| {
-        match &report.state {
-            QuotaState::Ok {
-                plan,
-                windows,
-                limit_reached,
-            } => {
-                ui.horizontal_wrapped(|ui| {
-                    let title = match plan {
-                        Some(plan) => tr!("main.plan", plan=plan),
-                        None => t("main.quota").to_owned(),
-                    };
-                    ui.label(
-                        ui_theme::semibold(title)
-                            .size(12.0)
-                            .color(p.text_strong),
-                    );
-                    if *limit_reached {
-                        ui_theme::status_pill(ui, ui_theme::Tone::Danger, t("main.limit"));
-                    }
-                    ui.label(
-                        ui_theme::mono(checked)
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                });
-                ui.add_space(4.0);
-                for window in windows {
-                    render_quota_bar(ui, window);
-                    ui.add_space(3.0);
-                }
-            }
-            state => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(quota_color(ui, state, active), message(state, pid, active));
-                    ui.label(ui_theme::mono(checked).size(12.0).color(p.text_muted));
-                });
-            }
-        }
-    });
-}
-
-fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
-    let pct = window.remaining_percent.clamp(0.0, 100.0);
-    let fill_color = if window.disabled {
-        ui_theme::palette(ui).bar_other
-    } else if pct > 50.0 {
-        ui_theme::palette(ui).bar_active
-    } else if pct >= 20.0 {
-        ui_theme::palette(ui).warning
-    } else {
-        ui_theme::palette(ui).hatch
-    };
-
-    ui.horizontal_wrapped(|ui| {
-        let reset_text = window
-            .reset_at
-            .map(|dt| tr!("main.reset", time=format!("{} · {}",format_local_short(dt),quota::history::countdown(dt))))
-            .unwrap_or_default();
-        let disabled_tag = if window.disabled { t("main.disabled") } else { "" };
-        ui.label(
-            RichText::new(format!("{}{disabled_tag}", i18n::relocalize(&window.label)))
-                .size(12.0)
-                .color(ui.visuals().text_color()),
-        );
-        ui.label(
-            ui_theme::mono(tr!("main.remaining", percent=format!("{pct:.0}"), reset=reset_text))
-                .size(12.0)
-                .color(ui.visuals().text_color()),
-        );
-    });
-
-    let bar = egui::ProgressBar::new(pct / 100.0)
-        .desired_height(8.0)
-        .fill(fill_color)
-        .corner_radius(4.0);
-    ui.add(bar);
 }
 
 fn format_local_dt(dt: DateTime<Utc>) -> String {

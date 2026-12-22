@@ -71,10 +71,6 @@ impl LogBuffer {
         &self.entries
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -424,7 +420,7 @@ mod tests {
                 &format!("Line {i} Bearer secret-token-{i}"),
             );
         }
-        assert_eq!(buf.len(), MAX_LOG_LINES);
+        assert_eq!(buf.entries().len(), MAX_LOG_LINES);
         assert!(buf.entries().front().unwrap().message.contains("Line 50"));
         assert!(buf.entries().back().unwrap().message.contains("Line 249"));
         let rendered = buf.format_all_local();

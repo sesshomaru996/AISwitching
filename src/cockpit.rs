@@ -14,8 +14,11 @@ pub(super) enum SettingsZone {
 
 #[derive(Default)]
 pub(super) struct Desk {
+    pub schedule: quota_page::Schedule,
+    expanded: bool,
+    first_seen: HashMap<String, Instant>,
     pub auto: Option<Uuid>,
-    pub imports: Vec<(ProviderId, discovery::Import)>,
+    imports: HashMap<ProviderId, (Instant, discovery::Import)>,
     pub new_accounts: Vec<Uuid>,
     review: Option<Vec<(ProviderId, String, String, bool)>>,
 
@@ -24,7 +27,7 @@ pub(super) struct Desk {
     pub archived: bool,
     pub group: String,
     pub settings_zone: SettingsZone,
-    palette: bool,
+    pub(super) palette: bool,
     query: String,
     theme: Option<(Theme, bool)>,
     prompt: Option<(ProviderId, Uuid, Uuid)>,
@@ -41,44 +44,32 @@ pub fn alias(id: Uuid) -> String {
     format!("#{}", &id.to_string()[..6])
 }
 pub fn name(p: &Profile, private: bool) -> String {
-    if private { alias(p.id) } else { p.display_name().to_owned() }
+    if private {
+        alias(p.id)
+    } else {
+        p.display_name().to_owned()
+    }
 }
 
 pub(super) fn positive(ui: &egui::Ui) -> Color32 {
     ui_theme::palette(ui).tone(ui_theme::Tone::Success).2
 }
 
-pub(super) fn plan_label<'a>(profile: &'a Profile, entry: Option<&'a quota::cache::Entry>) -> &'a str {
+pub(super) fn plan_label<'a>(
+    profile: &'a Profile,
+    entry: Option<&'a quota::cache::Entry>,
+) -> &'a str {
     if matches!(profile.info.auth_kind.as_str(), "endpoint" | "apikey") {
         return "API";
     }
-    entry.and_then(|e| match &e.report.state {
-        QuotaState::Ok { plan, .. } => plan.as_deref(),
-        _ => None,
-    }).filter(|p| !p.trim().is_empty())
+    entry
+        .and_then(|e| match &e.report.state {
+            QuotaState::Ok { plan, .. } => plan.as_deref(),
+            _ => None,
+        })
+        .filter(|p| !p.trim().is_empty())
         .or(profile.plan.as_deref().filter(|p| !p.trim().is_empty()))
         .unwrap_or_else(|| t("ep.no_tier"))
-}
-
-fn nav_button(ui: &mut egui::Ui, icon: char, label: &str, suffix: &str, selected: bool) -> bool {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let title = if ui.fonts(|fonts| fonts.has_glyph(&font, icon)) {
-        format!("{icon}   {label}")
-    } else {
-        label.to_owned()
-    };
-    let p = ui_theme::palette(ui);
-    let mut button = egui::Button::new(title)
-        .min_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y))
-        .corner_radius(ui_theme::RADIUS)
-        .selected(selected)
-        .truncate();
-    if !suffix.is_empty() {
-        button = button.shortcut_text(ui_theme::mono(suffix).size(12.0).color(p.text_muted));
-    }
-    let response = ui.add(button);
-
-    response.clicked()
 }
 
 impl App {
@@ -88,15 +79,27 @@ impl App {
                 self.desk.back.remove(0);
             }
             self.desk.back.push(self.page);
+            self.desk.schedule.overlay = false;
             self.page = page;
         }
     }
     pub(super) fn open_profile(&mut self, pid: ProviderId, id: Uuid) {
-        self.go(ActivePage::Provider(pid));
-        self.desk.detail = Some(id);
+        self.go(ActivePage::Quota);
+        let c = self.core.lock().unwrap();
+        self.desk.detail = c
+            .vault
+            .profiles()
+            .iter()
+            .find(|p| p.id == id && p.provider == pid)
+            .map(|p| p.id)
+            .or_else(|| c.displayed_active_id(pid));
+        self.desk.schedule.overlay = self.desk.detail.is_some();
         self.filter = ProfileFilter::default();
         self.desk.group.clear();
-        self.desk.archived = self.core.lock().unwrap().settings.archived.contains(&id);
+        self.desk.archived = self
+            .desk
+            .detail
+            .is_some_and(|id| c.settings.archived.contains(&id));
     }
     pub(super) fn edit_preferences(&self, edit: impl FnOnce(&mut AppSettings)) {
         {
@@ -135,538 +138,36 @@ impl App {
         if privacy {
             self.desk.review = None;
         }
-        if self.modal.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)) {
+        if self.modal.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K))
+        {
+            self.desk.schedule.overlay = false;
             self.desk.palette = !self.desk.palette;
             self.desk.query.clear();
         }
     }
-    pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
-        let p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
-        egui::SidePanel::left("navigation")
-            .exact_width(212.)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(10),
-            )
-            .show(ctx, |ui| {
-                if ui.available_height() < 640. {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    ui.spacing_mut().interact_size.y = 32.;
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(4.);
-                    ui.horizontal(|ui| {
-                        ui.image((self.logo.id(), egui::vec2(28., 28.)));
-                        ui.heading("AI Center");
-                    });
-                    ui.add_space(8.);
-                    if nav_button(ui, '\u{E721}', t("desk.search_action"), "Ctrl+K", self.desk.palette) {
-                        self.desk.palette = true;
-                        self.desk.query.clear();
-                    }
-                    if !self.desk.back.is_empty()
-                        && nav_button(ui, '\u{E72B}', t("desk.back").trim_start_matches("← "), "", false)
-                    {
-                        self.page = self.desk.back.pop().unwrap();
-                    }
-                    ui.add_space(4.);
-                    ui.separator();
-                    let nav = |ui: &mut egui::Ui, app: &mut App, page, icon, label: &str, suffix: &str| {
-                        if nav_button(ui, icon, label, suffix, app.page == page) {
-                            app.go(page);
-                        }
-                    };
-                    ui_theme::section_eyebrow(ui, t("nav.workspace"));
-                    nav(ui, self, ActivePage::Overview, '\u{E80F}', t("desk.overview"), "");
-                    ui_theme::section_eyebrow(ui, t("desk.accounts"));
-                    for pid in ALL_PROVIDERS {
-                        let suffix = {
-                            let c = self.core.lock().unwrap();
-                            if c.pending_local(pid) {
-                                t("desk.new").into()
-                            } else if let Some(entry) =
-                                c.displayed_active_id(pid).and_then(|id| c.quotas.get(pid, id))
-                            {
-                                entry
-                                    .window()
-                                    .map(|w| {
-                                        format!(
-                                            "{:.0}%{}",
-                                            w.remaining_percent,
-                                            if entry.error.is_some()
-                                                || quota::cache::stale(&entry.report, Utc::now())
-                                            {
-                                                " *"
-                                            } else {
-                                                ""
-                                            }
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            }
-                        };
-                        let icon = match pid {
-                            ProviderId::Codex => '\u{E943}',
-                            ProviderId::Claude => '\u{E8A5}',
-                            ProviderId::Agy => '\u{E735}',
-                        };
-                        nav(ui, self, ActivePage::Provider(pid), icon, pid.display_name(), &suffix);
-                    }
-                    ui_theme::section_eyebrow(ui, t("nav.tools"));
-                    let n = {
-                        let st = self.sessions_state.lock().unwrap();
-                        format!("{}/{}", st.stats.counts.working, st.stats.counts.all)
-                    };
-                    nav(ui, self, ActivePage::Sessions, '\u{E8B7}', t("desk.sessions"), &n);
-                    nav(ui, self, ActivePage::Stats, '\u{E9D2}', t("main.stats"), "");
-                    nav(ui, self, ActivePage::Remote, '\u{E774}', t("remote.title"), "");
-                    nav(ui, self, ActivePage::Settings, '\u{E713}', t("ui.settings"), "");
-                    if !self.stats.privacy
-                        && nav_button(ui, '\u{E9D9}', t("desk.activity"), "", self.show_log_panel)
-                    {
-                        self.show_log_panel = !self.show_log_panel;
-                    }
-                    ui.add_space(6.);
-                    ui.separator();
-                    ui.add_space(4.);
-                    let mut private = self.stats.privacy;
-                    if ui_theme::toggle_row(ui, &mut private, t("desk.privacy"), None).changed() {
-                        self.edit_preferences(|s| s.privacy = private);
-                    }
-                    ui.add_space(2.);
-                    if nav_button(ui, '\u{E72C}', t("main.refresh"), "", false) {
-                        self.core.lock().unwrap().refresh_all_statuses();
-                        self.sync_tray();
-                        let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-                    }
-                    ui.label(RichText::new(t("desk.stale")).size(12.0).color(p.text_muted));
-                    let count = self.core.lock().unwrap().terminals.len();
-                    if count > 0 {
-                        ui.add_space(2.);
-                        ui_theme::status_pill(ui, ui_theme::Tone::Info, &format!("{}: {count}", t("desk.active_terminals")));
-                    }
-                });
-            });
-    }
-    pub(super) fn import_button(&mut self, ui: &mut egui::Ui) {
-        if ui.button(t("import.pc")).clicked() {
-            self.desk.imports.clear();
-            for pid in ALL_PROVIDERS {
-                self.import_one(pid, false, ui.ctx());
-            }
-        }
-    }
-
     pub(super) fn import_one(&mut self, pid: ProviderId, anyway: bool, ctx: &egui::Context) {
         let (outcome, profile) = {
             let mut c = self.core.lock().unwrap();
             let outcome = c.import_current(pid, anyway);
-            let profile = outcome.id().and_then(|id| c.vault.profiles().iter().find(|p| p.id == id)).cloned();
+            let profile = outcome
+                .id()
+                .and_then(|id| c.vault.profiles().iter().find(|p| p.id == id))
+                .cloned();
             (outcome, profile)
         };
-        if let Some(row) = self.desk.imports.iter_mut().find(|r| r.0 == pid) {
-            row.1 = outcome;
-        } else {
-            self.desk.imports.push((pid, outcome));
-        }
+        self.desk.imports.insert(pid, (Instant::now(), outcome));
         if let Some(profile) = profile {
             self.sync_tray();
             self.start_quota_check(&profile, ctx);
         }
     }
 
-    pub(super) fn import_results(&mut self, ui: &mut egui::Ui) {
-        use discovery::Import::*;
-        let mut retry = None;
-        let mut close = false;
-        for &(pid, outcome) in &self.desk.imports {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(crate::ui_theme::semibold(pid.display_name()));
-                ui.label(t(match outcome {
-                    Added(_) => "import.added",
-                    Updated(_) => "import.updated",
-                    Unchanged(_) => "import.unchanged",
-                    NotSignedIn => "import.absent",
-                    NotRecognised(key) | Failed(key) => key,
-                    Skipped => "import.skipped",
-                }));
-                if outcome.id().is_some_and(|id| self.core.lock().unwrap().settings.archived.contains(&id)) {
-                    ui.weak(t("import.archived"));
-                }
-                if outcome == Skipped && ui.push_id(pid, |ui| ui.button(t("import.anyway"))).inner.clicked() {
-                    retry = Some(pid);
-                }
-                if pid == ALL_PROVIDERS[0] && ui.button(t("ui.close")).clicked() {
-                    close = true;
-                }
-            });
-        }
-        if close {
-            self.desk.imports.clear();
-        } else if let Some(pid) = retry {
-            self.import_one(pid, true, ui.ctx());
-        }
-    }
-
-    pub(super) fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().id_salt("home").show(ui, |ui| self.overview_body(ui, ctx));
-    }
-    fn overview_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let p = ui_theme::palette(ui);
-        ui.horizontal(|ui| {
-            ui.heading(t("desk.overview"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(ui_theme::primary_button(t("ui.check_now"))).clicked() {
-                    let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
-                }
-                self.import_button(ui);
-                if !self.stats.privacy && ui.button(t("desk.check")).clicked() {
-                    let mut c = self.core.lock().unwrap();
-                    c.refresh_all_statuses();
-                    self.desk.review = Some(
-                        ALL_PROVIDERS
-                            .into_iter()
-                            .filter(|&pid| c.displayed_active_id(pid).is_none())
-                            .filter_map(|pid| {
-                                let status = c.statuses.get(&pid)?;
-                                if status.warning.is_some() {
-                                    return None;
-                                }
-                                Some((
-                                    pid,
-                                    status.label.clone().unwrap_or_default(),
-                                    c.discovery.fingerprints.get(&pid)?.clone(),
-                                    true,
-                                ))
-                            })
-                            .collect(),
-                    );
-                }
-            });
-        });
-        let suggest = {
-            let c = self.core.lock().unwrap();
-            !c.settings.auto_suggestion_dismissed && c.settings.detection != settings::Detection::Auto
-        };
-        if suggest {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t("import.suggest"));
-                let enable = ui.button(t("desk.auto")).clicked();
-                if enable || ui.button(t("ui.close")).clicked() {
-                    self.edit_preferences(|s| {
-                        s.auto_suggestion_dismissed = true;
-                        if enable { s.detection = settings::Detection::Auto; }
-                    });
-                }
-            });
-        }
-        ui.add_space(8.);
-        let sessions = self.sessions_state.lock().unwrap().sessions.clone();
-        let mut running: Vec<_> = sessions
-            .iter()
-            .filter(|s| {
-                s.in_tab(sessions::SessionTab::Working)
-                    || s.activity.attention() && s.status != SessionStatus::Finished
-            })
-            .collect();
-        running.sort_by_key(|s| !s.activity.attention());
-        let (total, low, issues, attention) = {
-            let c = self.core.lock().unwrap();
-            let profiles: Vec<_> =
-                c.vault.profiles().iter().filter(|p| !c.settings.archived.contains(&p.id)).collect();
-            let mut low = 0;
-            let mut issues = 0;
-            let mut attention = Vec::new();
-            for p in &profiles {
-                let expired = discovery::expiry(&p.info).is_some_and(|d| d <= Utc::now());
-                if expired {
-                    issues += 1;
-                    attention.push((p.provider, p.id, name(p, c.settings.privacy), t("desk.expired")));
-                } else if let Some(entry) = c.quotas.get(p.provider, p.id) {
-                    if entry.error.is_some() || !matches!(entry.report.state, QuotaState::Ok { .. }) {
-                        issues += 1;
-                        attention.push((p.provider, p.id, name(p, c.settings.privacy), t("desk.attention")));
-                    } else if !quota::cache::stale(&entry.report, Utc::now())
-                        && matches!(&entry.report.state,QuotaState::Ok{limit_reached,windows,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<c.settings.threshold(p.id)))
-                    {
-                        low += 1;
-                        attention.push((p.provider, p.id, name(p, c.settings.privacy), t("desk.low")));
-                    }
-                }
-            }
-            (profiles.len(), low, issues, attention)
-        };
-        let tokens =
-            self.stats.today_tokens().map(sessions::format_token_count).unwrap_or_else(|| "…".into());
-        ui.columns(4, |cols| {
-            let colors = [
-                positive(&cols[0]),
-                cols[0].visuals().hyperlink_color,
-                cols[0].visuals().warn_fg_color,
-                cols[0].visuals().error_fg_color,
-            ];
-            for ((col, accent), (label, value)) in cols.iter_mut().zip(colors).zip([
-                (
-                    t("desk.running"),
-                    sessions::SessionCounts::of(running.iter().copied()).working.to_string(),
-                ),
-                (t("desk.today"), tokens),
-                (t("desk.low"), low.to_string()),
-                (t("desk.attention"), issues.to_string()),
-            ]) {
-                let cp = ui_theme::palette(col);
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(10, 12))
-                    .corner_radius(ui_theme::RADIUS)
-                    .fill(cp.surface)
-                    .stroke(Stroke::new(1.0_f32, cp.border))
-                    .show(col, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            ui.add(egui::Label::new(RichText::new(label).size(12.0).color(cp.text_muted)).truncate())
-                                .on_hover_text(label);
-                            ui.add_space(2.);
-                            ui.label(ui_theme::mono(value).size(24.).color(accent));
-                        });
-                    });
-            }
-        });
-        ui.add_space(10.);
-        ui_theme::section_eyebrow(ui, &format!("{}  ·  {total}", t("desk.accounts")));
-        ui.add_space(4.);
-        for pid in ALL_PROVIDERS {
-            ui.push_id(pid, |ui| {
-                let accent = ui_theme::palette(ui).text;
-                egui::Frame::NONE
-                    .corner_radius(ui_theme::RADIUS)
-                    .inner_margin(egui::Margin::same(13))
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let (id, label, entry, endpoint, plan) = {
-                            let c = self.core.lock().unwrap();
-                            let id = c.displayed_active_id(pid);
-                            let profile = id.and_then(|id| c.vault.profiles().iter().find(|p| p.id == id));
-                            let label = profile.map(|p| name(p, c.settings.privacy))
-                                .unwrap_or_else(|| c.local_status(pid).into());
-                            let endpoint = profile.filter(|p| p.info.auth_kind == "endpoint");
-                            let entry = id.filter(|_| endpoint.is_none()).and_then(|id| c.quotas.get(pid, id));
-                            let plan = profile.map(|p| plan_label(p, entry).to_uppercase());
-                            (id, label, entry.cloned(), endpoint.filter(|_| !c.settings.privacy).cloned(), plan)
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_space(4.);
-                            if ui
-                                .add_sized(
-                                    [104., ui.spacing().interact_size.y],
-                                    egui::Button::new(ui_theme::semibold(pid.display_name()).color(accent))
-                                        .fill(p.surface_subtle)
-                                        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.45))),
-                                )
-                                .clicked()
-                            {
-                                if let Some(id) = id {
-                                    self.open_profile(pid, id)
-                                } else {
-                                    self.go(ActivePage::Provider(pid))
-                                }
-                            }
-                            ui.label(crate::ui_theme::semibold(label).color(p.text_strong));
-                            if let Some(plan) = plan {
-                                ui_theme::status_pill(ui, ui_theme::Tone::Info, &plan);
-                            }
-                            if let Some(e) = &entry {
-                                ui.label(ui_theme::mono(e.summary(pid)));
-                                ui.label(ui_theme::mono(e.age(Utc::now())).size(12.0).color(p.text_muted));
-                                render_cached_error(ui, e, pid, true);
-                            } else if id.is_none()
-                                && !self.stats.privacy
-                                && ui.add(ui_theme::primary_button(t("ui.add_account"))).clicked()
-                            {
-                                self.modal = Some(Modal::AddAccount { provider: pid });
-                            }
-                        });
-                        if let Some(p) = endpoint {
-                            ui.add_space(4.);
-                            self.endpoint_overview(ui, &p);
-                        }
-                        if let Some(w) = entry.as_ref().and_then(|e| e.window()).filter(|w| !w.disabled) {
-                            ui.add_space(5.);
-                            let c = if w.remaining_percent < 20. {
-                                ui.visuals().warn_fg_color
-                            } else {
-                                positive(ui)
-                            };
-                            ui.add(
-                                egui::ProgressBar::new(w.remaining_percent / 100.)
-                                    .desired_height(6.)
-                                    .corner_radius(3.)
-                                    .fill(c),
-                            );
-                        }
-                        self.local_banner(ui, pid);
-                        self.suggest(ui, pid, ctx);
-                        if let Some(pool) = scheduler::pool(&self.core.lock().unwrap(), pid) {
-                            ui.add_space(4.);
-                            pool.show(ui);
-                        }
-                    });
-            });
-            ui.add_space(6.);
-        }
-        if !attention.is_empty() {
-            ui_theme::inset_box(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (pid, id, label, reason) in attention {
-                        if ui.link(format!("{} · {label} · {reason}", pid.display_name())).clicked() {
-                            self.open_profile(pid, id);
-                        }
-                    }
-                });
-            });
-            ui.add_space(6.);
-        }
-        ui_theme::inset_box(ui, |ui| {
-            self.health_ui(ui);
-        });
-        if let Some(week) = self.stats.week().filter(|v| v.iter().any(|&n| n > 0)) {
-            ui.add_space(10.);
-            let mut clicked_day = None;
-            let mut go_stats = false;
-            ui_theme::section_card(
-                ui,
-                Some('\u{E9D2}'),
-                t("desk.trend"),
-                None,
-                |ui| {
-                    if ui.link(t("main.stats")).clicked() {
-                        go_stats = true;
-                    }
-                },
-                |ui| {
-                    let peak = (*week.iter().max().unwrap()).max(1) as f32;
-                    ui.columns(7, |cols| {
-                        for (i, col) in cols.iter_mut().enumerate() {
-                            let day = Local::now().date_naive() - chrono::Duration::days(6 - i as i64);
-                            let n = week[i];
-                            let cp = ui_theme::palette(col);
-                            col.vertical_centered(|ui| {
-                                ui.label(ui_theme::mono(sessions::format_token_count(n)).size(12.0).color(cp.text_muted));
-                                let max_h = 56.0;
-                                let bar_h = if n == 0 { 4.0 } else { (max_h * n as f32 / peak).max(6.0) };
-                                let (slot, response) = ui.allocate_exact_size(
-                                    egui::vec2((ui.available_width() - 6.0).max(14.0), max_h),
-                                    egui::Sense::click(),
-                                );
-                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{day} · {n}")));
-                                let bar_rect = egui::Rect::from_min_max(
-                                    egui::pos2(slot.min.x, slot.max.y - bar_h),
-                                    slot.max,
-                                );
-                                let fill = if response.hovered() {
-                                    cp.primary
-                                } else if n == 0 {
-                                    cp.surface_subtle
-                                } else {
-                                    ui.visuals().selection.bg_fill
-                                };
-                                ui.painter().rect_filled(
-                                    bar_rect,
-                                    egui::CornerRadius { nw: 5, ne: 5, sw: 2, se: 2 },
-                                    fill,
-                                );
-                                let response = response
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(format!("{day} · {n}"));
-                                if response.clicked() {
-                                    clicked_day = Some(day);
-                                }
-                                ui.label(ui_theme::mono(day.format("%d/%m").to_string()).size(12.0).color(cp.text_muted));
-                            });
-                        }
-                    });
-                },
-            );
-            if let Some(day) = clicked_day {
-                self.stats.filter_day(day);
-                self.go(ActivePage::Stats);
-            } else if go_stats {
-                self.go(ActivePage::Stats);
-            }
-        }
-        ui.add_space(10.);
-        let mut open_key = None;
-        let mut open_stats = false;
-        let privacy = self.stats.privacy;
-        ui_theme::section_card(
-            ui,
-            Some('\u{E8B7}'),
-            t("desk.live"),
-            None,
-            |ui| {
-                if ui.link(t("main.stats")).clicked() {
-                    open_stats = true;
-                }
-            },
-            |ui| {
-                if running.is_empty() {
-                    ui.label(RichText::new(t("desk.no_running")).color(p.text_muted));
-                }
-                for s in running.iter().take(10) {
-                    let title = if privacy { "•••" } else { &s.title };
-                    let resp = ui.add(
-                        egui::Button::new(format!(
-                            "{}   ·   {}   ·   {title}",
-                            s.tool.display_name(),
-                            s.activity.label(s.status)
-                        ))
-                        .min_size(egui::vec2(ui.available_width(), 32.0))
-                        .fill(p.surface_subtle)
-                        .truncate(),
-                    );
-                    if resp.clicked() {
-                        open_key = Some(s.key());
-                    }
-                }
-            },
-        );
-        if let Some(key) = open_key {
-            self.open_session(key);
-        } else if open_stats {
-            self.go(ActivePage::Stats);
-        }
-    }
-    pub(super) fn local_banner(&mut self, ui: &mut egui::Ui, pid: ProviderId) {
-        let local = {
-            let c = self.core.lock().unwrap();
-            if !c.pending_local(pid) || c.settings.privacy {
-                return;
-            }
-            c.statuses
-                .get(&pid)
-                .and_then(|s| s.label.clone())
-                .unwrap_or_else(|| t("ui.unknown_identity").into())
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{}: {local}", t("desk.external")));
-            if ui.button(t("ui.save_current")).clicked() {
-                self.action_begin_save_current(pid);
-            }
-            if ui.button(t("desk.ignore")).clicked() {
-                let mut c = self.core.lock().unwrap();
-                c.ignore_current(pid);
-            }
-        });
-    }
     fn suggestion(&self, pid: ProviderId) -> Option<(Uuid, String)> {
-        let c = self.core.lock().unwrap();
-        let suggestion = quota_worker::recommendation(&c, pid)?;
+        Self::suggestion_for(&self.core.lock().unwrap(), pid)
+    }
+    fn suggestion_for(c: &AppCore, pid: ProviderId) -> Option<(Uuid, String)> {
+        let suggestion = quota_worker::recommendation(c, pid)?;
         let profile = c.vault.profiles().iter().find(|p| p.id == suggestion.to)?;
         let text = tr!(
             "desk.suggestion",
@@ -675,16 +176,6 @@ impl App {
             target = name(profile, c.settings.privacy)
         );
         Some((suggestion.to, text))
-    }
-
-    pub(super) fn suggest(&mut self, ui: &mut egui::Ui, pid: ProviderId, ctx: &egui::Context) {
-        let Some((to, text)) = self.suggestion(pid) else { return };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(ui_theme::mono(text));
-            if ui.button(t("ui.switch")).clicked() {
-                self.action_request_switch(pid, to, ctx);
-            }
-        });
     }
 }
 impl AppCore {
@@ -708,7 +199,11 @@ impl App {
                 c.vault
                     .profiles()
                     .iter()
-                    .find(|p| p.id == id && p.info.auth_kind == "oauth" && !c.settings.archived.contains(&id))
+                    .find(|p| {
+                        p.id == id
+                            && p.info.auth_kind == "oauth"
+                            && !c.settings.archived.contains(&id)
+                    })
                     .cloned()
             };
             if let Some(p) = p {
@@ -719,8 +214,15 @@ impl App {
             self.open_session_paths(paths);
         }
         if let Some(id) = self.stats.open_account.take() {
-            let pid =
-                self.core.lock().unwrap().vault.profiles().iter().find(|p| p.id == id).map(|p| p.provider);
+            let pid = self
+                .core
+                .lock()
+                .unwrap()
+                .vault
+                .profiles()
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.provider);
             if let Some(pid) = pid {
                 self.open_profile(pid, id);
             }
@@ -732,17 +234,24 @@ impl App {
             let mut selected = false;
             let mut cancelled = false;
             let enabled = rows.iter().any(|r| r.3);
-            let response = ui_theme::dialog(ctx, "review".into(), t("desk.check"), |ui| {
-                for (pid, label, _, checked) in rows.iter_mut() {
-                    ui.checkbox(checked, format!("{} · {label}", pid.display_name()));
-                }
-                if rows.is_empty() {
-                    ui.weak(t("desk.missing"));
-                }
-            }, |ui| {
-                selected = ui_theme::enabled_primary(ui, enabled, t("desk.selected_local")).clicked();
-                cancelled = ui.button(t("ui.cancel")).clicked();
-            });
+            let response = ui_theme::dialog(
+                ctx,
+                "review".into(),
+                t("desk.check"),
+                |ui| {
+                    for (pid, label, _, checked) in rows.iter_mut() {
+                        ui.checkbox(checked, format!("{} · {label}", pid.display_name()));
+                    }
+                    if rows.is_empty() {
+                        ui.weak(t("desk.missing"));
+                    }
+                },
+                |ui| {
+                    selected =
+                        ui_theme::enabled_primary(ui, enabled, t("desk.selected_local")).clicked();
+                    cancelled = ui.button(t("ui.cancel")).clicked();
+                },
+            );
             if selected && !response.cancelled {
                 for (pid, _, sig, checked) in self.desk.review.take().unwrap() {
                     if !checked {
@@ -776,18 +285,34 @@ impl App {
                 Switch(ProviderId, Uuid),
                 Session(ProviderId, String),
                 Refresh,
+                Activity,
+                Backup,
+                Privacy,
+                Provider(ProviderId),
             }
-            let mut actions = vec![
-                (t("desk.overview").to_owned(), Action::Page(ActivePage::Overview)),
-                (t("desk.sessions").to_owned(), Action::Page(ActivePage::Sessions)),
-                (t("main.stats").to_owned(), Action::Page(ActivePage::Stats)),
-                (t("remote.title").to_owned(), Action::Page(ActivePage::Remote)),
-                (t("ui.settings").to_owned(), Action::Page(ActivePage::Settings)),
-                (t("ui.check_now").to_owned(), Action::Refresh),
-            ];
+            let mut actions: Vec<_> = PAGES
+                .iter()
+                .map(|&(page, _, key)| (t(key).to_owned(), Action::Page(page)))
+                .collect();
+            actions.extend([
+                (t("seven.check_all").into(), Action::Refresh),
+                (t("main.backup").into(), Action::Backup),
+                (t("desk.privacy").into(), Action::Privacy),
+            ]);
+            if !self.stats.privacy {
+                actions.push((t("desk.activity").into(), Action::Activity));
+            }
             {
                 let c = self.core.lock().unwrap();
-                for p in c.vault.profiles().iter().filter(|p| !c.settings.archived.contains(&p.id)) {
+                for pid in ALL_PROVIDERS {
+                    actions.push((pid.display_name().into(), Action::Provider(pid)));
+                }
+                for p in c
+                    .vault
+                    .profiles()
+                    .iter()
+                    .filter(|p| !c.settings.archived.contains(&p.id))
+                {
                     actions.push((
                         format!(
                             "{} · {} · {}",
@@ -800,49 +325,66 @@ impl App {
                 }
             }
             let mut chosen = None;
-            let response = ui_theme::dialog(ctx, "palette".into(), t("desk.search_action"), |ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.desk.query)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(t("desk.search")),
-                );
-                field.request_focus();
-                let q = self.desk.query.trim().to_lowercase();
-                if !self.stats.privacy {
-                    actions.extend(
-                        self.sessions_state
-                            .lock()
-                            .unwrap()
-                            .sessions
-                            .iter()
-                            .filter(|s| s.title.to_lowercase().contains(&q))
-                            .take(10)
-                            .map(|s| {
-                                (
-                                    format!("{} · {}", s.tool.display_name(), s.title),
-                                    Action::Session(s.tool, s.key().1),
-                                )
-                            }),
-                    );
-                }
-                egui::ScrollArea::vertical().max_height(330.).show(ui, |ui| {
-                    for (i, (label, a)) in
-                        actions.into_iter().filter(|(label, _)| label.to_lowercase().contains(&q)).enumerate()
-                    {
-                        if ui.selectable_label(i == 0, label).clicked()
-                            || (i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            chosen = Some(a);
-                        }
+            let response = ui_theme::dialog(
+                ctx,
+                "palette".into(),
+                t("desk.search_action"),
+                |ui| {
+                    let field = ui_theme::search_input(ui, &mut self.desk.query, t("desk.search"));
+                    field.request_focus();
+                    let q = self.desk.query.trim().to_lowercase();
+                    if !self.stats.privacy {
+                        actions.extend(
+                            self.sessions_state
+                                .lock()
+                                .unwrap()
+                                .sessions
+                                .iter()
+                                .filter(|s| s.title.to_lowercase().contains(&q))
+                                .take(10)
+                                .map(|s| {
+                                    (
+                                        format!("{} · {}", s.tool.display_name(), s.title),
+                                        Action::Session(s.tool, s.key().1),
+                                    )
+                                }),
+                        );
                     }
-                });
-            }, |_| {});
+                    egui::ScrollArea::vertical()
+                        .max_height(330.)
+                        .show(ui, |ui| {
+                            for (i, (label, a)) in actions
+                                .into_iter()
+                                .filter(|(label, _)| label.to_lowercase().contains(&q))
+                                .enumerate()
+                            {
+                                if ui.selectable_label(i == 0, label).clicked()
+                                    || (i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                {
+                                    chosen = Some(a);
+                                }
+                            }
+                        });
+                },
+                |_| {},
+            );
             if response.cancelled || chosen.is_some() {
                 self.desk.palette = false;
             }
             match chosen {
                 Some(Action::Refresh) => {
                     let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+                }
+                Some(Action::Activity) => self.show_log_panel = true,
+                Some(Action::Backup) => self.open_backup_folder(),
+                Some(Action::Privacy) => self.edit_preferences(|s| s.privacy = !s.privacy),
+                Some(Action::Provider(pid)) => {
+                    let id = self.core.lock().unwrap().displayed_active_id(pid);
+                    if let Some(id) = id {
+                        self.open_profile(pid, id);
+                    } else {
+                        self.go(ActivePage::Quota);
+                    }
                 }
                 Some(Action::Page(page)) => self.go(page),
                 Some(Action::Switch(pid, id)) => self.action_request_switch(pid, id, ctx),
@@ -866,22 +408,32 @@ impl App {
             }
         }
         if let Some((pid, from, to)) = self.desk.prompt {
-            let Some((target, text)) = self.suggestion(pid).filter(|(target, _)| *target == to) else {
+            let Some((target, text)) = self.suggestion(pid).filter(|(target, _)| *target == to)
+            else {
                 self.desk.prompt = None;
                 return;
             };
             let mut switch = false;
             let mut ignore = false;
-            let response = ui_theme::dialog(ctx, "confirm_quota".into(), pid.display_name(), |ui| {
-                ui.label(ui_theme::mono(text));
-            }, |ui| {
-                switch = ui.add(ui_theme::primary_button(t("ui.switch"))).clicked();
-                ignore = ui.button(t("desk.ignore")).clicked();
-            });
+            let response = ui_theme::dialog(
+                ctx,
+                "confirm_quota".into(),
+                pid.display_name(),
+                |ui| {
+                    ui.label(ui_theme::mono(text));
+                },
+                |ui| {
+                    switch = ui.add(ui_theme::primary_button(t("ui.switch"))).clicked();
+                    ignore = ui.button(t("desk.ignore")).clicked();
+                },
+            );
             if !response.cancelled && switch {
                 self.action_request_switch(pid, target, ctx);
             } else if !response.cancelled && ignore {
-                self.core.lock().unwrap().record_decision(pid, Some(to), "route.dismissed");
+                self.core
+                    .lock()
+                    .unwrap()
+                    .record_decision(pid, Some(to), "route.dismissed");
                 self.desk.prompt = None;
             }
             if response.cancelled
@@ -894,7 +446,7 @@ impl App {
         }
     }
 
-    pub(super) fn details(
+    pub(super) fn account_history(
         &mut self,
         ui: &mut egui::Ui,
         p: &Profile,
@@ -902,66 +454,28 @@ impl App {
         settings: &AppSettings,
     ) {
         let id = p.id;
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.link(t("desk.sessions")).clicked() {
-                self.open_sessions(Some(p.provider), Some(id), None);
-            }
-            if ui.link(t("main.stats")).clicked() {
-                self.stats.filter_profile(id);
-                self.go(ActivePage::Stats);
-            }
-            let fav = settings.favorites.contains(&id);
-            if ui.button(if fav { t("desk.unpin") } else { t("desk.pin") }).clicked() {
-                self.edit_preferences(|s| {
-                    if fav {
-                        s.favorites.remove(&id);
-                    } else {
-                        s.favorites.insert(id);
-                    }
-                });
-            }
-            let archived = settings.archived.contains(&id);
-            let active = self.core.lock().unwrap().displayed_active_id(p.provider) == Some(id);
-            if ui
-                .add_enabled(
-                    !active || archived,
-                    egui::Button::new(if archived { t("desk.restore") } else { t("desk.archive") }),
-                )
-                .clicked()
-            {
-                self.edit_preferences(|s| {
-                    if archived {
-                        s.archived.remove(&id);
-                    } else {
-                        s.archived.insert(id);
-                    }
-                });
-                self.desk.archived = !archived;
-            }
-        });
         if !settings.privacy {
-            let mut group = settings.groups.get(&id).cloned().unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.label(t("desk.group"));
-                if ui.add(egui::TextEdit::singleline(&mut group).char_limit(48)).changed() {
-                    self.edit_preferences(|s| {
-                        if group.is_empty() {
-                            s.groups.remove(&id);
-                        } else {
-                            s.groups.insert(id, group);
-                        }
-                    });
-                }
-            });
-            for v in [&p.info.email, &p.info.display_name, &p.info.organization, &p.info.account_id]
-                .into_iter()
-                .flatten()
+            for v in [
+                &p.info.email,
+                &p.info.display_name,
+                &p.info.organization,
+                &p.info.account_id,
+            ]
+            .into_iter()
+            .flatten()
             {
                 ui.label(v);
             }
         }
-        ui.label(crate::ui_theme::mono(format!("{} · {} · {}", p.info.auth_kind, t("desk.created"), format_local_dt(p.created_at))).small());
+        ui.label(
+            crate::ui_theme::mono(format!(
+                "{} · {} · {}",
+                p.info.auth_kind,
+                t("desk.created"),
+                format_local_dt(p.created_at)
+            ))
+            .small(),
+        );
         if let Some(origin) = p.info.origin.as_deref() {
             let source = match origin {
                 "local" => t("desk.local"),
@@ -972,15 +486,25 @@ impl App {
             };
             ui.small(format!("{}: {source}", t("desk.source")));
         }
-        let links =
-            self.sessions_state.lock().unwrap().sessions.iter().filter(|s| s.profile_id == Some(id)).count();
+        let links = self
+            .sessions_state
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|s| s.profile_id == Some(id))
+            .count();
         ui.label(crate::ui_theme::mono(format!("{}: {links}", t("desk.sessions"))).small());
         if let Some(dt) = discovery::expiry(&p.info) {
             ui.label(crate::ui_theme::mono(format!(
                 "{}: {} · {}",
                 t("desk.expiry"),
                 format_local_dt(dt),
-                if dt <= Utc::now() { t("desk.expired").into() } else { quota::history::countdown(dt) }
+                if dt <= Utc::now() {
+                    t("desk.expired").into()
+                } else {
+                    quota::history::countdown(dt)
+                }
             )));
         }
         if let Some(n) = self.stats.profile_tokens(id) {
@@ -1005,10 +529,352 @@ impl App {
             .map(|h| format_local_dt(h.from))
             .collect();
         if !history.is_empty() {
-            ui.label(crate::ui_theme::mono(format!("{}: {}", t("desk.switches"), history.join(" · "))).small());
+            ui.label(
+                crate::ui_theme::mono(format!("{}: {}", t("desk.switches"), history.join(" · ")))
+                    .small(),
+            );
         }
         if let Some(e) = entry {
             quota::history::show(ui, e);
+        }
+    }
+}
+
+use ui_theme::{Icon, RailItem, Tone};
+const PAGES: [(ActivePage, Icon, &str); 5] = [
+    (ActivePage::Quota, Icon::Quota, "seven.quota"),
+    (ActivePage::Sessions, Icon::Sessions, "seven.sessions"),
+    (ActivePage::Stats, Icon::Stats, "main.stats"),
+    (ActivePage::Remote, Icon::Remote, "remote.title"),
+    (ActivePage::Settings, Icon::Settings, "ui.settings"),
+];
+
+impl App {
+    pub(super) fn shell(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let count = self
+            .sessions_state
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|s| s.activity.attention() && s.status != SessionStatus::Finished)
+            .count();
+        let items = PAGES.map(|(page, icon, key)| RailItem {
+            icon,
+            label: t(key),
+            badge: (page == ActivePage::Sessions && count > 0).then_some(count as u32),
+        });
+        let mut index = PAGES.iter().position(|p| p.0 == self.page).unwrap();
+        ui_theme::rail(root, &items, &mut index);
+        self.go(PAGES[index].0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(ui_theme::LG as i8))
+            .show_inside(root, |ui| {
+                let quota = self.page == ActivePage::Quota;
+                let title = t(if quota { "seven.title" } else { PAGES[index].2 });
+                let mut back = self.modal.is_none()
+                    && !self.desk.busy()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft));
+                ui_theme::page_header(ui, title, |ui| {
+                    if quota {
+                        self.quota_actions(ui);
+                    }
+                    if self.page == ActivePage::Sessions
+                        && ui_theme::icon_button(ui, Icon::Refresh, t("ui.refresh_now")).clicked()
+                    {
+                        let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
+                    }
+                    if ui_theme::button(ui, &format!("{}  Ctrl+K", t("seven.search"))).clicked() {
+                        self.desk.palette = true;
+                        self.desk.query.clear();
+                    }
+                    if !self.desk.back.is_empty()
+                        && ui_theme::icon_button(ui, Icon::Back, t("desk.back")).clicked()
+                    {
+                        back = true;
+                    }
+                });
+                if back && let Some(page) = self.desk.back.pop() {
+                    self.page = page;
+                    ctx.request_repaint();
+                    return;
+                }
+                self.notices(ui);
+                match self.page {
+                    ActivePage::Quota => self.quota_page(ui),
+                    ActivePage::Sessions => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sessions")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.render_sessions_panel(ui, &ctx));
+                    }
+                    ActivePage::Stats => self.stats.show(ui, &self.core),
+                    ActivePage::Remote => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("remote")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.render_remote(ui));
+                    }
+                    ActivePage::Settings => self.render_settings_panel(ui),
+                }
+            });
+    }
+    pub(super) fn import_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(ui_theme::semibold(t("import.pc")), |ui| {
+            if ui_theme::button(ui, t("import.pc")).clicked() {
+                self.desk.imports.clear();
+                for pid in ALL_PROVIDERS {
+                    self.import_one(pid, false, ui.ctx());
+                }
+                ui.close_menu();
+            }
+            if !self.stats.privacy && ui_theme::button(ui, t("desk.check")).clicked() {
+                let mut c = self.core.lock().unwrap();
+                c.refresh_all_statuses();
+                ui.close_menu();
+                self.desk.review = Some(
+                    ALL_PROVIDERS
+                        .into_iter()
+                        .filter(|&pid| c.displayed_active_id(pid).is_none())
+                        .filter_map(|pid| {
+                            let status = c.statuses.get(&pid)?;
+                            if status.warning.is_some() {
+                                return None;
+                            }
+                            Some((
+                                pid,
+                                status.label.clone().unwrap_or_default(),
+                                c.discovery.fingerprints.get(&pid)?.clone(),
+                                true,
+                            ))
+                        })
+                        .collect(),
+                );
+                drop(c);
+                self.sync_tray();
+            }
+        });
+    }
+}
+
+enum Banner {
+    Core(Notice),
+    Import(ProviderId, discovery::Import),
+    Switch(ProviderId),
+    Migration,
+    Auto,
+    Login(ProviderId, String),
+    Suggest(ProviderId, Uuid, String),
+    Storage(String),
+}
+impl App {
+    fn notices(&mut self, ui: &mut egui::Ui) {
+        let mut list = Vec::new();
+        let mut live = HashSet::new();
+        let mut dynamic = |key: String, item| {
+            let seen = *self
+                .desk
+                .first_seen
+                .entry(key.clone())
+                .or_insert_with(Instant::now);
+            live.insert(key);
+            (seen, item)
+        };
+        {
+            let mut c = self.core.lock().unwrap();
+            c.switches
+                .retain(|_, n| n.started.elapsed() < switching::UNDO_WINDOW);
+            for (&pid, n) in &c.switches {
+                list.push((n.started, Banner::Switch(pid)));
+            }
+            for (at, n) in &c.notices {
+                if !i18n::matches("main.ready", &n.text) {
+                    list.push((*at, Banner::Core(n.clone())));
+                }
+            }
+            if c.settings.show_switch_migration {
+                list.push(dynamic("migration".into(), Banner::Migration));
+            }
+            if !c.settings.auto_suggestion_dismissed
+                && c.settings.detection != settings::Detection::Auto
+            {
+                list.push(dynamic("auto".into(), Banner::Auto));
+            }
+            if let Some(mode @ ("keyring" | "auto")) = c.codex_mode.as_deref() {
+                list.push(dynamic(mode.into(), Banner::Storage(mode.into())));
+            }
+            for pid in ALL_PROVIDERS {
+                if !c.settings.privacy && c.pending_local(pid) {
+                    let label = c
+                        .statuses
+                        .get(&pid)
+                        .and_then(|s| s.label.clone())
+                        .unwrap_or_else(|| t("ui.unknown_identity").into());
+                    list.push(dynamic(
+                        format!("{}:{label}", pid.slug()),
+                        Banner::Login(pid, label),
+                    ));
+                }
+                if let Some((to, text)) = Self::suggestion_for(&c, pid) {
+                    list.push(dynamic(to.to_string(), Banner::Suggest(pid, to, text)));
+                }
+            }
+        }
+        self.desk.first_seen.retain(|key, _| live.contains(key));
+        for (&pid, &(at, outcome)) in &self.desk.imports {
+            list.push((at, Banner::Import(pid, outcome)));
+        }
+        if list.len() <= 3 {
+            self.desk.expanded = false;
+        }
+        if list.is_empty() {
+            return;
+        }
+        list.sort_by_key(|n| std::cmp::Reverse(n.0));
+        let count = list.len();
+        let limit = if self.desk.expanded { count } else { 3 };
+        egui::ScrollArea::vertical()
+            .id_salt("notice_area")
+            .max_height((ui.available_height() * 0.42).min(200.))
+            .show(ui, |ui| {
+                for (at, item) in list.into_iter().take(limit) {
+                    ui.push_id(at, |ui| match item {
+                        Banner::Core(n) => {
+                            let tone = match n.kind {
+                                NoticeKind::Info => Tone::Info,
+                                NoticeKind::Success => Tone::Success,
+                                NoticeKind::Error => Tone::Danger,
+                                NoticeKind::Warning => Tone::Warning,
+                            };
+                            if ui_theme::notice(
+                                ui,
+                                tone,
+                                if self.stats.privacy {
+                                    t("desk.privacy")
+                                } else {
+                                    &n.text
+                                },
+                                None,
+                            )
+                            .1
+                            {
+                                self.core.lock().unwrap().notices.retain(|v| v.0 != at);
+                            }
+                        }
+                        Banner::Switch(pid) => self.switch_notice(ui, pid),
+                        Banner::Import(pid, outcome) => {
+                            use discovery::Import::*;
+                            let label = t(match outcome {
+                                Added(_) => "import.added",
+                                Updated(_) => "import.updated",
+                                Unchanged(_) => "import.unchanged",
+                                NotSignedIn => "import.absent",
+                                NotRecognised(key) | Failed(key) => key,
+                                Skipped => "import.skipped",
+                            });
+                            let archived = outcome.id().is_some_and(|id| {
+                                self.core.lock().unwrap().settings.archived.contains(&id)
+                            });
+                            let text = format!(
+                                "{} · {label} {}",
+                                pid.display_name(),
+                                if archived { t("import.archived") } else { "" }
+                            );
+                            let (retry, close) = ui_theme::notice(
+                                ui,
+                                Tone::Info,
+                                &text,
+                                (outcome == Skipped).then_some(t("import.anyway")),
+                            );
+                            if retry {
+                                self.import_one(pid, true, ui.ctx());
+                            }
+                            if close {
+                                self.desk.imports.remove(&pid);
+                            }
+                        }
+                        Banner::Auto => {
+                            let (enable, close) = ui_theme::notice(
+                                ui,
+                                Tone::Info,
+                                t("import.suggest"),
+                                Some(t("desk.auto")),
+                            );
+                            if enable || close {
+                                self.edit_preferences(|s| {
+                                    s.auto_suggestion_dismissed = true;
+                                    if enable {
+                                        s.detection = settings::Detection::Auto;
+                                    }
+                                });
+                            }
+                        }
+                        Banner::Migration => {
+                            if ui_theme::notice(ui, Tone::Info, t("switch.migration"), None).1 {
+                                self.core.lock().unwrap().settings.show_switch_migration = false;
+                            }
+                        }
+                        Banner::Storage(mode) => {
+                            if ui_theme::notice_actions(
+                                ui,
+                                Tone::Warning,
+                                &tr!("ui.storage_warning", mode = mode),
+                                Some(t("ui.use_file")),
+                                None,
+                            )
+                            .0
+                            {
+                                self.action_switch_codex_to_file_mode();
+                            }
+                        }
+                        Banner::Login(pid, label) => {
+                            let (save, ignore) = ui_theme::notice_actions(
+                                ui,
+                                Tone::Info,
+                                &format!(
+                                    "{} · {}: {label}",
+                                    pid.display_name(),
+                                    t("desk.external")
+                                ),
+                                Some(t("ui.save_current")),
+                                Some(t("desk.ignore")),
+                            );
+                            if save {
+                                self.action_begin_save_current(pid);
+                            }
+                            if ignore {
+                                self.core.lock().unwrap().ignore_current(pid);
+                            }
+                        }
+                        Banner::Suggest(pid, id, text) => {
+                            if ui_theme::notice_actions(
+                                ui,
+                                Tone::Warning,
+                                &text,
+                                Some(t("ui.switch")),
+                                None,
+                            )
+                            .0
+                            {
+                                self.action_request_switch(pid, id, ui.ctx());
+                            }
+                        }
+                    });
+                }
+            });
+        if count > 3
+            && ui_theme::quiet_button(
+                ui,
+                if self.desk.expanded {
+                    t("seven.less")
+                } else {
+                    t("seven.notices")
+                },
+            )
+            .clicked()
+        {
+            self.desk.expanded = !self.desk.expanded;
         }
     }
 }

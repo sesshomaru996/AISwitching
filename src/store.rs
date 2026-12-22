@@ -56,18 +56,6 @@ impl ColorTag {
         }
     }
 
-    pub fn rgb(self) -> Option<(u8, u8, u8)> {
-        match self {
-            Self::None => None,
-            Self::Blue => Some((78, 148, 245)),
-            Self::Green => Some((72, 195, 130)),
-            Self::Yellow => Some((236, 194, 68)),
-            Self::Orange => Some((238, 138, 64)),
-            Self::Red => Some((228, 86, 86)),
-            Self::Purple => Some((168, 118, 240)),
-            Self::Gray => Some((148, 156, 172)),
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

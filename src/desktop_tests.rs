@@ -172,7 +172,7 @@ fn unreadable_index_is_not_replaced_by_auto_import() {
 }
 
 #[test]
-fn overview_probes_the_active_endpoint_without_sending_its_key() {
+fn schedule_probes_the_active_endpoint_without_sending_its_key() {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -194,7 +194,7 @@ fn overview_probes_the_active_endpoint_without_sending_its_key() {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1600.))),
             ..Default::default()
         }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.overview(ui, ctx));
+            egui::CentralPanel::default().show(ctx, |ui| app.quota_page(ui));
         });
         out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(text) => Some(text.galley.text()), _ => None
@@ -221,7 +221,7 @@ fn overview_probes_the_active_endpoint_without_sending_its_key() {
         std::thread::sleep(Duration::from_millis(15));
         text = render(&mut app);
     }
-    assert!(text.contains("HTTP 401") && text.contains(t("ep.auth_live")));
+    assert!(text.contains("HTTP 401") && text.contains(t("ep.auth_live")), "{text}");
     worker.join().unwrap();
 }
 
@@ -301,8 +301,7 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
             c.settings.theme = if privacy { settings::Theme::Light } else { settings::Theme::Dark };
         }
         for page in [
-            ActivePage::Overview,
-            ActivePage::Provider(pid),
+            ActivePage::Quota,
             ActivePage::Settings,
             ActivePage::Sessions,
             ActivePage::Stats,
@@ -315,11 +314,6 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
                     ..Default::default()
                 };
                 let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
-                let sidebar_activity = out.shapes.iter().any(|shape| matches!(
-                    &shape.shape, egui::Shape::Text(text) if text.pos.x < 212.
-                        && text.galley.text().ends_with(t("desk.activity"))
-                ));
-                assert_eq!(sidebar_activity, !privacy);
                 texts = out
                     .shapes
                     .into_iter()
@@ -329,14 +323,14 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
                     })
                     .collect();
             }
-            assert!(texts.iter().any(|s| s == "AI Center"));
+            assert!(texts.iter().any(|s| s.contains("Ctrl+K")));
             assert!(!texts.iter().any(|s| s.contains("claude.exe")));
-            if page == ActivePage::Overview {
-                assert!(texts.iter().any(|s| s == "PRO"));
+            if page == ActivePage::Quota {
+                assert!(texts.iter().any(|s| s == "65%"));
             }
             if privacy {
                 assert!(!texts.iter().any(|s| s.contains("fixture@example.test")));
-            } else if page == ActivePage::Provider(pid) {
+            } else if page == ActivePage::Quota {
                 assert!(texts.iter().any(|s| s.contains("fixture@example.test")));
             }
         }
@@ -703,4 +697,326 @@ fn import_queues_manual_quota_even_when_archived_but_obeys_pauses() {
     let mut c = app.core.lock().unwrap();
     assert_eq!(c.scheduler.next_job(pid), Some((Uuid::nil(), true)));
     assert!(c.quota_loading.is_empty());
+}
+
+#[test]
+fn seven_day_shell_matrix() {
+    let dir = fsutil::TestDir::new();
+    let paths = fixture(&dir.0);
+    let now = Utc::now();
+    let profiles: Vec<_> = (0..100)
+        .map(|i| Profile {
+            id: Uuid::new_v4(),
+            provider: ProviderId::Codex,
+            name: format!("Account-{i}-very-long-address@example.test"),
+            label: None,
+            plan: Some("TestPlan".into()),
+            info: providers::ProfileInfo {
+                auth_kind: "oauth".into(),
+                ..Default::default()
+            },
+            note: None,
+            color_tag: ColorTag::None,
+            created_at: now,
+            updated_at: now,
+            last_used: None,
+        })
+        .collect();
+    std::fs::create_dir_all(&paths.vault_root).unwrap();
+    std::fs::write(
+        paths.vault_root.join("profiles.json"),
+        serde_json::to_vec(&serde_json::json!({"active":{},"profiles":profiles})).unwrap(),
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        paths,
+        MIN_WINDOW_SIZE,
+        Ok(AppSettings {
+            auto_suggestion_dismissed: true,
+            ..Default::default()
+        }),
+    );
+    {
+        let mut c = app.core.lock().unwrap();
+        for (i, p) in profiles.iter().enumerate() {
+            c.quotas.record(
+                p.provider,
+                p.id,
+                QuotaReport::now(QuotaState::Ok {
+                    plan: None,
+                    limit_reached: false,
+                    windows: vec![QuotaWindow {
+                        label: "seven_day".into(),
+                        remaining_percent: 67.,
+                        reset_at: Some(
+                            now + chrono::Duration::days(if i % 2 == 0 { 8 } else { 1 }),
+                        ),
+                        disabled: false,
+                    }],
+                }),
+            );
+        }
+    }
+    for vi in [false, true] {
+        i18n::TEST_VI.set(vi);
+        for dark in [false, true] {
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            for scale in [1., 1.5] {
+                ui_theme::apply_style(&ctx, scale > 1.);
+                app.core.lock().unwrap().settings.compact = scale > 1.;
+                for width in [820., 1099., 1100., 1400.] {
+                    let render = |app: &mut App| {
+                        let mut raw = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 560.),
+                            )),
+                            ..Default::default()
+                        };
+                        raw.viewports
+                            .get_mut(&egui::ViewportId::ROOT)
+                            .unwrap()
+                            .native_pixels_per_point = Some(scale);
+                        let out = ctx.run(raw, |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| app.shell(ui));
+                        });
+                        out.shapes
+                            .into_iter()
+                            .filter_map(|s| match s.shape {
+                                egui::Shape::Text(text) => Some((
+                                    text.galley.text().to_owned(),
+                                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                                    s.clip_rect,
+                                )),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    render(&mut app);
+                    let labels = render(&mut app);
+                    let shown = |key| labels.iter().any(|(text, _, _)| text.contains(t(key)));
+                    for key in [
+                        "seven.title",
+                        "seven.search",
+                        "seven.filter",
+                        "seven.check_all",
+                        "import.pc",
+                        "ui.add_account",
+                        "seven.account",
+                        "seven.left",
+                        "seven.reset",
+                    ] {
+                        assert!(shown(key), "{key}: {width} {labels:?}");
+                    }
+                    assert_eq!(shown("seven.switch"), width >= 1100., "{width} {labels:?}");
+                    if width >= 1100. {
+                        for key in ["seven.check", "seven.more", "seven.open", "seven.unknown"] {
+                            assert!(shown(key), "{width} {key}");
+                        }
+                    }
+                    let mut visible = 0;
+                    let edge = width - 16. - if width >= 1100. { 300. } else { 0. };
+                    for (text, r, clip) in &labels {
+                        assert!(
+                            r.left() >= -1. && r.right() <= width + 1.,
+                            "{width} {text} {r:?}"
+                        );
+                        if text.starts_with("Account-") && r.left() < 300. {
+                            assert!(r.left() >= 80. && r.right() <= 291., "{r:?}");
+                            visible += 1;
+                        }
+                        if text == "67%" {
+                            assert!((r.right() - 366.).abs() <= 1., "{width} {r:?}");
+                            assert!(clip.width() <= 65.);
+                        }
+                        if text.contains(':') && r.left() < edge && r.left() > 366. {
+                            assert!(
+                                r.left() >= 377. && r.right() <= edge + 1.,
+                                "{text} {r:?} {edge}"
+                            );
+                        }
+                    }
+                    let rows: Vec<_> = labels.iter().filter(|(s, _, _)| s == "67%").collect();
+                    assert_eq!(rows.len(), visible);
+                    for pair in rows.windows(2) {
+                        assert!(
+                            ((pair[1].1.top() - pair[0].1.top())
+                                - if scale > 1. { 40. } else { 48. })
+                            .abs()
+                                <= 1.
+                        );
+                    }
+                    for (_, percent, _) in rows {
+                        let ticks = labels
+                            .iter()
+                            .filter(|(text, r, _)| {
+                                text.contains(':')
+                                    && r.left() > percent.right()
+                                    && r.right() <= edge + 1.
+                                    && (r.center().y - percent.center().y).abs() < 14.
+                            })
+                            .count();
+                        assert_eq!(
+                            ticks, 1,
+                            "expected a single unobstructed reset label per account"
+                        );
+                    }
+                    assert!((1..20).contains(&visible), "{width} {visible}");
+                    if width < 1100. {
+                        app.desk.schedule.overlay = true;
+                        render(&mut app);
+                        let overlay = render(&mut app);
+                        assert!(
+                            overlay.iter().any(|(text, r, _)| text == t("seven.switch")
+                                && r.left() >= width - 301.
+                                && r.right() <= width + 1.),
+                            "missing overlay {width} {overlay:?}"
+                        );
+                        app.desk.schedule.overlay = false;
+                    }
+                }
+            }
+        }
+    }
+    i18n::TEST_VI.set(false);
+    let frame = |app: &mut App, key: egui::Key, modifiers: egui::Modifiers| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400., 760.),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                modifiers,
+                repeat: false,
+            }],
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.desktop_tick(ctx);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.shell(ui));
+        });
+    };
+    assert_eq!(app.desk.detail, Some(profiles[0].id));
+    frame(&mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(app.desk.detail, Some(profiles[1].id));
+    frame(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(app.pre_switch_rx.is_none() && app.modal.is_none());
+    frame(&mut app, egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(app.desk.detail, Some(profiles[0].id));
+    app.go(ActivePage::Settings);
+    frame(&mut app, egui::Key::ArrowLeft, egui::Modifiers::ALT);
+    assert!(app.page == ActivePage::Quota);
+    frame(&mut app, egui::Key::K, egui::Modifiers::CTRL);
+    assert!(app.desk.busy());
+    let mut palette = |query: &str| {
+        let mut input = egui::RawInput::default();
+        if !query.is_empty() {
+            input.events.push(egui::Event::Text(query.to_owned()));
+        }
+        ctx.run(input, |ctx| app.desktop_actions(ctx))
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(label) => Some(label.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    palette("");
+    let labels = palette("");
+    for key in [
+        "seven.quota",
+        "seven.sessions",
+        "main.stats",
+        "remote.title",
+        "ui.settings",
+        "seven.check_all",
+        "main.backup",
+        "desk.privacy",
+    ] {
+        assert!(labels.iter().any(|s| s == t(key)), "{key} {labels:?}");
+    }
+    assert!(
+        palette(t("desk.activity"))
+            .iter()
+            .any(|s| s == t("desk.activity"))
+    );
+}
+
+#[test]
+fn notices_show_latest_three_and_mask_private_text() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0),
+        MIN_WINDOW_SIZE,
+        Ok(AppSettings {
+            auto_suggestion_dismissed: true,
+            ..Default::default()
+        }),
+    );
+    for n in 1..=4 {
+        app.core
+            .lock()
+            .unwrap()
+            .set_notice(NoticeKind::Info, format!("private-{n}"));
+    }
+    let labels = |app: &mut App| {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    MIN_WINDOW_SIZE.into(),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.desktop_tick(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.shell(ui));
+            },
+        );
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let texts = labels(&mut app);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|s| s.starts_with("private-"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["private-4", "private-3", "private-2"]
+    );
+    for key in [
+        "seven.notices",
+        "seven.empty",
+        "import.pc",
+        "ui.add_account",
+    ] {
+        assert!(texts.iter().any(|s| s == t(key)), "{key} {texts:?}");
+    }
+    app.core.lock().unwrap().settings.privacy = true;
+    assert!(!labels(&mut app).iter().any(|s| s.starts_with("private-")));
 }

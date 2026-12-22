@@ -105,6 +105,11 @@ impl History {
         Some((rate, left.max(0.0).round() as i64, (reset - now).num_minutes()))
     }
 
+    pub(crate) fn depletion(&self, window: &QuotaWindow, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let (_, left, _) = self.forecast(window, now)?;
+        now.checked_add_signed(Duration::try_minutes(left)?)
+    }
+
     pub(crate) fn estimate(&self, window: &QuotaWindow, now: DateTime<Utc>) -> Option<String> {
         let (rate, left, reset) = self.forecast(window, now)?;
         let risk = if left < reset {
@@ -226,9 +231,11 @@ mod tests {
                 })
             });
         }
+        assert_eq!(history.depletion(&window, now), Some(now + Duration::minutes(40)));
         assert_eq!(history.forecast(&window, now), Some((60., 40, 60)));
         assert_eq!(history.recent(&window).iter().map(|point| point.1).collect::<Vec<_>>(), [60., 50., 40.]);
         window.reset_at = Some(now + Duration::hours(5));
+        assert_eq!(history.depletion(&window, now), None);
         assert_eq!(history.forecast(&window, now), None);
         assert_eq!(history, serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap());
     }

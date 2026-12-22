@@ -362,67 +362,66 @@ impl App {
         lines
     }
 
-    pub(super) fn health_ui(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing(t("health.title"), |ui| {
-            let profiles: Vec<_> = {
-                let c = self.core.lock().unwrap();
-                c.vault.profiles().iter().filter(|p| !c.settings.archived.contains(&p.id)).cloned().collect()
-            };
-            for p in profiles {
-                ui.push_id(("health", p.id), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let name = if self.stats.privacy { cockpit::alias(p.id) } else { p.display_name().to_owned() };
-                        ui.label(crate::ui_theme::semibold(format!("{} · {name}", p.provider.display_name())));
-                        self.endpoint_panel(ui, &p, true);
-                    });
-                    for line in self.health(&self.core.lock().unwrap(), &p) { ui.small(line); }
-                    ui.separator();
-                });
-            }
-        });
-    }
-
-    pub(super) fn endpoint_overview(&mut self, ui: &mut egui::Ui, p: &Profile) {
-        if self.stats.privacy { return; }
-        let base = p.info.base_url.as_deref().unwrap_or(if p.provider == ProviderId::Claude {
-            "https://api.anthropic.com"
-        } else { "?" });
-        ui.label(tr!("ui.endpoint_info", url=base, model=p.info.model.as_deref().unwrap_or("—")));
+    pub(super) fn live_status(
+        &mut self,
+        p: &Profile,
+        ctx: &egui::Context,
+        refresh: bool,
+    ) -> String {
+        if self.stats.privacy {
+            return t("seven.endpoint").into();
+        }
+        let base = match p.info.base_url.as_deref() {
+            Some(base) => base,
+            None => match p.provider {
+                ProviderId::Claude => "https://api.anthropic.com",
+                ProviderId::Codex if p.info.auth_kind == "apikey" => "https://api.openai.com",
+                _ => return t("seven.endpoint").into(),
+            },
+        };
         let check = self.endpoint_live.entry(p.id).or_default();
         if check.updated != Some(p.updated_at) {
-            *check = Check { updated: Some(p.updated_at), ..Default::default() };
+            *check = Check {
+                updated: Some(p.updated_at),
+                ..Default::default()
+            };
         }
         check.poll();
-        ui.horizontal_wrapped(|ui| {
-            let refresh = ui.add_enabled(check.pending.is_none(), egui::Button::new(t("ep.check")))
-                .on_hover_text(t("ep.probe")).clicked();
-            if check.pending.is_none() && (refresh || check.result.as_ref().is_none_or(|r|
-                Utc::now() - r.time >= chrono::Duration::minutes(5))) {
-                // Background reachability checks must never send a saved key.
-                check.start(Target::new(p.provider, base, "", Auth::Bearer), ui.ctx().clone());
-            }
-            if check.pending.is_some() {
-                crate::ui_theme::loading_state(ui);
-            } else if let Some(r) = &check.result {
-                if let Some((code, ms)) = r.http {
-                    let (color, status) = match code {
-                        200..=299 if r.message == "ep.public" => (crate::cockpit::positive(ui), "ep.online"),
-                        401 => (ui.visuals().hyperlink_color, "ep.auth_live"),
-                        403 => (ui.visuals().warn_fg_color, "ep.forbidden"),
-                        _ => (ui.visuals().warn_fg_color, "ep.live"),
-                    };
-                    ui.label(crate::ui_theme::mono(format!("● {} · HTTP {code} · {ms} ms", t(status))).color(color))
-                        .on_hover_text(t("ep.probe"));
-                } else {
-                    ui.colored_label(ui.visuals().error_fg_color, t(r.message));
-                }
-                ui.label(crate::ui_theme::mono(format_local_short(r.time)).small());
-                ui.ctx().request_repaint_after(Duration::from_secs(300));
-            }
-        });
+        if check.pending.is_none()
+            && (refresh
+                || check
+                    .result
+                    .as_ref()
+                    .is_none_or(|r| Utc::now() - r.time >= chrono::Duration::minutes(5)))
+        {
+            // Anonymous probes must never send a saved key.
+            check.start(Target::new(p.provider, base, "", Auth::Bearer), ctx.clone());
+        }
+        if check.pending.is_some() {
+            return t("ui.checking").into();
+        }
+        let Some(r) = &check.result else {
+            return t("seven.endpoint").into();
+        };
+        ctx.request_repaint_after(Duration::from_secs(300));
+        if let Some((code, ms)) = r.http {
+            let key = match code {
+                200..=299 if r.message == "ep.public" => "ep.online",
+                401 => "ep.auth_live",
+                403 => "ep.forbidden",
+                _ => "ep.live",
+            };
+            format!(
+                "{} · HTTP {code} · {ms} ms · {}",
+                t(key),
+                format_local_short(r.time)
+            )
+        } else {
+            t(r.message).into()
+        }
     }
 
-    pub(super) fn endpoint_panel(&mut self, ui: &mut egui::Ui, p: &Profile, brief: bool) {
+    pub(super) fn endpoint_panel(&mut self, ui: &mut egui::Ui, p: &Profile) {
         if self.stats.privacy || p.info.auth_kind != "endpoint" {
             return;
         }
@@ -441,7 +440,7 @@ impl App {
                 check.start(target, ui.ctx().clone());
                 self.desk.detail = Some(p.id);
             }
-            if brief { None } else { check.show(ui, p.info.model.as_deref().unwrap_or_default(), false) }
+            check.show(ui, p.info.model.as_deref().unwrap_or_default(), false)
         }).inner;
         if let Some(model) = choice {
             let mut core = self.core.lock().unwrap();
