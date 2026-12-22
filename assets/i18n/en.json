@@ -551,6 +551,8 @@
   "ui.claude_login": "Start sign-in (`claude auth login`)",
   "ui.clear": "Clear",
   "ui.clear_filters": "Clear filters",
+  "ui.loading": "Loading…",
+  "ui.retry": "Retry",
   "ui.close": "Close",
   "ui.close_all": "Always close all",
   "ui.close_switch": "Close all related processes and switch",

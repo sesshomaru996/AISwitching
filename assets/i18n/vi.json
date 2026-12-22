@@ -551,6 +551,8 @@
   "ui.claude_login": "Bắt đầu đăng nhập (`claude auth login`)",
   "ui.clear": "Xoá",
   "ui.clear_filters": "Xoá bộ lọc",
+  "ui.loading": "Đang tải…",
+  "ui.retry": "Thử lại",
   "ui.close": "Đóng",
   "ui.close_all": "Luôn tắt hết",
   "ui.close_switch": "Tắt hết tiến trình liên quan rồi chuyển",

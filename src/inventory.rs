@@ -118,7 +118,7 @@ impl Inventory {
                     |ui| {
                         for path in files {
                             ui.label(path.display().to_string());
-                            if ui.small_button(t("ui.open_folder")).clicked()
+                            if ui.button(t("ui.open_folder")).clicked()
                                 && let Some(parent) = path.parent()
                                 && Command::new("explorer.exe").arg(parent).spawn().is_err()
                             {

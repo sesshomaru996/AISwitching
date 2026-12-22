@@ -35,7 +35,7 @@ mod inventory;
 mod stats;
 mod store;
 mod tray;
-mod ui_theme;
+pub mod ui_theme;
 mod vault_crypto;
 mod wincred;
 
@@ -57,7 +57,7 @@ use crate::{
     wincred::WindowsCredentials,
 };
 use chrono::{DateTime, Local, Utc};
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use std::{
     collections::{HashMap, HashSet},
     env,
@@ -97,8 +97,8 @@ fn show_pairing(ui: &mut egui::Ui, pairing: &remote::auth::Pairing, remaining: u
             ui.vertical(|ui| {
                 let p = ui_theme::palette(ui);
                 ui.label(RichText::new(pairing.url.split('#').next().unwrap_or_default()).monospace().size(12.5).color(p.text_muted));
-                ui.label(egui::RichText::new(format!("{} {}", &pairing.code[..4], &pairing.code[4..])).monospace().strong().size(27.0).color(p.text_strong));
-                ui.label(RichText::new(format!("{:02}:{:02} · {}", remaining / 60, remaining % 60, t("remote.pair_note"))).size(12.0).color(p.text_muted));
+                ui.label(egui::RichText::new(format!("{} {}", &pairing.code[..4], &pairing.code[4..])).family(ui_theme::named("mono-medium")).size(27.0).color(p.text_strong));
+                ui.label(ui_theme::mono(format!("{:02}:{:02} · {}", remaining / 60, remaining % 60, t("remote.pair_note"))).size(12.0).color(p.text_muted));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(t("remote.copy_pin")).clicked() { ui.ctx().copy_text(pairing.code.clone()); }
@@ -1422,13 +1422,13 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(addr) = listening_addr {
                             ui.label(RichText::new(format!("{}:", t("remote.listening"))).color(p.text_muted));
-                            ui.label(RichText::new(addr.to_string()).monospace().strong().color(p.text_strong));
+                            ui.label(RichText::new(addr.to_string()).family(ui_theme::named("mono-medium")).color(p.text_strong));
                         } else {
                             ui.label(RichText::new(t("remote.off")).color(p.text_muted));
                         }
                     });
                     ui.label(
-                        RichText::new(format!("{}: {clients}  ·  {}: {last}", t("remote.clients"), t("remote.last")))
+                        ui_theme::mono(format!("{}: {clients}  ·  {}: {last}", t("remote.clients"), t("remote.last")))
                             .size(12.0)
                             .color(p.text_muted),
                     );
@@ -1446,7 +1446,7 @@ impl App {
                 |_| {},
                 |ui| {
                     let p = ui_theme::palette(ui);
-                    ui.strong(t("devices.title"));
+                    ui.label(crate::ui_theme::semibold(t("devices.title")));
                     ui.label(RichText::new(t("devices.help")).size(12.0).color(p.text_muted));
                     ui.add_space(6.0);
                     server.devices.lock().unwrap().show(ui);
@@ -1460,7 +1460,7 @@ impl App {
                     ui.label(RichText::new(t("remote.network_note")).size(12.0).color(p.text_muted));
                     let endpoints = remote::endpoints(server.address, ui.ctx());
                     if endpoints.is_none() {
-                        ui.spinner();
+                        crate::ui_theme::loading_state(ui);
                     } else if endpoints.as_ref().is_some_and(Vec::is_empty) {
                         ui.add_space(4.0);
                         ui_theme::banner(ui, ui_theme::Tone::Warning, t("remote.no_address"), |_| {});
@@ -1537,7 +1537,7 @@ impl App {
                     (ProviderId::Agy.display_name(), "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([96.0, ui.spacing().interact_size.y], egui::Label::new(RichText::new(label).strong()));
+                        ui.add_sized([96.0, ui.spacing().interact_size.y], egui::Label::new(crate::ui_theme::semibold(label)));
                         egui::ComboBox::from_id_salt(id)
                             .selected_text(value.as_str())
                             .show_ui(ui, |ui| {
@@ -1588,8 +1588,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(t("ui.settings"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(loading_count == 0, ui_theme::primary_button(t("ui.check_now")))
+                if ui_theme::enabled_primary(ui, loading_count == 0, t("ui.check_now"))
                     .clicked()
                 {
                     let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
@@ -1681,7 +1680,7 @@ impl App {
                             ui.add_space(4.0);
                             ui_theme::toggle_row(ui, &mut settings.tray_alert_icon, t("desk.tray_alert"), None);
                             ui.add_space(6.0);
-                            ui.label(RichText::new(t("ui.tray_hint")).size(11.5).color(ui_theme::palette(ui).text_muted));
+                            ui.label(RichText::new(t("ui.tray_hint")).size(12.0).color(ui_theme::palette(ui).text_muted));
                         },
                     );
                     ui.add_space(10.0);
@@ -1786,10 +1785,10 @@ impl App {
                                 }
                             });
                             ui.add_space(6.0);
-                            ui.label(RichText::new(t("ui.safety")).size(11.5).color(p.text_muted));
+                            ui.label(RichText::new(t("ui.safety")).size(12.0).color(p.text_muted));
                             ui.add_space(8.0);
                             ui_theme::inset_box(ui, |ui| {
-                                ui.label(RichText::new(t("ui.scheduler")).size(12.5).strong().color(p.text_strong));
+                                ui.label(ui_theme::semibold(t("ui.scheduler")).size(13.).color(p.text_strong));
                                 ui.add_space(4.0);
                                 let now = Utc::now();
                                 for pid in ALL_PROVIDERS {
@@ -1823,7 +1822,7 @@ impl App {
                                     let (_, _, dot_fg) = p.tone(dot_tone);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.colored_label(dot_fg, "●");
-                                        ui.strong(pid.display_name());
+                                        ui.label(crate::ui_theme::semibold(pid.display_name()));
                                         ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
                                     });
                                 }
@@ -1861,7 +1860,7 @@ impl App {
                         |_| {},
                         |ui| {
                             let p = ui_theme::palette(ui);
-                            ui.strong(t("ui.vault_title"));
+                            ui.label(crate::ui_theme::semibold(t("ui.vault_title")));
                             ui.label(RichText::new(t("ui.vault_hint")).size(12.0).color(p.text_muted));
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
@@ -1881,7 +1880,7 @@ impl App {
                             }
                             ui.add_space(8.0);
                             ui_theme::inset_box(ui, |ui| {
-                                ui.collapsing(RichText::new(t("desk.pricing")).strong().color(ui.visuals().hyperlink_color), |ui| {
+                                ui.collapsing(crate::ui_theme::semibold(t("desk.pricing")).color(ui.visuals().hyperlink_color), |ui| {
                                     stats.price_editor(ui, &mut settings.prices, &mut settings.auto_refresh_prices);
                                 });
                             });
@@ -1987,9 +1986,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(tr!("ui.log_title", count = entries.len()))
-                            .size(12.5)
-                            .strong()
+                        ui_theme::semibold(tr!("ui.log_title", count = entries.len())).size(13.)
                             .color(ui.visuals().strong_text_color()),
                     );
                     if ui.button(t("ui.hide")).clicked() {
@@ -2011,7 +2008,7 @@ impl App {
                         if entries.is_empty() {
                             ui.label(
                                 RichText::new(t("ui.empty_log"))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(ui.visuals().weak_text_color()),
                             );
                         } else {
@@ -2024,12 +2021,12 @@ impl App {
                                     LogLevel::Error => ui.visuals().error_fg_color,
                                 };
                                 ui.label(
-                                    RichText::new(format!(
+                                    ui_theme::mono(format!(
                                         "[{ts}] [{}] {}",
                                         entry.level.tag(),
                                         entry.message
                                     ))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(color),
                                 );
                             }
@@ -2045,10 +2042,10 @@ impl App {
         let mut action_edit_profile: Option<(Uuid, String, String, ColorTag)> = None;
         let mut action_delete: Option<(Uuid, String)> = None;
         if self.pre_switch_rx.is_some() {
-            egui::Modal::new("switch_pending".into()).show(ctx, |ui| {
-                ui.spinner();
-                ui.label(t("ui.pending"));
-            });
+            if ui_theme::dialog(ctx, "switch_pending".into(), t("ui.pending"), ui_theme::loading_state, |_| {}).cancelled {
+                self.pre_switch_rx = None;
+                self.desk.auto = None;
+            }
             return;
         }
         let mut unsaved = None;
@@ -2066,29 +2063,24 @@ impl App {
         if let Some(modal) = &mut self.modal {
             match modal {
                 Modal::Unsaved { pid, id, signature } => {
-                    let response = egui::Modal::new("unsaved_login".into()).show(ctx, |ui| {
-                        ui.set_width(450.);
-                        ui.heading(pid.display_name());
+                    let response = ui_theme::dialog(ctx, "unsaved_login".into(), pid.display_name(), |ui| {
                         ui.label(t("switch.unsaved"));
-                        ui.horizontal_wrapped(|ui| {
+                    }, |ui| {
                             let save = ui.add(ui_theme::primary_button(t("switch.save"))).clicked()
                                 || (ui.input(|i| i.key_pressed(egui::Key::Enter)) && ui.memory(|m| m.focused().is_none()));
                             if save || ui.button(t("switch.discard")).clicked() {
                                 unsaved = Some((*pid, *id, SwitchIntent::Confirmed { signature: signature.clone(), save }));
                             }
                             close_modal = ui.button(t("ui.cancel")).clicked();
-                        });
                     });
-                    close_modal |= response.should_close();
+                    close_modal |= response.cancelled;
+                    if close_modal { unsaved = None; }
                 }
                 Modal::AgySaveError(message) => {
-                    let response = egui::Modal::new("agy_save_error".into()).show(ctx, |ui| {
-                        ui.set_width(400.0);
-                        ui.heading(t("ui.agy_save_failed"));
+                    let response = ui_theme::dialog(ctx, "agy_save_error".into(), t("ui.agy_save_failed"), |ui| {
                         ui.label(message.as_str());
-                        close_modal = ui.button(t("ui.close")).clicked();
-                    });
-                    close_modal |= response.should_close();
+                    }, |ui| close_modal = ui.button(t("ui.close")).clicked());
+                    close_modal |= response.cancelled;
                 }
                 Modal::Endpoint {
                     provider,
@@ -2097,8 +2089,8 @@ impl App {
                     key,
                     model,
                 } => {
-                    dialog(ctx, t("ui.add_endpoint"), 400.0)
-                        .show(ctx, |ui| {
+                    let mut submit = false;
+                    let response = ui_theme::dialog(ctx, "save".into(), t("ui.add_endpoint"), |ui| {
                             ui.label(t("ui.name"));
                             ui.text_edit_singleline(name);
                             ui.add_space(4.0);
@@ -2112,21 +2104,20 @@ impl App {
                             ui.label(t("ui.model"));
                             ui.text_edit_singleline(model);
                             ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add(ui_theme::primary_button(t("ui.save"))).clicked() {
-                                    action_endpoint = Some((
-                                        *provider,
-                                        name.clone(),
-                                        base_url.clone(),
-                                        key.clone(),
-                                        model.clone(),
-                                    ));
-                                }
-                                if ui.button(t("ui.cancel")).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        }, |ui| {
+                            submit = ui.add(ui_theme::primary_button(t("ui.save"))).clicked();
+                            close_modal = ui.button(t("ui.cancel")).clicked();
                         });
+                    close_modal |= response.cancelled;
+                    if submit && !close_modal {
+                        action_endpoint = Some((
+                            *provider,
+                            name.clone(),
+                            base_url.clone(),
+                            key.clone(),
+                            model.clone(),
+                        ));
+                    }
                 }
                 Modal::SaveCurrent {
                     provider,
@@ -2134,27 +2125,18 @@ impl App {
                     duplicate,
                     activate,
                 } => {
-                    dialog(ctx, t("ui.save_current"), 380.0)
-                        .show(ctx, |ui| {
-                            if let Some((dup_id, dup_name)) = duplicate.as_ref() {
-                                ui.label(tr!("ui.duplicate", dup_name = dup_name));
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button(t("ui.update")).clicked() {
-                                        action_save = Some((
-                                            *provider,
-                                            Some(*dup_id),
-                                            dup_name.clone(),
-                                            snapshot.clone(),
-                                            *activate,
-                                        ));
-                                        close_modal = true;
-                                    }
-                                    if ui.button(t("ui.cancel")).clicked() {
-                                        close_modal = true;
-                                    }
-                                });
+                    if let Some((dup_id, dup_name)) = duplicate.as_ref() {
+                        let response = ui_theme::dialog(ctx, "save_current".into(), t("ui.save_current"), |ui| {
+                            ui.label(tr!("ui.duplicate", dup_name = dup_name));
+                        }, |ui| {
+                            if ui.add(ui_theme::primary_button(t("ui.update"))).clicked() {
+                                action_save = Some((*provider, Some(*dup_id), dup_name.clone(), snapshot.clone(), *activate));
+                                close_modal = true;
                             }
+                            close_modal |= ui.button(t("ui.cancel")).clicked();
                         });
+                        close_modal |= response.cancelled;
+                    }
                 }
                 Modal::EditProfile {
                     id,
@@ -2162,8 +2144,8 @@ impl App {
                     note,
                     color_tag,
                 } => {
-                    dialog(ctx, t("ui.edit_profile"), 380.0)
-                        .show(ctx, |ui| {
+                    let mut submit = false;
+                    let response = ui_theme::dialog(ctx, "save_changes".into(), t("ui.edit_profile"), |ui| {
                             ui.label(t("ui.profile_name"));
                             ui.text_edit_singleline(name);
                             ui.add_space(6.0);
@@ -2184,47 +2166,44 @@ impl App {
                                     .hint_text(t("ui.notes_hint")),
                             );
                             ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button(t("ui.save_changes")).clicked() {
-                                    action_edit_profile = Some((
-                                        *id,
-                                        name.clone(),
-                                        note.clone(),
-                                        *color_tag,
-                                    ));
-                                    close_modal = true;
-                                }
-                                if ui.button(t("ui.cancel")).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        }, |ui| {
+                            submit = ui.add(ui_theme::primary_button(t("ui.save_changes"))).clicked();
+                            close_modal = ui.button(t("ui.cancel")).clicked();
                         });
+                    close_modal |= response.cancelled;
+                    if submit && !close_modal {
+                        action_edit_profile = Some((
+                            *id,
+                            name.clone(),
+                            note.clone(),
+                            *color_tag,
+                        ));
+                        close_modal = true;
+                    }
                 }
                 Modal::ConfirmDelete { id, name } => {
-                    dialog(ctx, t("ui.confirm_delete"), 350.0)
-                        .show(ctx, |ui| {
+                    let mut submit = false;
+                    let response = ui_theme::dialog(ctx, "delete_profile".into(), t("ui.confirm_delete"), |ui| {
                             ui.label(tr!("ui.delete_prompt", name = name));
                             ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add(ui_theme::danger_button(ui, t("ui.delete_profile"))).clicked() {
-                                    action_delete = Some((*id, name.clone()));
-                                    close_modal = true;
-                                }
-                                if ui.button(t("ui.cancel")).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        }, |ui| {
+                            submit = ui.add(ui_theme::danger_button(ui, t("ui.delete_profile"))).clicked();
+                            close_modal = ui.button(t("ui.cancel")).clicked();
                         });
+                    close_modal |= response.cancelled;
+                    if submit && !close_modal {
+                        action_delete = Some((*id, name.clone()));
+                        close_modal = true;
+                    }
                 }
                 Modal::ConfirmSwitchRunning { request, stage } => {
                     let confirm = *stage == Stage::Confirm;
                     let mut choice = None;
-                    let response = egui::Modal::new(egui::Id::new(("switch", confirm))).show(ctx, |ui| {
-                        ui.set_width(470.0);
-                        ui.heading(if confirm { t("ui.confirm_close") } else { t("ui.switch_title") });
+                    let title = if confirm { t("ui.confirm_close") } else { t("ui.switch_title") };
+                    let response = ui_theme::dialog_frame(ctx, egui::Id::new(("switch", confirm)), title, 640., |ui| {
                         ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
                         ui.small(t("desk.future"));
-                        ui.label(tr!("ui.live_count", count = request.running().count()));
+                        ui.label(crate::ui_theme::mono(tr!("ui.live_count", count = request.running().count())));
                         ui_theme::inset_box(ui, |ui| {
                             egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
                                 for p in &request.processes {
@@ -2232,7 +2211,7 @@ impl App {
                                     let status = if running { t("ui.yes") } else if request.running().any(|s| s.pid.is_none()) {
                                         t("ui.unknown_pid")
                                     } else { t("ui.no") };
-                                    ui.label(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" }));
+                                    ui.label(crate::ui_theme::mono(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" })));
                                     for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
                                         if !self.stats.privacy && let Some(dir) = &session.project_dir { ui.small(dir); }
                                     }
@@ -2248,26 +2227,24 @@ impl App {
                         } else if !request.can_close() {
                             ui_theme::banner(ui, ui_theme::Tone::Warning, t("ui.verify_failed"), |_| {});
                         }
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let cancel = ui.button(t("ui.cancel"));
-                            if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
-                            if cancel.clicked() { choice = Some(Choice::default()); }
+                    }, |ui| {
                             let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
                             let close_btn = if confirm {
-                                ui_theme::danger_button(ui, close_text)
+                                ui.add_enabled(request.can_close(), ui_theme::danger_button(ui, close_text))
                             } else {
-                                ui_theme::primary_button(close_text)
+                                ui_theme::enabled_primary(ui, request.can_close(), close_text)
                             };
-                            if ui.add_enabled(request.can_close(), close_btn).clicked() {
+                            if close_btn.clicked() {
                                 choice = Some(Choice::Close);
                             }
                             if !confirm && ui.button(t("ui.manual_switch")).clicked() {
                                 choice = Some(Choice::Now);
                             }
-                        });
+                            let cancel = ui.button(t("ui.cancel"));
+                            if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
+                            if cancel.clicked() { choice = Some(Choice::default()); }
                     });
-                    if response.should_close() { choice = Some(Choice::Cancel); }
+                    if response.cancelled { choice = Some(Choice::Cancel); }
                     if let Some(choice) = choice {
                         *stage = process::choose(*stage, choice);
                         close_modal = *stage != Stage::Confirm;
@@ -2278,11 +2255,9 @@ impl App {
                     }
                 }
                 Modal::AddAccount { provider } => {
-                    dialog(ctx, tr!("ui.add_provider", provider = provider.display_name()), 440.0)
-                        .show(ctx, |ui| {
+                    let is_running = matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
+                    let response = ui_theme::dialog(ctx, "add_provider".into(), &tr!("ui.add_provider", provider = provider.display_name()), |ui| {
                             let p = ui_theme::palette(ui);
-                            let is_running =
-                                matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
 
                             if !is_running {
                                 ui.horizontal_wrapped(|ui|{
@@ -2307,8 +2282,7 @@ impl App {
                                     ui.label(t("ui.codex_hint"));
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .add_enabled(!is_running, ui_theme::primary_button(t("ui.browser_login")))
+                                        if ui_theme::enabled_primary(ui, !is_running, t("ui.browser_login"))
                                             .clicked()
                                         {
                                             action_start_login =
@@ -2326,8 +2300,7 @@ impl App {
                                 ProviderId::Claude => {
                                     ui.label(t("ui.claude_hint"));
                                     ui.add_space(8.0);
-                                    if ui
-                                        .add_enabled(!is_running, ui_theme::primary_button(t("ui.claude_login")))
+                                    if ui_theme::enabled_primary(ui, !is_running, t("ui.claude_login"))
                                         .clicked()
                                     {
                                         action_start_login =
@@ -2377,8 +2350,7 @@ impl App {
                                                 if let Some(code) = &device_auth.code {
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.label(
-                                                            RichText::new(tr!("ui.device_code", code = code))
-                                                                .strong()
+                                                            ui_theme::mono(tr!("ui.device_code", code = code))
                                                                 .color(p.text_strong),
                                                         );
                                                         if ui.button(t("ui.copy_code")).clicked() {
@@ -2397,7 +2369,7 @@ impl App {
                                                     for line in output_lines {
                                                         ui.label(
                                                             RichText::new(line)
-                                                                .size(11.5)
+                                                                .size(12.0)
                                                                 .color(p.text_muted),
                                                         );
                                                     }
@@ -2423,17 +2395,17 @@ impl App {
                                 }
                             }
 
-                            ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if is_running {
-                                    if ui.button(t("ui.cancel")).clicked() {
-                                        action_cancel_login = true;
-                                    }
-                                } else if ui.button(t("ui.close")).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        }, |ui| {
+                            if is_running {
+                                action_cancel_login = ui.button(t("ui.cancel")).clicked();
+                            } else {
+                                close_modal = ui.button(t("ui.close")).clicked();
+                            }
                         });
+                    if response.cancelled {
+                        action_cancel_login = is_running;
+                        close_modal = !is_running;
+                    }
                 }
                 Modal::ExportVault {
                     path,
@@ -2442,8 +2414,8 @@ impl App {
                     show_passphrase,
                     error,
                 } => {
-                    dialog(ctx, t("ui.export_title"), 430.0)
-                        .show(ctx, |ui| {
+                    let mut submit = false;
+                    let response = ui_theme::dialog(ctx, "export_vault".into(), t("ui.export_title"), |ui| {
                             ui.label(t("ui.destination"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
@@ -2480,19 +2452,18 @@ impl App {
                                 );
                             }
                             ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button(t("ui.export_vault")).clicked() {
-                                    action_export = Some((
-                                        path.clone(),
-                                        passphrase.clone(),
-                                        confirm_passphrase.clone(),
-                                    ));
-                                }
-                                if ui.button(t("ui.cancel")).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        }, |ui| {
+                            submit = ui.add(ui_theme::primary_button(t("ui.export_vault"))).clicked();
+                            close_modal = ui.button(t("ui.cancel")).clicked();
                         });
+                    close_modal |= response.cancelled;
+                    if submit && !close_modal {
+                        action_export = Some((
+                            path.clone(),
+                            passphrase.clone(),
+                            confirm_passphrase.clone(),
+                        ));
+                    }
                 }
                 Modal::ImportVault {
                     path,
@@ -2501,8 +2472,8 @@ impl App {
                     overwrite_duplicates,
                     error,
                 } => {
-                    dialog(ctx, t("ui.import_title"), 430.0)
-                        .show(ctx, |ui| {
+                    let mut submit = false;
+                    let response = ui_theme::dialog(ctx, "import_vault".into(), t("ui.import_title"), |ui| {
                             ui.label(t("ui.vault_file"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
@@ -2536,19 +2507,18 @@ impl App {
                                 );
                             }
                             ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button(t("ui.import_vault")).clicked() {
-                                    action_import = Some((
-                                        path.clone(),
-                                        passphrase.clone(),
-                                        *overwrite_duplicates,
-                                    ));
-                                }
-                                if ui.button(t("ui.cancel")).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        }, |ui| {
+                            submit = ui.add(ui_theme::primary_button(t("ui.import_vault"))).clicked();
+                            close_modal = ui.button(t("ui.cancel")).clicked();
                         });
+                    close_modal |= response.cancelled;
+                    if submit && !close_modal {
+                        action_import = Some((
+                            path.clone(),
+                            passphrase.clone(),
+                            *overwrite_duplicates,
+                        ));
+                    }
                 }
             }
         }
@@ -3041,37 +3011,15 @@ fn show_tray_balloon(
     }
 }
 
-fn dialog(
-    ctx: &egui::Context,
-    title: impl Into<egui::WidgetText>,
-    width: f32,
-) -> egui::Window<'static> {
-    let p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .min_width(width)
-        .default_width(width)
-        .vscroll(true)
-        .max_height(ctx.screen_rect().height() - 80.0)
-        .frame(
-            egui::Frame::window(&ctx.style())
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.border_strong))
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::same(16)),
-        )
-}
-
+// P4 removes this adapter along with the legacy account cards.
 fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
     // Allocate the badge as one widget so wrapping moves its background too.
     ui.add(
-        egui::Button::new(RichText::new(text).size(11.5).color(fg))
+        egui::Button::new(RichText::new(text).size(12.0).color(fg))
             .sense(egui::Sense::hover())
             .fill(fill)
             .stroke(Stroke::NONE)
-            .corner_radius(4.0)
+            .corner_radius(ui_theme::RADIUS)
             .truncate(),
     )
     .on_hover_text(text);
@@ -3127,7 +3075,7 @@ fn manual_endpoint(
 
 #[test]
 fn tall_dialog_fits_minimum_viewport() {
-    let ctx = egui::Context::default();
+    let ctx = crate::ui_theme::test_context();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_WINDOW_SIZE.into());
     // Allow the window to measure its contents before checking the anchored position.
     for frame in 0..3 {
@@ -3136,14 +3084,11 @@ fn tall_dialog_fits_minimum_viewport() {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
-            let window = dialog(ctx, "Add account", 440.0)
-                .show(ctx, |ui| {
-                    ui.label("https://example.test/".repeat(200));
-                    let _ = ui.button("Close");
-                })
-                .unwrap();
+            let window = ui_theme::dialog(ctx, "example".into(), "Add account", |ui| {
+                ui.label("https://example.test/".repeat(200));
+            }, |ui| { let _ = ui.button("Close"); });
             if frame == 2 {
-                assert!(screen.contains_rect(window.response.rect));
+                assert!(screen.contains_rect(window.rect));
             }
         });
     }
@@ -3151,14 +3096,14 @@ fn tall_dialog_fits_minimum_viewport() {
 
 #[test]
 fn long_session_badges_stay_inside_the_column() {
-    let ctx = egui::Context::default();
+    let ctx = crate::ui_theme::test_context();
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.set_width(210.0);
             let right = ui.max_rect().right();
             let row = ui.horizontal_wrapped(|ui| {
                 for text in ["Claude", "Running", &"account".repeat(60)] {
-                    badge(ui, text, Color32::BLACK, Color32::WHITE);
+                    badge(ui, text, ui.visuals().panel_fill, ui.visuals().text_color());
                 }
             });
             assert!(row.response.rect.right() <= right + 1.0);
@@ -3226,17 +3171,16 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
                         None => t("main.quota").to_owned(),
                     };
                     ui.label(
-                        RichText::new(title)
+                        ui_theme::semibold(title)
                             .size(12.0)
-                            .strong()
                             .color(p.text_strong),
                     );
                     if *limit_reached {
                         ui_theme::status_pill(ui, ui_theme::Tone::Danger, t("main.limit"));
                     }
                     ui.label(
-                        RichText::new(checked)
-                            .size(11.0)
+                        ui_theme::mono(checked)
+                            .size(12.0)
                             .color(p.text_muted),
                     );
                 });
@@ -3249,7 +3193,7 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
             state => {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(quota_color(ui, state, active), message(state, pid, active));
-                    ui.label(RichText::new(checked).size(11.0).color(p.text_muted));
+                    ui.label(ui_theme::mono(checked).size(12.0).color(p.text_muted));
                 });
             }
         }
@@ -3259,13 +3203,13 @@ fn render_quota_report(ui: &mut egui::Ui, entry: &quota::cache::Entry, pid: Prov
 fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
     let pct = window.remaining_percent.clamp(0.0, 100.0);
     let fill_color = if window.disabled {
-        Color32::from_rgb(95, 102, 116)
+        ui_theme::palette(ui).bar_other
     } else if pct > 50.0 {
-        Color32::from_rgb(65, 185, 115)
+        ui_theme::palette(ui).bar_active
     } else if pct >= 20.0 {
-        Color32::from_rgb(230, 180, 55)
+        ui_theme::palette(ui).warning
     } else {
-        Color32::from_rgb(225, 78, 78)
+        ui_theme::palette(ui).hatch
     };
 
     ui.horizontal_wrapped(|ui| {
@@ -3280,8 +3224,8 @@ fn render_quota_bar(ui: &mut egui::Ui, window: &QuotaWindow) {
                 .color(ui.visuals().text_color()),
         );
         ui.label(
-            RichText::new(tr!("main.remaining", percent=format!("{pct:.0}"), reset=reset_text))
-                .size(11.5)
+            ui_theme::mono(tr!("main.remaining", percent=format!("{pct:.0}"), reset=reset_text))
+                .size(12.0)
                 .color(ui.visuals().text_color()),
         );
     });
@@ -3305,27 +3249,5 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     ui_theme::apply_style(ctx, false);
 
-    let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts\segoeui.ttf")) {
-        fonts
-            .font_data
-            .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoe_ui".to_owned());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("segoe_ui".to_owned());
-    }
-    for (name, file) in [("mdl2", "segmdl2.ttf"), ("symbols", "seguisym.ttf")] {
-        if let Ok(bytes) = std::fs::read(Path::new(r"C:\Windows\Fonts").join(file)) {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            fonts.families.entry(FontFamily::Proportional).or_default().push(name.into());
-        }
-    }
-    ctx.set_fonts(fonts);
+    ui_theme::configure_fonts(ctx);
 }

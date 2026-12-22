@@ -152,15 +152,15 @@ fn project_row(ui: &mut egui::Ui, p: &str, count: usize, running: usize, tokens:
         egui::vec2(ui.available_width(), 56.), egui::Sense::click(),
     );
     let style = ui.style().interact(&response);
-    ui.painter().rect_filled(rect, 7., style.weak_bg_fill);
-    ui.painter().rect_stroke(rect, 7., style.bg_stroke, egui::StrokeKind::Inside);
+    ui.painter().rect_filled(rect, ui_theme::RADIUS, style.weak_bg_fill);
+    ui.painter().rect_stroke(rect, ui_theme::RADIUS, style.bg_stroke, egui::StrokeKind::Inside);
     let area = rect.shrink2(egui::vec2(12., 7.));
     let col = (area.width() * 0.21).min(128.);
     let mut title = ui.new_child(egui::UiBuilder::new()
         .max_rect(egui::Rect::from_min_max(area.min, area.max - egui::vec2(3. * col, 0.)))
         .layout(egui::Layout::top_down(egui::Align::LEFT)));
     title.spacing_mut().item_spacing.y = 2.;
-    title.add(egui::Label::new(RichText::new(name).strong().size(15.)).truncate());
+    title.add(egui::Label::new(crate::ui_theme::semibold(name).size(15.)).truncate());
     if name != path {
         title.add(egui::Label::new(RichText::new(path).small()).truncate());
     }
@@ -172,9 +172,9 @@ fn project_row(ui: &mut egui::Ui, p: &str, count: usize, running: usize, tokens:
     ].into_iter().enumerate() {
         let center = area.center() + egui::vec2(area.width() / 2. - (2.5 - i as f32) * col, 0.);
         ui.painter().text(center - egui::vec2(0., 10.), egui::Align2::CENTER_CENTER,
-            label, egui::FontId::proportional(11.), ui.visuals().text_color());
+            label, egui::FontId::proportional(12.0), ui.visuals().text_color());
         ui.painter().text(center + egui::vec2(0., 9.), egui::Align2::CENTER_CENTER,
-            value, egui::FontId::proportional(15.), color);
+            value, egui::FontId::monospace(15.), color);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, path));
     response.on_hover_text(path).on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -277,7 +277,7 @@ impl App {
         let prefs = &mut settings.session_alerts;
         ui.add_enabled_ui(settings.session_notifications_enabled, |ui| {
             crate::ui_theme::inset_box(ui, |ui| {
-                ui.strong(t("sx.notify"));
+                ui.label(crate::ui_theme::semibold(t("sx.notify")));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut prefs.completed, t("sessions.complete"));
@@ -339,18 +339,18 @@ impl App {
                 self.session_workspace.new_open = true;
                 self.session_workspace.new_tool = None;
             }
-            ui.strong(tr!("ui.running_sessions", count = running));
-            ui.label(tr!("ui.idle_sessions", count = idle));
-            ui.label(tr!("ui.total_sessions", count = all.len()));
-            ui.small(tr!("ui.tokens_total", count = format_token_count(total)))
+            ui.label(crate::ui_theme::mono(tr!("ui.running_sessions", count = running)));
+            ui.label(crate::ui_theme::mono(tr!("ui.idle_sessions", count = idle)));
+            ui.label(crate::ui_theme::mono(tr!("ui.total_sessions", count = all.len())));
+            ui.label(crate::ui_theme::mono(tr!("ui.tokens_total", count = format_token_count(total))).small())
                 .on_hover_text(t("sx.sampled"));
             if ui.button(t("ui.refresh_now")).clicked() {
                 let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
             }
-            ui.small(
+            ui.label(crate::ui_theme::mono(
                 last.map(format_local_short)
                     .unwrap_or_else(|| t("ui.scanning").into()),
-            )
+            ).small())
             .on_hover_text(t("sx.inferred"));
         });
         if !private { self.session_runs(ui, ctx); }
@@ -424,7 +424,7 @@ impl App {
                 }
             }
             if let Some(paths) = &f.paths {
-                ui.strong(t("sx.from_stats"));
+                ui.label(crate::ui_theme::semibold(t("sx.from_stats")));
                 if all
                     .iter()
                     .filter(|s| s.log_path.as_ref().is_some_and(|p| paths.contains(p)))
@@ -633,7 +633,8 @@ impl App {
                     let ws = &mut self.session_workspace;
                     let notes = ws.notes.as_ref().unwrap_or(&empty);
                     let now = chrono::Utc::now();
-                    let row_height = if !private && filtered.iter().any(|s| s.status != SessionStatus::Finished && s.execution.is_some()) { 98. } else { 80. };
+                    let compact = ui.spacing().interact_size.y < ui_theme::CONTROL;
+                    let row_height = if !private && filtered.iter().any(|s| s.status != SessionStatus::Finished && s.execution.is_some()) { 98. } else { 80. } - if compact { 8. } else { 0. };
                     let mut scroll = egui::ScrollArea::vertical()
                         .id_salt(("sx.list", ws.filters.view))
                         .max_height(height)
@@ -716,31 +717,30 @@ impl App {
                                     egui::Sense::click(),
                                 );
                                 let visuals = ui.style().interact_selectable(&response, active);
-                                let accent = cockpit::provider_color(ui, s.tool);
-                                ui.painter().rect_filled(card, 7., visuals.weak_bg_fill.blend(accent.gamma_multiply(0.10)));
-                                ui.painter().vline(card.left() + 3., card.y_range().shrink(7.), (3., accent));
+                                let accent = ui.visuals().text_color();
+                                ui.painter().rect_filled(card, ui_theme::RADIUS, visuals.weak_bg_fill);
                                 ui.painter().rect_stroke(
                                     card,
-                                    7.,
+                                    ui_theme::RADIUS,
                                     visuals.bg_stroke,
                                     egui::StrokeKind::Inside,
                                 );
                                 let mut inner = ui.new_child(
                                     egui::UiBuilder::new()
-                                        .max_rect(card.shrink2(egui::vec2(9., 10.)))
+                                        .max_rect(card.shrink2(egui::vec2(9., if compact { 6. } else { 10. })))
                                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                                 );
                                 inner.spacing_mut().item_spacing.y = 3.;
-                                let mut line = RichText::new(&heading).small().color(accent);
+                                let mut line = ui_theme::mono(&heading).small().color(accent);
                                 if s.activity.attention() {
-                                    line = line.strong().color(inner.visuals().warn_fg_color);
+                                    line = line.family(ui_theme::named("mono-medium")).color(inner.visuals().warn_fg_color);
                                 } else if s.status == SessionStatus::Running {
-                                    line = line.strong();
+                                    line = line.family(ui_theme::named("mono-medium"));
                                 }
                                 for text in [
                                     line,
-                                    RichText::new(&title).strong(),
-                                    RichText::new(&subtitle).small(),
+                                    crate::ui_theme::semibold(&title),
+                                    ui_theme::mono(&subtitle).small(),
                                 ] {
                                     inner.add(
                                         egui::Label::new(text)
@@ -767,7 +767,7 @@ impl App {
                                     inner.add(egui::Label::new(RichText::new(label).small().color(accent))
                                         .truncate().selectable(false).sense(egui::Sense::hover()));
                                 }
-                                response.on_hover_text(tooltip);
+                                response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tooltip);
                             });
                         }
                     });
@@ -784,7 +784,7 @@ impl App {
                         return;
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(s.tool.display_name());
+                        ui.label(crate::ui_theme::semibold(s.tool.display_name()));
                         if let Some(name) = &s.origin { ui.small(format!("WSL · {name}")); }
                         status(ui, s);
                         if !private && let Some(model) = &s.model {
@@ -812,7 +812,7 @@ impl App {
                         return;
                     }
                     let note = self.session_workspace.notes.as_ref().and_then(|n| n.get(s));
-                    ui.add(egui::Label::new(RichText::new(title(s, note)).strong()).truncate())
+                    ui.add(egui::Label::new(crate::ui_theme::semibold(title(s, note))).truncate())
                         .on_hover_text(title(s, note));
                     ui.horizontal_wrapped(|ui| {
                         for (idx, name) in [
@@ -877,7 +877,7 @@ impl App {
     fn session_usage(&self, ui: &mut egui::Ui, s: &SessionSummary, events: &[SessionEvent]) {
         let tokens = s.tokens;
         let total = tokens.effective_total();
-        ui.heading(format!(
+        ui.heading(ui_theme::mono(format!(
             "{} · {}",
             t("sessions.tokens"),
             if total == 0 {
@@ -885,7 +885,7 @@ impl App {
             } else {
                 format_token_count(total)
             }
-        ));
+        )));
         if s.file_size > sessions::SUMMARY_HEAD_BYTES as u64 + sessions::SUMMARY_TAIL_BYTES {
             ui.small(t("sx.sampled"));
         }
@@ -897,30 +897,30 @@ impl App {
         ];
         let max = counts.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
         for (name, n) in counts {
-            ui.label(format!("{name} · {n}"));
+            ui.label(crate::ui_theme::mono(format!("{name} · {n}")));
             ui.add(egui::ProgressBar::new(n as f32 / max as f32).desired_height(7.));
         }
         ui.small(t("sx.overlap"));
         if let (Some(start), Some(end)) = (s.started, s.last_activity) {
             let seconds = (end - start).num_seconds().max(0);
-            ui.label(format!(
+            ui.label(crate::ui_theme::mono(format!(
                 "{} · {}:{:02}:{:02}",
                 t("sx.elapsed"),
                 seconds / 3600,
                 (seconds / 60) % 60,
                 seconds % 60
-            ));
+            )));
         }
         let cost = s.log_path.as_ref().and_then(|p| {
             self.stats
                 .session_cost(p, &self.core.lock().unwrap().settings.prices)
         });
-        ui.label(format!(
+        ui.label(crate::ui_theme::mono(format!(
             "{} · {}",
             t("sx.cost"),
             cost.map(|c| format!("USD {c:.4}"))
                 .unwrap_or_else(|| t("stats.unknown").into())
-        ))
+        )))
         .on_hover_text(t("stats.estimate"));
         ui.separator();
         ui.label(t("sx.visible"));
@@ -928,10 +928,10 @@ impl App {
             (EventKind::User, t("stats.turns")),
             (EventKind::ToolCall, t("stats.calls")),
         ] {
-            ui.label(format!(
+            ui.label(crate::ui_theme::mono(format!(
                 "{label} · {}",
                 events.iter().filter(|ev| ev.kind == kind).count()
-            ));
+            )));
         }
         let mut times = events.iter().filter_map(|ev| ev.time.map(|ts| ts.timestamp()));
         if let Some(first) = times.next() {
@@ -1007,11 +1007,11 @@ impl App {
             (t("sessions.last"), s.last_activity),
         ] {
             if let Some(ts) = value {
-                ui.label(format!("{} · {}", name, format_local_dt(ts)));
+                ui.label(crate::ui_theme::mono(format!("{} · {}", name, format_local_dt(ts))));
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button(t("sx.copy_id")).clicked() {
+            if ui.button(t("sx.copy_id")).clicked() {
                 ui.ctx().copy_text(s.id.clone());
             }
             ui.label(&s.id);
@@ -1144,7 +1144,7 @@ impl App {
                     let Some(id) = request["request_id"].as_str() else { continue };
                     let answers = ws.answers.entry(id.to_owned()).or_default();
                     ui.push_id(id, |ui| ui.group(|ui| {
-                        ui.strong(format!("{} · {} · {}", run.tool.display_name(), run.cwd.display(), request["title"].as_str().unwrap_or("")));
+                        ui.label(crate::ui_theme::semibold(format!("{} · {} · {}", run.tool.display_name(), run.cwd.display(), request["title"].as_str().unwrap_or(""))));
                         if let Some(detail) = request["detail"].as_str().filter(|s| !s.is_empty()) { ui.label(detail); }
                         for question in request["questions"].as_array().into_iter().flatten() {
                             let Some(key) = question["id"].as_str() else { continue };
@@ -1218,8 +1218,8 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             let queued = runs.iter().filter(|r| r.status == RunStatus::Queued).count();
-            ui.label(format!("{}: {queued}", t("desktop.queued")));
-            if runs.iter().any(|r| r.status == RunStatus::Running) { ui.strong(t("desktop.running")); }
+            ui.label(crate::ui_theme::mono(format!("{}: {queued}", t("desktop.queued"))));
+            if runs.iter().any(|r| r.status == RunStatus::Running) { ui.label(crate::ui_theme::semibold(t("desktop.running"))); }
             if ui.add_enabled(has_text && (new || (!terminal_active && !slash_terminal)), egui::Button::new(t("desktop.send"))).clicked() {
                 if new {
                     ws.new_open = true; ws.new_tool = Some(s.tool); ws.new_dir = s.project_dir.clone().unwrap_or_default(); ws.new_prompt.clear(); ws.composer.clear();
@@ -1276,8 +1276,9 @@ impl App {
             if let Ok(path) = rx.try_recv() { if let Some(path) = path { ws.new_dir = path; } ws.folder_rx = None; }
         }
         if !ws.new_open { return; }
-        let mut open = true;
-        egui::Window::new(t("desktop.new")).open(&mut open).show(ctx, |ui| {
+        let ready = !ws.new_prompt.trim().is_empty() && !ws.new_dir.trim().is_empty();
+        let mut start = false;
+        let response = ui_theme::dialog(ctx, "new_session".into(), t("desktop.new"), |ui| {
             let tool = ws.new_tool.get_or_insert(ProviderId::Codex);
             egui::ComboBox::from_id_salt("desktop.new.tool").selected_text(tool.display_name()).show_ui(ui, |ui| {
                 for p in ALL_PROVIDERS { ui.selectable_value(tool, p, p.display_name()); }
@@ -1300,30 +1301,29 @@ impl App {
                 }
             });
             ui.add(egui::TextEdit::multiline(&mut ws.new_prompt).desired_rows(4).desired_width(f32::INFINITY).hint_text(t("desktop.prompt")));
-            if ui.add_enabled(!ws.new_prompt.trim().is_empty() && !ws.new_dir.trim().is_empty(), egui::Button::new(t("desktop.start"))).clicked() {
+            if let Some(error) = &ws.run_error { ui.colored_label(ui.visuals().error_fg_color, error); }
+            *tool
+        }, |ui| {
+            start = ui_theme::enabled_primary(ui, ready, t("desktop.start")).clicked();
+        });
+        if start && !response.cancelled && !ws.new_prompt.trim().is_empty() && !ws.new_dir.trim().is_empty() {
                 let settings = self.core.lock().unwrap().settings.remote.clone();
-                match self.session_control.submit_new(*tool, None, Path::new(&ws.new_dir), &ws.new_prompt, &settings) {
+                match self.session_control.submit_new(response.inner, None, Path::new(&ws.new_dir), &ws.new_prompt, &settings) {
                     Ok(_) => { ws.new_open = false; ws.new_prompt.clear(); ws.run_error = None; let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow); }
                     Err(e) if e == remote::runner::PTY_COMMAND => ws.run_error = Some(t("desktop.slash").into()),
                     Err(e) => ws.run_error = Some(e),
                 }
-            }
-            if let Some(error) = &ws.run_error { ui.colored_label(ui.visuals().error_fg_color, error); }
-        });
-        ws.new_open &= open;
+        }
+        ws.new_open &= !response.cancelled;
     }
 
     fn export_preview(&mut self, ctx: &egui::Context) {
         let Some(list) = self.session_workspace.preview.as_mut() else {
             return;
         };
-        let mut open = true;
         let mut save = false;
-        egui::Window::new(t("sx.preview"))
-            .open(&mut open)
-            .resizable(true)
-            .default_width(450.)
-            .show(ctx, |ui| {
+        let count = list.len();
+        let response = ui_theme::dialog(ctx, "preview".into(), t("sx.preview"), |ui| {
                 ui.label(t("sx.export_info"));
                 egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
                     list.retain(|s| {
@@ -1332,14 +1332,10 @@ impl App {
                         yes
                     });
                 });
-                save = ui
-                    .add_enabled(
-                        !list.is_empty(),
-                        egui::Button::new(format!("{} ({})", t("ui.export_markdown"), list.len())),
-                    )
-                    .clicked();
-            });
-        if save {
+        }, |ui| {
+            save = ui_theme::enabled_primary(ui, count > 0, &format!("{} ({count})", t("ui.export_markdown"))).clicked();
+        });
+        if save && !response.cancelled && !list.is_empty() {
             let owner = self.main_hwnd.load(Ordering::SeqCst);
             if let Some(path) = sessions::pick_markdown_export_path(owner, "sessions.md") {
                 let sessions = std::mem::take(list);
@@ -1373,10 +1369,10 @@ impl App {
                     ctx.request_repaint();
                 });
                 self.session_workspace.checked.clear();
-                open = false;
+                self.session_workspace.preview = None;
             }
         }
-        if !open {
+        if response.cancelled {
             self.session_workspace.preview = None;
         }
     }
@@ -1415,15 +1411,15 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
         match ev.kind {
             EventKind::User => v.hyperlink_color,
             EventKind::Assistant => cockpit::positive(ui),
-            EventKind::Thinking => if v.dark_mode { Color32::from_rgb(202, 167, 255) } else { Color32::from_rgb(113, 55, 164) },
+            EventKind::Thinking => crate::ui_theme::palette(ui).category(sessions::timeline::Category::Thinking),
             EventKind::ToolCall => v.warn_fg_color,
-            EventKind::ToolResult => if v.dark_mode { Color32::from_rgb(99, 220, 240) } else { Color32::from_rgb(0, 101, 128) },
+            EventKind::ToolResult => crate::ui_theme::palette(ui).category(sessions::timeline::Category::Web),
             EventKind::System => v.text_color(),
         }
     };
     if context || ev.kind == EventKind::Thinking {
         let title = if context { t("sx.context") } else { label };
-        egui::CollapsingHeader::new(RichText::new(format!("{title}   {stamp}")).color(accent))
+        egui::CollapsingHeader::new(ui_theme::mono(format!("{title}   {stamp}")).color(accent))
             .id_salt(ui.next_auto_id())
             .show(ui, |ui| original_input(ui, body));
         return;
@@ -1439,13 +1435,13 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
         ui.vertical(|ui| frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(label).strong().color(accent));
+                ui.label(crate::ui_theme::semibold(label).color(accent));
                 if !status.is_empty() { ui.colored_label(accent, status); }
                 if let Some(tool) = ev.tool_name.as_deref() {
                     ui.small(tool);
                 }
-                if !stamp.is_empty() { ui.small(stamp); }
-                if ui.small_button(t("ui.copy")).clicked() {
+                if !stamp.is_empty() { ui.label(ui_theme::mono(stamp).small()); }
+                if ui.button(t("ui.copy")).clicked() {
                     ui.ctx().copy_text(body.to_owned());
                 }
             });
@@ -1486,7 +1482,7 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
 }
 
 fn original_input(ui: &mut egui::Ui, body: &str) {
-    if ui.small_button(t("ui.copy")).clicked() { ui.ctx().copy_text(body.to_owned()); }
+    if ui.button(t("ui.copy")).clicked() { ui.ctx().copy_text(body.to_owned()); }
     ui.add(egui::Label::new(body).wrap());
 }
 
@@ -1554,7 +1550,7 @@ mod tests {
 
     #[test]
     fn context_is_collapsed_but_prompt_and_task_are_visible() {
-        let ctx = egui::Context::default();
+        let ctx = crate::ui_theme::test_context();
         let out = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 for (kind, text) in [
@@ -1576,7 +1572,7 @@ mod tests {
 
     #[test]
     fn project_rows_keep_metrics_clear_of_long_paths() {
-        let ctx = egui::Context::default();
+        let ctx = crate::ui_theme::test_context();
         for width in [520., 1280.] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.))),
@@ -1603,14 +1599,12 @@ mod tests {
     }
 
     #[test]
-    fn activity_and_provider_colors_are_distinct_in_both_themes() {
-        let ctx = egui::Context::default();
+    fn activity_colors_are_distinct_in_both_themes() {
+        let ctx = crate::ui_theme::test_context();
         for dark in [false, true] {
             ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
             let output = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let colors = ALL_PROVIDERS.map(|pid| cockpit::provider_color(ui, pid));
-                    assert_eq!(colors.into_iter().collect::<HashSet<_>>().len(), 3);
                     for kind in [EventKind::User, EventKind::Assistant, EventKind::Thinking,
                         EventKind::ToolCall, EventKind::ToolResult, EventKind::System] {
                         render_event(ui, &SessionEvent { time: None, kind, text: "test".into(), tool_name: None, meta: Default::default() });

@@ -78,7 +78,7 @@ impl App {
                 });
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!private, ui_theme::primary_button(t("ui.add_account"))).clicked() {
+                if ui_theme::enabled_primary(ui, !private, t("ui.add_account")).clicked() {
                     self.login_session = None;
                     self.login_handled = false;
                     self.modal = Some(Modal::AddAccount { provider: pid });
@@ -228,7 +228,7 @@ impl App {
                         ui.label(
                             RichText::new(t("ui.add_hint"))
                                 .size(12.5)
-                                .color(ui.visuals().weak_text_color()),
+                                .color(ui_theme::palette(ui).text_muted),
                         );
                     });
                 });
@@ -272,11 +272,11 @@ impl App {
             if settings.compact && !expanded {
                 ui.push_id(profile.id, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_sized([164., 26.], egui::Button::new(&display).truncate()).clicked() {
+                        if ui.add_sized([164., ui.spacing().interact_size.y], egui::Button::new(&display).truncate()).clicked() {
                             self.desk.detail = Some(profile.id);
                         }
                         if is_active {
-                            ui.strong(t("desk.in_use"));
+                            ui.label(crate::ui_theme::semibold(t("desk.in_use")));
                         } else if !self.desk.archived && ui.button(t("ui.switch")).clicked() {
                             pending_switch = Some(profile.id);
                         }
@@ -284,16 +284,16 @@ impl App {
                         if let Some(e) = quota_entry {
                             if let QuotaState::Ok { windows, .. } = &e.report.state {
                                 for w in windows.iter().filter(|w| !w.disabled) {
-                                    ui.label(format!(
+                                    ui.label(ui_theme::mono(format!(
                                         "{} {:.0}%",
                                         i18n::relocalize(&w.label),
                                         w.remaining_percent
-                                    ));
+                                    )));
                                 }
                             } else {
-                                ui.label(e.summary(pid));
+                                ui.label(ui_theme::mono(e.summary(pid)));
                             }
-                            ui.small(e.age(Utc::now()));
+                            ui.label(ui_theme::mono(e.age(Utc::now())).small());
                             render_cached_error(ui, e, pid, is_active);
                         }
                         self.endpoint_panel(ui, profile, true);
@@ -309,17 +309,17 @@ impl App {
                 });
                 continue;
             }
-            let (_, active_border, active_fg) = p.tone(ui_theme::Tone::Success);
+            let (_, active_border, _) = p.tone(ui_theme::Tone::Success);
             let border = if is_active {
                 Stroke::new(1.25_f32, active_border)
             } else {
                 Stroke::new(1.0_f32, p.border)
             };
 
-            let card_resp = egui::Frame::NONE
+            egui::Frame::NONE
                 .fill(p.surface)
                 .stroke(border)
-                .corner_radius(10.0)
+                .corner_radius(ui_theme::RADIUS)
                 .inner_margin(egui::Margin::same(13))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -332,7 +332,7 @@ impl App {
                         if let Some((r, g, b)) = profile.color_tag.rgb() {
                             ui.colored_label(Color32::from_rgb(r, g, b), "●");
                         }
-                        ui.label(RichText::new(&display).strong().color(p.text_strong));
+                        ui.label(crate::ui_theme::semibold(&display).color(p.text_strong));
                         if settings.favorites.contains(&profile.id) {
                             ui_theme::status_pill(ui, ui_theme::Tone::Warning, t("desk.pinned"));
                         }
@@ -358,8 +358,7 @@ impl App {
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        let switch_btn = ui_theme::primary_button(t("ui.switch"));
-                        if ui.add_enabled(!self.desk.archived, switch_btn).clicked() {
+                        if ui_theme::enabled_primary(ui, !self.desk.archived, t("ui.switch")).clicked() {
                             pending_switch = Some(profile.id);
                         }
                         let quota_label =
@@ -405,12 +404,12 @@ impl App {
                                 profile.label.as_deref().unwrap_or(t("ui.unknown_identity"))
                             };
                             ui.label(RichText::new(i18n::profile_label(label)).size(12.5));
-                            ui.label(RichText::new("·").color(Color32::from_rgb(100, 108, 122)));
+                            ui.label(RichText::new("·").color(p.text_muted));
                             let used_str = match profile.last_used {
                                 Some(dt) => tr!("ui.last_used", time = format_local_dt(dt)),
                                 None => t("ui.never_used").to_owned(),
                             };
-                            ui.label(RichText::new(used_str).size(12.0));
+                            ui.label(ui_theme::mono(used_str).size(12.0));
                         });
 
                         if let Some(note) = profile.note.as_deref() {
@@ -448,13 +447,7 @@ impl App {
                     if expanded {
                         ui.push_id(profile.id, |ui| self.details(ui, profile, quota_entry, &settings));
                     }
-                })
-                .response;
-            if is_active {
-                let r = card_resp.rect;
-                let stripe = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 3.5, r.max.y));
-                ui.painter().rect_filled(stripe, egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, active_fg);
-            }
+                });
             ui.add_space(8.0);
         }
 

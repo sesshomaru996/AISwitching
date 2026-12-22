@@ -466,32 +466,32 @@ pub struct Pool {
 impl Pool {
     pub fn show(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong(t("route.pool"));
-            ui.label(&self.summary);
+            ui.label(crate::ui_theme::semibold(t("route.pool")));
+            ui.label(crate::ui_theme::mono(&self.summary));
         });
         if let Some(reset) = self.resets.first() {
-            ui.small(format!("{} · {reset}", t("route.next")));
+            ui.label(crate::ui_theme::mono(format!("{} · {reset}", t("route.next"))).small());
         }
         ui.collapsing(t("route.preview"), |ui| {
-            ui.strong(&self.decision);
+            ui.label(crate::ui_theme::semibold(&self.decision));
             for line in &self.accounts {
-                ui.label(line);
+                ui.label(crate::ui_theme::mono(line));
             }
             if !self.averages.is_empty() {
                 ui.small(t("route.average"));
                 for line in &self.averages {
-                    ui.label(line);
+                    ui.label(crate::ui_theme::mono(line));
                 }
             }
             if !self.resets.is_empty() {
                 ui.small(t("route.upcoming"));
                 for line in &self.resets {
-                    ui.label(line);
+                    ui.label(crate::ui_theme::mono(line));
                 }
             }
             ui.small(t("route.history"));
             for line in &self.history {
-                ui.label(line);
+                ui.label(crate::ui_theme::mono(line));
             }
         });
     }

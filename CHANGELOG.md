@@ -4,6 +4,8 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Unify desktop colours, controls and dialogs across light and dark themes, with embedded IBM Plex fonts and compact spacing.
+
 - Check all eligible OAuth profiles manually, independently of scheduling scope. Inactive Claude renewal now checks for shared logins, saves only to the vault, and stops on rejected credentials. Renewal cooldowns persist per profile.
 - Check saved Antigravity accounts that are not in use from a private temporary folder. Checks stop if one ever changes the login in use.
 

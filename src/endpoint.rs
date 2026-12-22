@@ -247,7 +247,7 @@ impl Check {
 
     fn show(&mut self, ui: &mut egui::Ui, model: &str, select: bool) -> Option<String> {
         self.poll();
-        if self.pending.is_some() { ui.spinner(); }
+        if self.pending.is_some() { crate::ui_theme::loading_state(ui); }
         let report = self.result.as_ref()?;
         ui.horizontal_wrapped(|ui| {
             if ui.button(t(if self.hidden { "ep.show" } else { "ep.hide" })).clicked() {
@@ -257,9 +257,9 @@ impl Check {
                 return;
             }
             if let Some((code, ms)) = report.http {
-                ui.strong(format!("{} · HTTP {code} · {ms} ms", t("ep.live")));
+                ui.label(crate::ui_theme::mono(format!("{} · HTTP {code} · {ms} ms", t("ep.live"))));
             }
-            ui.small(format_local_short(report.time));
+            ui.label(crate::ui_theme::mono(format_local_short(report.time)).small());
         });
         if self.hidden {
             return None;
@@ -268,12 +268,12 @@ impl Check {
         if !matches!(report.message, "ep.public" | "ep.accepted" | "ep.unconfirmed") {
             return None;
         }
-        ui.strong(format!(
+        ui.label(crate::ui_theme::semibold(format!(
             "{}: {}{}",
             t("ep.models"),
             report.models.len(),
             if report.partial { " +" } else { "" }
-        ));
+        )));
         if !model.is_empty() {
             ui.small(if report.models.iter().any(|m| m == model) {
                 t("ep.found")
@@ -290,7 +290,7 @@ impl Check {
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(150.).show(ui, |ui| {
                 for id in report.models.iter().filter(|m| m.to_lowercase().contains(&q)) {
                     ui.horizontal(|ui| {
-                        if !select && ui.small_button(t("ui.copy")).on_hover_text(t("ep.copy")).clicked() {
+                        if !select && ui.button(t("ui.copy")).on_hover_text(t("ep.copy")).clicked() {
                             ui.ctx().copy_text(id.clone());
                         }
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -372,7 +372,7 @@ impl App {
                 ui.push_id(("health", p.id), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let name = if self.stats.privacy { cockpit::alias(p.id) } else { p.display_name().to_owned() };
-                        ui.strong(format!("{} · {name}", p.provider.display_name()));
+                        ui.label(crate::ui_theme::semibold(format!("{} · {name}", p.provider.display_name())));
                         self.endpoint_panel(ui, &p, true);
                     });
                     for line in self.health(&self.core.lock().unwrap(), &p) { ui.small(line); }
@@ -402,21 +402,21 @@ impl App {
                 check.start(Target::new(p.provider, base, "", Auth::Bearer), ui.ctx().clone());
             }
             if check.pending.is_some() {
-                ui.spinner();
+                crate::ui_theme::loading_state(ui);
             } else if let Some(r) = &check.result {
                 if let Some((code, ms)) = r.http {
                     let (color, status) = match code {
-                        200..=299 if r.message == "ep.public" => (Color32::from_rgb(42, 174, 119), "ep.online"),
+                        200..=299 if r.message == "ep.public" => (crate::cockpit::positive(ui), "ep.online"),
                         401 => (ui.visuals().hyperlink_color, "ep.auth_live"),
                         403 => (ui.visuals().warn_fg_color, "ep.forbidden"),
                         _ => (ui.visuals().warn_fg_color, "ep.live"),
                     };
-                    ui.colored_label(color, format!("● {} · HTTP {code} · {ms} ms", t(status)))
+                    ui.label(crate::ui_theme::mono(format!("● {} · HTTP {code} · {ms} ms", t(status))).color(color))
                         .on_hover_text(t("ep.probe"));
                 } else {
                     ui.colored_label(ui.visuals().error_fg_color, t(r.message));
                 }
-                ui.small(format_local_short(r.time));
+                ui.label(crate::ui_theme::mono(format_local_short(r.time)).small());
                 ui.ctx().request_repaint_after(Duration::from_secs(300));
             }
         });
@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn saved_model_can_be_selected_at_the_right_edge() {
-        let ctx = egui::Context::default();
+        let ctx = crate::ui_theme::test_context();
         let report = Report { models: vec!["short".into(), "other".into()], ..Report::error("ep.accepted") };
         let mut check = Check { result: Some(report), ..Default::default() };
         let mut input = egui::RawInput {
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn hide_and_reopen_results_without_another_request() {
-        let ctx = egui::Context::default();
+        let ctx = crate::ui_theme::test_context();
         let mut check = Check { result: Some(Report::error("ep.invalid")), ..Default::default() };
         for hidden in [false, true, false] {
             let mut input = egui::RawInput::default();

@@ -146,3 +146,7 @@ An empty `antigravity-unified-session` file is a marker, not proof of an active 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for Windows tests, translations, provider adapters and synthetic fixtures.
 
 License: TBD by the maintainer
+
+## Fonts
+
+AI Center embeds IBM Plex Sans and IBM Plex Mono under the [SIL Open Font License 1.1](assets/fonts/OFL.txt). See [font sources and checksums](assets/fonts/README.md).

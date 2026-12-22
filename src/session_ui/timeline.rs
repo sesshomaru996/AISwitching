@@ -45,46 +45,11 @@ fn category_name(category: Category) -> &'static str {
 }
 
 fn accent(ui: &egui::Ui, row: &Row) -> Color32 {
-    use Category::*;
-    let v = ui.visuals();
     if row.status == Status::Failed {
-        return v.error_fg_color;
+        ui.visuals().error_fg_color
+    } else {
+        crate::ui_theme::palette(ui).category(row.category)
     }
-    let rgb = match row.category {
-        Read | Message => return v.hyperlink_color,
-        Edit => {
-            if v.dark_mode {
-                [255, 164, 96]
-            } else {
-                [166, 74, 0]
-            }
-        }
-        Command | Thinking => {
-            if v.dark_mode {
-                [202, 167, 255]
-            } else {
-                [113, 55, 164]
-            }
-        }
-        Verify => return cockpit::positive(ui),
-        Web => {
-            if v.dark_mode {
-                [99, 220, 240]
-            } else {
-                [0, 101, 128]
-            }
-        }
-        Agent => {
-            if v.dark_mode {
-                [157, 172, 255]
-            } else {
-                [69, 72, 172]
-            }
-        }
-        Plan | Wait => return v.warn_fg_color,
-        System | Other => return v.text_color(),
-    };
-    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
 fn status_text(status: Status) -> &'static str {
@@ -334,13 +299,13 @@ impl Timeline {
             .count();
         let missing = self.mode != Mode::Sequence && self.missing_time;
         ui.horizontal_wrapped(|ui| {
-            ui.small(format!(
+            ui.label(crate::ui_theme::mono(format!(
                 "{} {}  ·  {} {}",
                 self.visible.len(),
                 t("sx.steps"),
                 failures,
                 t("sx.activity.errors")
-            ));
+            )).small());
             if missing {
                 ui.small(t("sx.activity.untimed"));
             } else if self.mode == Mode::Actual {
@@ -354,16 +319,17 @@ impl Timeline {
                 });
                 if let Some((a, b)) = stamps.next() {
                     let (a, b) = stamps.fold((a, b), |(a, b), (x, y)| (a.min(x), b.max(y)));
-                    ui.small(format!(
+                    ui.label(crate::ui_theme::mono(format!(
                         "{} – {}",
                         a.with_timezone(&Local).format("%H:%M:%S"),
                         b.with_timezone(&Local).format("%H:%M:%S")
-                    ));
+                    )).small());
                 }
             }
         });
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t("sx.activity.all")));
         let paint = ui.painter_at(rect);
         let graph = egui::Rect::from_min_max(rect.min + egui::vec2(88., 0.), rect.max);
         if graph.width() < 2. {
@@ -496,7 +462,7 @@ impl Timeline {
                             {
                                 let folded = self.folded.contains(&row.event);
                                 if ui
-                                    .small_button(if folded { "▶" } else { "▼" })
+                                    .button(if folded { "▶" } else { "▼" })
                                     .on_hover_text(t("sx.activity.turn"))
                                     .clicked()
                                 {
@@ -504,7 +470,7 @@ impl Timeline {
                                 }
                             }
                             if ui.available_width() > 300. {
-                                ui.small(stamp(ev));
+                                ui.label(crate::ui_theme::mono(stamp(ev)).small());
                             }
                             let selected = Some(i) == self.selected;
                             let item = egui::Button::new(
@@ -569,7 +535,7 @@ impl Timeline {
                 {
                     self.page += 1;
                 }
-                ui.small(format!("{} / {}", last + 1 - self.page, last + 1));
+                ui.label(crate::ui_theme::mono(format!("{} / {}", last + 1 - self.page, last + 1)).small());
                 if ui
                     .add_enabled(self.page > 0, egui::Button::new(t("sx.next")))
                     .clicked()
@@ -627,7 +593,7 @@ impl Timeline {
                             } else {
                                 color
                             };
-                            egui::CollapsingHeader::new(RichText::new(title).color(color).strong())
+                            egui::CollapsingHeader::new(ui_theme::semibold(title).color(color))
                                 .id_salt("group")
                                 .default_open(running || failed > 0 || !self.search.is_empty())
                                 .show(ui, |ui| {
@@ -638,7 +604,7 @@ impl Timeline {
                                     }
                                     if group.len() > limit
                                         && ui
-                                            .small_button(format!(
+                                            .button(format!(
                                                 "{} (+{})",
                                                 t("sx.activity.more"),
                                                 group.len() - limit
@@ -656,8 +622,11 @@ impl Timeline {
                         start.y..=ui.cursor().top(),
                         Stroke::new(1_f32, color.gamma_multiply(0.55)),
                     );
-                    ui.painter()
-                        .circle_filled(egui::pos2(x, start.y + 9.), 3.5, color);
+                    let center = egui::pos2(x, start.y + 9.);
+                    let p = ui_theme::palette(ui);
+                    ui.painter().circle_filled(center, 7., p.panel);
+                    ui.painter().text(center, egui::Align2::CENTER_CENTER, p.marker(first.category),
+                        egui::FontId::new(12., ui_theme::named("mono-medium")), color);
                 });
             }
         });
@@ -699,23 +668,23 @@ fn inspector(ui: &mut egui::Ui, row: &Row, events: &[SessionEvent]) {
     let ev = &events[row.event];
     let result = row.result.map(|i| &events[i]);
     ui.horizontal_wrapped(|ui| {
-        ui.strong(ev.tool_name.as_deref().unwrap_or_else(|| ev.kind.label()));
-        ui.small(stamp(ev));
+        ui.label(crate::ui_theme::semibold(ev.tool_name.as_deref().unwrap_or_else(|| ev.kind.label())));
+        ui.label(crate::ui_theme::mono(stamp(ev)).small());
         if tool(ev) {
             ui.colored_label(accent(ui, row), status_text(row.status));
         }
         if let Some(ms) = row.duration_ms {
-            ui.small(elapsed(ms));
+            ui.label(crate::ui_theme::mono(elapsed(ms)).small());
         }
         if let Some(parent) = row.parent {
-            ui.small(format!(
+            ui.label(crate::ui_theme::mono(format!(
                 "{}: {}",
                 t("sx.activity.parent"),
                 events[parent]
                     .tool_name
                     .as_deref()
                     .unwrap_or(t("desktop.tool"))
-            ));
+            )).small());
         }
     });
     let output_only = ev.kind == EventKind::ToolResult;
@@ -813,7 +782,7 @@ mod tests {
         };
         view.update(&events);
         for width in [360., 840.] {
-            let ctx = egui::Context::default();
+            let ctx = crate::ui_theme::test_context();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

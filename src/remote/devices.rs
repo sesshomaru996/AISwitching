@@ -148,9 +148,9 @@ impl Devices {
             crate::ui_theme::inset_box(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let p = crate::ui_theme::palette(ui);
-                    ui.strong(format!("{} · {:.8}", device.name, id.to_string()));
+                    ui.label(crate::ui_theme::semibold(format!("{} · {:.8}", device.name, id.to_string())));
                     if let Some(time) = chrono::DateTime::from_timestamp(device.last_seen, 0) {
-                        ui.label(egui::RichText::new(time.with_timezone(&Local).format("%d/%m %H:%M").to_string()).size(12.0).color(p.text_muted));
+                        ui.label(crate::ui_theme::mono(time.with_timezone(&Local).format("%d/%m %H:%M").to_string()).size(12.0).color(p.text_muted));
                     }
                     let mut role = device.role;
                     role.select(ui, id);

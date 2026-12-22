@@ -1,0 +1,533 @@
+use super::*;
+use crate::i18n::t;
+use egui::{Align, Layout, Rect, Response, Sense, Ui, WidgetInfo, WidgetType, vec2};
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Quota,
+    Sessions,
+    Stats,
+    Remote,
+    Settings,
+    Close,
+}
+pub struct RailItem<'a> {
+    pub icon: Icon,
+    pub label: &'a str,
+    pub badge: Option<u32>,
+}
+
+fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
+    let paint = ui.painter();
+    let pt = |x: f32, y: f32| r.center() + vec2(x - 12., y - 12.) * (20. / 24.);
+    let stroke = Stroke::new(1.7_f32 * 20. / 24., color);
+    let line = |points: &[(f32, f32)]| {
+        paint.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| pt(x, y)).collect(),
+            stroke,
+        ))
+    };
+    match icon {
+        Icon::Quota => {
+            for (y, end) in [(6., 13.), (12., 20.), (18., 10.)] {
+                line(&[(4., y), (end, y)]);
+            }
+            line(&[(17., 4.), (17., 8.)]);
+            line(&[(13., 16.), (13., 20.)]);
+        }
+        Icon::Sessions => {
+            line(&[(4., 5.), (20., 5.), (20., 19.), (4., 19.), (4., 5.)]);
+            line(&[(8., 10.), (11., 12.5), (8., 15.)]);
+            line(&[(13., 15.), (16., 15.)]);
+        }
+        Icon::Stats => {
+            for (x, y) in [(5., 10.), (12., 4.), (19., 13.)] {
+                line(&[(x, 20.), (x, y)]);
+            }
+        }
+        Icon::Remote => {
+            paint.circle_stroke(r.center(), 8. * 20. / 24., stroke);
+            line(&[(4., 12.), (20., 12.)]);
+            for x in [9., 15.] {
+                paint.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [pt(12., 4.), pt(x, 7.), pt(x, 17.), pt(12., 20.)],
+                    false,
+                    Color32::default(),
+                    stroke,
+                ));
+            }
+        }
+        Icon::Settings => {
+            for (x, y) in [(16., 8.), (8., 16.)] {
+                line(&[(4., y), (x - 2., y)]);
+                line(&[(x + 2., y), (20., y)]);
+                paint.circle_stroke(pt(x, y), 2. * 20. / 24., stroke);
+            }
+        }
+        Icon::Close => {
+            line(&[(6., 6.), (18., 18.)]);
+            line(&[(6., 18.), (18., 6.)]);
+        }
+    }
+}
+fn icon_control(ui: &mut Ui, item: &RailItem<'_>, selected: bool) -> Response {
+    let p = palette(ui);
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, item.label)
+    });
+    if selected || response.hovered() {
+        ui.painter().rect_filled(
+            r,
+            RADIUS,
+            if response.hovered() {
+                p.control_border
+            } else {
+                p.border
+            },
+        );
+    }
+    draw_icon(
+        ui,
+        r,
+        item.icon,
+        if selected {
+            p.text_strong
+        } else {
+            p.text_muted
+        },
+    );
+    if let Some(n) = item.badge {
+        let at = r.right_top() + vec2(-8., 8.);
+        if n == 0 {
+            ui.painter().circle_filled(at, 3., p.active_dot);
+        } else {
+            ui.painter().text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                n.min(99),
+                FontId::monospace(12.),
+                p.text_strong,
+            );
+        }
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(item.label)
+}
+pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
+    icon_control(
+        ui,
+        &RailItem {
+            icon,
+            label,
+            badge: None,
+        },
+        false,
+    )
+}
+pub fn rail(ui: &mut Ui, items: &[RailItem<'_>], selected: &mut usize) {
+    let p = palette(ui);
+    egui::SidePanel::left(ui.id().with("rail"))
+        .exact_width(64.)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(p.canvas))
+        .show_inside(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter()
+                .vline(r.right() - 0.5, r.y_range(), Stroke::new(1_f32, p.border));
+            ui.vertical_centered(|ui| {
+                ui.add_space(LG);
+                let (logo, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+                let pt = |x: f32, y: f32| logo.center() + vec2(x - 128., y - 121.) * (24. / 256.);
+                for (points, color) in [
+                    (
+                        vec![
+                            pt(5., 230.),
+                            pt(98., 32.),
+                            pt(107., 17.),
+                            pt(124., 12.),
+                            pt(154., 12.),
+                            pt(174., 58.),
+                            pt(95., 230.),
+                        ],
+                        p.accent,
+                    ),
+                    (
+                        vec![
+                            pt(184., 79.),
+                            pt(253., 230.),
+                            pt(184., 230.),
+                            pt(146., 148.),
+                        ],
+                        p.hatch,
+                    ),
+                ] {
+                    ui.painter()
+                        .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+                }
+                ui.spacing_mut().item_spacing.y = 6.;
+                for (i, item) in items.iter().enumerate() {
+                    if icon_control(ui, item, i == *selected).clicked() {
+                        *selected = i;
+                    }
+                }
+            });
+        });
+}
+
+pub fn page_header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) -> Rect {
+    let width = ui.available_width();
+    ui.vertical(|ui| {
+        ui.set_min_width(width);
+        let heading = semibold(title).size(PAGE);
+        let needed = ui
+            .painter()
+            .layout_no_wrap(
+                title.into(),
+                FontId::new(PAGE, named("semibold")),
+                palette(ui).text,
+            )
+            .size()
+            .x;
+        let wrap = width - needed < 420.;
+        if wrap {
+            ui.label(heading.clone());
+        }
+        ui.horizontal(|ui| {
+            if !wrap {
+                ui.label(heading);
+            }
+            ui.with_layout(
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                actions,
+            );
+        });
+    })
+    .response
+    .rect
+}
+
+pub fn list_row(ui: &mut Ui, selected: bool, title: &str, meta: &str, second: &str) -> Response {
+    let p = palette(ui);
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let pad = if ui.spacing().interact_size.y < CONTROL {
+        4
+    } else {
+        8
+    };
+    let r = egui::Frame::NONE
+        .inner_margin(Margin::symmetric(12, pad))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 20.;
+            ui.horizontal(|ui| {
+                let w = ui.available_width() * 0.35;
+                ui.add_sized(
+                    [ui.available_width() - w - SM, 20.],
+                    egui::Label::new(semibold(title))
+                        .halign(Align::Min)
+                        .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::Label::new(mono(meta).size(SECONDARY)).truncate())
+                });
+            });
+            ui.add(
+                egui::Label::new(RichText::new(second).size(SECONDARY).color(p.text_muted))
+                    .truncate(),
+            );
+        })
+        .response
+        .interact(Sense::click());
+    r.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            format!("{title} {meta} {second}"),
+        )
+    });
+    if selected || r.hovered() {
+        ui.painter().set(
+            bg,
+            egui::Shape::rect_filled(
+                r.rect,
+                RADIUS,
+                if r.hovered() {
+                    p.surface_hover
+                } else {
+                    p.row_selected
+                },
+            ),
+        );
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+pub fn section_label(ui: &mut Ui, title: &str) {
+    ui.label(semibold(title).size(SECTION));
+}
+
+pub fn detail_panel(ui: &mut Ui, open: &mut bool, body: impl FnOnce(&mut Ui)) -> Option<Rect> {
+    if !*open {
+        return None;
+    }
+    let ctx = ui.ctx().clone();
+    let frame = egui::Frame::NONE.fill(palette(ui).panel).inner_margin(16);
+    let screen = ctx.screen_rect();
+    if screen.width() >= 1100. {
+        return Some(
+            egui::SidePanel::right(ui.id().with("detail"))
+                .resizable(false)
+                .exact_width(300.)
+                .frame(frame)
+                .show_inside(ui, body)
+                .response
+                .rect,
+        );
+    }
+    let id = ui.id().with("detail_overlay");
+    let modal = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, Vec2::ZERO))
+        .frame(frame)
+        .show(&ctx, |ui| {
+            ui.set_width(screen.width().min(300.) - 32.);
+            ui.set_min_height(screen.height() - 32.);
+            let close = ui
+                .horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        icon_button(ui, Icon::Close, t("ui.close")).clicked()
+                    })
+                    .inner
+                })
+                .inner;
+            egui::ScrollArea::vertical().show(ui, body);
+            close
+        });
+    if modal.inner || modal.should_close() {
+        *open = false;
+    }
+    Some(modal.response.rect)
+}
+
+pub fn button(ui: &mut Ui, label: &str) -> Response {
+    ui.button(semibold(label))
+}
+pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
+    ui.add(egui::Button::new(semibold(label).color(palette(ui).active_dot)).frame(false))
+}
+pub fn segmented<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    current: &mut T,
+    choices: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        for (value, label) in choices {
+            changed |= segmented_pill(ui, current, value.clone(), label);
+        }
+    });
+    changed
+}
+pub fn tabs(ui: &mut Ui, current: &mut usize, labels: &[&str]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in labels.iter().enumerate() {
+            changed |= ui.selectable_value(current, i, semibold(*label)).changed();
+        }
+    });
+    changed
+}
+pub fn select<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    label: &str,
+    current: &mut T,
+    choices: &[(T, &str)],
+) {
+    let text = choices
+        .iter()
+        .find(|(v, _)| v == current)
+        .map_or("", |(_, s)| *s);
+    egui::ComboBox::from_label(label)
+        .selected_text(semibold(text))
+        .show_ui(ui, |ui| {
+            for (value, s) in choices {
+                ui.selectable_value(current, value.clone(), *s);
+            }
+        });
+}
+pub fn text_input(ui: &mut Ui, label: &str, value: &mut String, error: Option<&str>) -> Response {
+    let caption = ui.label(label);
+    let r = ui.text_edit_singleline(value).labelled_by(caption.id);
+    if let Some(message) = error {
+        ui.colored_label(palette(ui).tone(Tone::Danger).2, message);
+    }
+    r
+}
+pub fn search_input(ui: &mut Ui, value: &mut String) -> Response {
+    let label = t("desk.search_action");
+    let r = ui.add(egui::TextEdit::singleline(value).hint_text(label));
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, ui.is_enabled(), label));
+    r
+}
+pub fn notice(ui: &mut Ui, tone: Tone, text: &str, action: Option<&str>) -> (bool, bool) {
+    let mut clicked = false;
+    let mut dismissed = false;
+    let (fill, border, fg) = palette(ui).tone(tone);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1_f32, border))
+        .corner_radius(RADIUS)
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dismissed = icon_button(ui, Icon::Close, t("ui.close")).clicked();
+                    if let Some(label) = action {
+                        clicked = quiet_button(ui, label).clicked();
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(fg)).truncate())
+                            .on_hover_text(text);
+                    });
+                })
+            });
+        });
+    (clicked, dismissed)
+}
+pub fn empty_state(ui: &mut Ui, title: &str, text: &str, action: impl FnOnce(&mut Ui)) {
+    ui.vertical_centered(|ui| {
+        section_label(ui, title);
+        ui.colored_label(palette(ui).text_muted, text);
+        action(ui);
+    });
+}
+pub fn loading_state(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        if ui.style().animation_time > 0. {
+            ui.spinner();
+        }
+        ui.label(t("ui.loading"));
+    });
+}
+pub fn error_state(ui: &mut Ui, message: &str, retry: impl FnOnce()) -> bool {
+    let (clicked, dismissed) = notice(ui, Tone::Danger, message, Some(t("ui.retry")));
+    if clicked {
+        retry();
+    }
+    dismissed
+}
+
+// Inset the diagonal endpoints by half a stroke, including along the corner arcs.
+pub fn hatch(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.);
+    if !r.is_positive() {
+        return;
+    }
+    let radius = (RADIUS as f32 - 1.).min(r.width().min(r.height()) * 0.5);
+    let inner = r.shrink(radius);
+    let inside = |pt: egui::Pos2| inner.distance_to_pos(pt) <= radius;
+    let mut d = 0.;
+    while d < r.width() + r.height() {
+        let at = |x: f32| r.min + vec2(x, d - x);
+        let lo = (d - r.height()).max(0.);
+        let hi = d.min(r.width());
+        let mid = (lo + hi) * 0.5;
+        if inside(at(mid)) {
+            let end = |mut x: f32| {
+                let mut y = mid;
+                for _ in 0..8 {
+                    if inside(at(x)) {
+                        break;
+                    }
+                    let z = (x + y) * 0.5;
+                    if inside(at(z)) {
+                        y = z;
+                    } else {
+                        x = z;
+                    }
+                }
+                at(if inside(at(x)) { x } else { y })
+            };
+            painter.line_segment([end(lo), end(hi)], Stroke::new(2_f32, color));
+        }
+        d += 7. * std::f32::consts::SQRT_2;
+    }
+}
+
+pub struct DialogResponse<T> {
+    pub inner: T,
+    pub cancelled: bool,
+    pub rect: Rect,
+}
+
+// Actions flow right-to-left: supply the primary first so it is visually last.
+pub fn dialog<T>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    body: impl FnOnce(&mut Ui) -> T,
+    actions: impl FnOnce(&mut Ui),
+) -> DialogResponse<T> {
+    dialog_frame(ctx, id, title, 480., body, actions)
+}
+pub fn dialog_frame<T>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> T,
+    actions: impl FnOnce(&mut Ui),
+) -> DialogResponse<T> {
+    let p = Palette::from_dark(ctx.style().visuals.dark_mode);
+    let screen = ctx.screen_rect();
+    let width = if width > 480. { 640_f32 } else { 480_f32 };
+    let frame = egui::Frame::NONE
+        .inner_margin(16)
+        .fill(p.panel)
+        .stroke(Stroke::new(1_f32, p.control_border))
+        .corner_radius(RADIUS);
+    let height_id = id.with("footer-height");
+    let footer = ctx.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(44.);
+    let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+        ui.set_width((width.min(screen.width() - 16.) - 34.).max(1.));
+        ui.set_max_height(screen.height() - 50.);
+        let header = ui.horizontal(|ui| {
+            ui.add_sized(
+                [ui.available_width() - 52., 44.],
+                egui::Label::new(semibold(title).size(PANEL))
+                    .halign(Align::Min)
+                    .truncate(),
+            );
+            icon_button(ui, Icon::Close, t("ui.close")).clicked()
+        });
+        let max = (screen.height()
+            - 50.
+            - header.response.rect.height()
+            - footer
+            - 2. * ui.spacing().item_spacing.y)
+            .max(1.);
+        let content = egui::ScrollArea::vertical()
+            .max_height(max)
+            .auto_shrink([false, true])
+            .show(ui, body);
+        let row = ui.horizontal(|ui| {
+            ui.with_layout(
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                actions,
+            )
+        });
+        let h = row.response.rect.height();
+        if (h - footer).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
+            ui.ctx().request_discard("dialog footer height");
+        }
+        (header.inner, content.inner)
+    });
+    DialogResponse {
+        cancelled: modal.inner.0 || modal.should_close(),
+        rect: modal.response.rect,
+        inner: modal.inner.1,
+    }
+}

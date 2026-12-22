@@ -45,7 +45,7 @@ impl Dashboard {
     pub fn price_editor(&mut self, ui: &mut Ui, rates: &mut Vec<Rate>, automatic: &mut bool) {
         self.pricing.controls(ui, automatic, rates);
         ui.small(translate("stats.estimate"));
-        ui.strong(translate("stats.prices_overrides"));
+        ui.label(crate::ui_theme::semibold(translate("stats.prices_overrides")));
         ui.small(translate("stats.prices"));
         ui.small(translate("stats.prices_help"));
         let mut remove = None;
@@ -58,7 +58,7 @@ impl Dashboard {
                     translate("stats.read"),
                     translate("stats.write"),
                 ] {
-                    ui.strong(label);
+                    ui.label(crate::ui_theme::semibold(label));
                 }
                 ui.end_row();
                 for (i, r) in rates.iter_mut().enumerate().filter(|(_, r)| r.is_manual()) {
@@ -70,13 +70,13 @@ impl Dashboard {
                     for (column, p) in r.usd.iter_mut().enumerate() {
                         if let Some(missing) = &mut r.catalog_missing {
                             if missing[column] {
-                                if ui.small_button("— +").clicked() { missing[column] = false; }
+                                if ui.button("— +").clicked() { missing[column] = false; }
                                 continue;
                             }
                         }
                         r.manual |= ui.add(egui::DragValue::new(p).speed(0.01).range(0.0..=1e9).max_decimals(6)).changed();
                     }
-                    if ui.small_button(translate("stats.remove")).clicked() {
+                    if ui.button(translate("stats.remove")).clicked() {
                         remove = Some(i);
                     }
                     ui.end_row();

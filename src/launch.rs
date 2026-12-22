@@ -146,7 +146,7 @@ impl App {
                     }
                 });
             save = ui.button(t("desk.default")).clicked();
-            forget = ui.small_button(t("aff.forget")).clicked();
+            forget = ui.button(t("aff.forget")).clicked();
             ui.checkbox(&mut protect, t("aff.protect"));
             launch = ui.button(t("desk.terminal")).clicked();
         });
@@ -219,7 +219,7 @@ impl App {
                     _ => None,
                 });
                 ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {} {}", t(label), account.as_deref().unwrap_or(t("ui.unlinked")), quota.unwrap_or_default()));
-                if account.is_some() && ui.small_button(t("aff.switch")).clicked() { switch = Some(id); }
+                if account.is_some() && ui.button(t("aff.switch")).clicked() { switch = Some(id); }
             }
         });
         drop(c);

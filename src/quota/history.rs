@@ -132,7 +132,7 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
     let now = Utc::now();
     for window in windows.iter().filter(|w| !w.disabled) {
         let points = entry.history.series(window);
-        ui.strong(relocalize(&window.label));
+        ui.label(crate::ui_theme::semibold(relocalize(&window.label)));
         if let (Some(&(first, _)), Some(&(last, _))) = (points.first(), points.last()) {
             if first < last {
                 let (rect, response) =
@@ -156,24 +156,24 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
                         .iter()
                         .min_by(|a, b| (x(a.0) - pos.x).abs().total_cmp(&(x(b.0) - pos.x).abs()))
                     {
-                        response.on_hover_text(format!(
+                        response.on_hover_text(crate::ui_theme::mono(format!(
                             "{}  ·  {value:.1}%",
                             at.with_timezone(&Local).format("%d/%m %H:%M")
-                        ));
+                        )));
                     }
                 }
-                ui.small(format!(
+                ui.label(crate::ui_theme::mono(format!(
                     "{}  →  {}  ·  {:.0}% → {:.0}%",
                     first.with_timezone(&Local).format("%d/%m %H:%M"),
                     last.with_timezone(&Local).format("%d/%m %H:%M"),
                     points[0].1,
                     window.remaining_percent
-                ));
+                )).small());
             }
         }
         if entry.error.is_none() && !cache::stale(&entry.report, now) {
             if let Some(estimate) = entry.history.estimate(window, now) {
-                ui.label(estimate);
+                ui.label(crate::ui_theme::mono(estimate));
                 continue;
             }
         }

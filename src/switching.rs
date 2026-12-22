@@ -179,7 +179,7 @@ impl App {
         if c.settings.show_switch_migration {
             ui.horizontal_wrapped(|ui| {
                 ui.label(t("switch.migration"));
-                if ui.small_button(t("ui.close")).clicked() {
+                if ui.button(t("ui.close")).clicked() {
                     c.settings.show_switch_migration = false;
                 }
             });
@@ -188,7 +188,7 @@ impl App {
         for (&pid, n) in &c.switches {
             ctx.request_repaint_after(UNDO_WINDOW.saturating_sub(n.started.elapsed()));
             ui.horizontal_wrapped(|ui| {
-                ui.strong(pid.display_name());
+                ui.label(crate::ui_theme::semibold(pid.display_name()));
                 ui.label(match n.count {
                     Some(count) => tr!("switch.sessions", count = count),
                     None => t("switch.unknown").into(),

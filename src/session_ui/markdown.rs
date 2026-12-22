@@ -21,7 +21,7 @@ impl Text {
             run = run.heading();
         }
         if self.strong || self.heading {
-            run = run.strong().color(ui.visuals().strong_text_color());
+            run = crate::ui_theme::semibold(run).color(ui.visuals().strong_text_color());
         }
         if self.emphasis {
             run = run.italics();
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn native_grid_separates_cells_preserving_text_and_fences() {
-        let ctx = egui::Context::default();
+        let ctx = crate::ui_theme::test_context();
         let markdown = "| **Account** | Value |\n| --- | ---: |\n| A\\|B | `5%` |\n\n```\n| plain | text |\n```";
         let out = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| show(ui, markdown));
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn wide_grid_scrolls_inside_narrow_conversation() {
-        let ctx = egui::Context::default();
+        let ctx = crate::ui_theme::test_context();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

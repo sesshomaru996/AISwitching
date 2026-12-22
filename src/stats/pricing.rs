@@ -160,7 +160,7 @@ impl Pricing {
                 self.refresh(ui.ctx());
             }
             if self.in_flight.is_some() {
-                ui.spinner();
+                crate::ui_theme::loading_state(ui);
             }
             ui.hyperlink_to(t("stats.prices_source"), SOURCE_PAGE);
         });

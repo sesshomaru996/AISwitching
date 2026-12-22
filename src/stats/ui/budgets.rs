@@ -317,7 +317,7 @@ impl Budgets {
         }
         ui.small(translate("stats.budget_hint"));
         if self.options.is_empty() {
-            ui.spinner();
+            crate::ui_theme::loading_state(ui);
             return;
         }
         let mut change = None;
@@ -366,20 +366,20 @@ impl Budgets {
                 if ui.link(&s.name).clicked() {
                     self.draft = self.rules[i].clone();
                 }
-                ui.strong(s.period.title());
+                ui.label(crate::ui_theme::semibold(s.period.title()));
                 ui.small(s.start.to_string());
-                if ui.small_button(translate("ui.delete")).clicked() {
+                if ui.button(translate("ui.delete")).clicked() {
                     change = Some((self.rules[i].clone(), true));
                 }
             });
             let ratio = s.known / s.amount;
             if s.period == Window::Subscription {
-                ui.label(tr!(
+                ui.label(crate::ui_theme::mono(tr!(
                     "stats.fee",
                     fee = format!("{:.2}", s.amount),
                     value = format!("{:.4}", s.known),
                     ratio = if s.incomplete { "—".into() } else { format!("{ratio:.2}×") }
-                ));
+                )));
             } else {
                 ui.add(egui::ProgressBar::new(ratio.min(1.) as f32).text(format!(
                     "${:.4} / ${:.2}  ·  {:.1}%",
@@ -402,7 +402,7 @@ impl Budgets {
                     ui.small(translate("stats.incomplete"));
                 }
                 if let Some(projected) = s.projected {
-                    ui.small(tr!("stats.projection", cost = format!("{projected:.2}")));
+                    ui.label(crate::ui_theme::mono(tr!("stats.projection", cost = format!("{projected:.2}"))).small());
                 }
             });
         }
