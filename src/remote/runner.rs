@@ -177,13 +177,6 @@ pub const EXTERNAL_SESSION: &str = "\u{111}ang ch\u{1ea1}y \u{1edf} terminal kh\
 pub const PTY_SESSION: &str = "Session is open in a live terminal";
 pub const PTY_COMMAND: &str = "Slash command requires the terminal";
 
-fn external_session(session: &sessions::SessionSummary) -> bool {
-    session.status == sessions::SessionStatus::Running || (session.status == sessions::SessionStatus::Idle && {
-        let processes = sessions::process::scan_processes();
-        session.pid.map_or_else(|| processes.has_tool(session.tool), |pid| processes.processes.iter().any(|p| p.pid == pid))
-    })
-}
-
 /// Shared process manager. Construct one instance and share it between callers.
 #[derive(Clone)]
 pub struct SessionControl { remote: bool, pub(super) registry: Arc<super::registry::Registry>, pub desktop: Arc<super::desktop::Bridge>, state: Arc<Mutex<State>>, paths: sessions::SessionScanPaths, pub sessions: Arc<RwLock<Arc<Vec<sessions::SessionSummary>>>>, pub settings: Arc<RwLock<RemoteSettings>>, pub status: Arc<RwLock<serde_json::Value>>, pub clients: Arc<AtomicUsize>, pub last_request: Arc<AtomicU64> }
@@ -205,7 +198,7 @@ impl SessionControl {
         let mut state = self.state.lock().unwrap();
         if state.terminals.iter().any(|pty| pty.holds(session, &key)) { return Err(PTY_SESSION.into()); }
         let owned = state.active.contains(&key) || state.pending.iter().any(|p| p.key == key);
-        if !force && !owned && external_session(session) {
+        if !owned && session.external() && !(force && session.can_override_external()) {
             return Err(EXTERNAL_SESSION.into());
         }
         self.enqueue(&mut state, Pending { id: Uuid::new_v4(), key, tool: session.tool, instance: session.instance, cwd, invocation, timeout: Duration::from_secs(u64::from(settings.turn_timeout_minutes) * 60), is_new: false, #[cfg(test)] command: None }, Some(session.id.clone()))
@@ -221,7 +214,7 @@ impl SessionControl {
             if state.active.contains(&key) || state.pending.iter().any(|p| p.key == key) {
                 return Err("Session has a running or queued headless turn".into());
             }
-            if external_session(session) { return Err(EXTERNAL_SESSION.into()); }
+            if session.external() { return Err(EXTERNAL_SESSION.into()); }
         }
         state.terminals.retain(|pty| !pty.expired());
         if state.terminals.iter().filter(|pty| pty.is_live()).count() >= MAX_RUNNING {
@@ -363,6 +356,42 @@ impl SessionControl {
         let rank = match entry.run.status { RunStatus::Running => 0, RunStatus::Queued => 1, _ => 2 };
         (rank, std::cmp::Reverse(entry.started))
     }
+    pub fn running_sessions(&self) -> sessions::RunningSessions {
+        self.state.lock().unwrap().entries.values().filter_map(|entry| {
+            let run = &entry.run;
+            if run.status != RunStatus::Running { return None; }
+            Some((run.tool, run.instance, run.session_id.clone()?))
+        }).collect()
+    }
+
+    pub fn apply_running_sessions(&self, sessions: &mut Vec<sessions::SessionSummary>) {
+        let state = self.state.lock().unwrap();
+        for entry in state.entries.values().filter(|e| e.run.status == RunStatus::Running) {
+            let run = &entry.run;
+            let Some(id) = &run.session_id else { continue };
+            let row = sessions.iter_mut().find(|s| s.tool == run.tool && s.instance == run.instance && s.id == *id);
+            let session = if let Some(row) = row {
+                row
+            } else {
+                let scoped = run.instance.map_or_else(|| id.clone(), |instance| format!("@{instance}:{id}"));
+                let Some(row) = self.registry.summary(run.tool, &scoped) else { continue };
+                sessions.push(row);
+                sessions.last_mut().unwrap()
+            };
+            session.liveness = sessions::Liveness::Alive;
+            session.status = sessions::SessionStatus::Running;
+            if let Some(request) = &run.approval {
+                session.activity = if request["kind"] == "question" {
+                    sessions::Activity::Input
+                } else {
+                    sessions::Activity::Approval
+                };
+            } else if matches!(session.activity, sessions::Activity::Completed | sessions::Activity::Interrupted | sessions::Activity::Unknown) {
+                session.activity = sessions::Activity::Inferred;
+            }
+        }
+    }
+
     pub fn list_runs(&self) -> Vec<Run> {
         let state = self.state.lock().unwrap();
         let mut entries: Vec<_> = state.entries.values().collect();

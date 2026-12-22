@@ -375,7 +375,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                     Ok(id) => json(request, 200, serde_json::json!({"run_id": id})),
                     Err(error) if error == super::runner::PTY_COMMAND => json(request, 409, json!({"code":"terminal_required", "reason":crate::i18n::t("desktop.slash")})),
                     Err(error) if error == super::runner::PTY_SESSION => json(request, 409, json!({"code":"terminal_active", "reason":crate::i18n::t("terminal.in_use")})),
-                    Err(error) => json(request, 409, json!({"reason": error, "force_allowed":error == super::runner::EXTERNAL_SESSION})),
+                    Err(error) => json(request, 409, json!({"reason": error, "force_allowed":error == super::runner::EXTERNAL_SESSION && summary.can_override_external()})),
                 }
             } else { json(request, 404, serde_json::json!({"error":"session not found or invalid prompt"})); }
             return;
@@ -421,7 +421,6 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             let pending = control.registry.missing(&sessions);
             let private = control.desktop.snapshot.read().unwrap()["settings"]["privacy"] == true;
             let terminals = control.terminals();
-            let processes = crate::sessions::process::scan_processes();
             let filter = |name| param(query, name).and_then(decode).unwrap_or_default().to_lowercase();
             let tool = filter("tool"); let status = filter("status"); let q = filter("q");
             let limit = param(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).min(200);
@@ -435,8 +434,9 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                     && (project.is_empty() || !private && s.project_dir.as_deref() == Some(&project))
                     && (pinned.is_empty() || pinned.contains(super::runner::session_key(s.tool, s.instance, &s.id).as_str()))
                     && (status.is_empty() || status.split(',').any(|key| match key.trim() {
-                        "working" => matches!(s.status, crate::sessions::SessionStatus::Running | crate::sessions::SessionStatus::Idle),
-                        "recent" => s.status == crate::sessions::SessionStatus::Running
+                        "working" => s.in_tab(crate::sessions::SessionTab::Working),
+                        "uncertain" => s.status == crate::sessions::SessionStatus::Uncertain,
+                        "recent" => s.status.busy()
                             || s.last_activity.is_some_and(|time| time >= recent),
                         value => format!("{:?}", s.filter_status()).eq_ignore_ascii_case(value),
                     }))
@@ -446,7 +446,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             }).skip(offset).take(limit).map(|s| {
                 let owned = control.session_run(s).filter(|r| matches!(r.status, super::runner::RunStatus::Running | super::runner::RunStatus::Queued));
                 let pty = terminals.iter().find(|pty| pty.holds(s, &super::runner::session_key(s.tool, s.instance, &s.id)));
-                let external = owned.is_none() && pty.is_none() && (s.status == crate::sessions::SessionStatus::Running || (s.status == crate::sessions::SessionStatus::Idle && s.pid.map_or_else(|| processes.has_tool(s.tool), |pid| processes.processes.iter().any(|p| p.pid == pid))));
+                let external = owned.is_none() && pty.is_none() && s.external();
                 let affinity = if private || s.instance.is_some() { Value::Null } else {
                     let preferred = s.project_dir.as_ref().and_then(|dir|
                         control.desktop.affinity.read().unwrap().get(&crate::launch::project_key(s.tool, dir)).copied());
@@ -464,13 +464,13 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 let missing_dir = !s.project_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_dir());
                 serde_json::json!({
                 "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": if private { "" } else { &s.title },
-                "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "filter_status": s.filter_status(), "last_activity": s.last_activity,
+                "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "activity": s.activity, "tab": s.tab(), "filter_status": s.filter_status(), "last_activity": s.last_activity,
                 "model": s.model, "affinity":affinity, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
                 "execution": s.execution_label(private, chrono::Utc::now()),
                 "agents": if private { &[][..] } else { s.agents.as_slice() },
                 "owned_run": owned.as_ref().map(run_json), "syncing":s.log_path.is_none() && s.partial_only,
                 "pty_id": pty.map(|pty| pty.id),
-                "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some("Session is running in another terminal") } else if missing_dir { Some("Session directory is unavailable") } else { None }
+                "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some(crate::i18n::t("desktop.external")) } else if missing_dir { Some("Session directory is unavailable") } else { None }
             }) }).collect();
             respond(request, 200, "application/json", serde_json::to_string(&data).unwrap(), &[]);
             return;
@@ -1029,12 +1029,21 @@ pub(super) mod tests {
         *control.sessions.write().unwrap() = Arc::new(vec![row, finished]);
         let web = RemoteServer::start("127.0.0.1:0", "test".into(), control.clone()).unwrap();
         let fetch = |query| request(web.address, &format!("GET /api/sessions?{query} HTTP/1.0\r\nAuthorization: Bearer test\r\n\r\n"));
-        let data = fetch("status=working");
+        assert!(fetch("status=working").ends_with("[]"));
+        let data = fetch("status=completed");
         assert!(data.contains("session-a") && !data.contains("session-b") && !data.contains("hidden-"));
         assert!(fetch("status=waiting").ends_with("[]"));
         assert!(fetch("status=idle").ends_with("[]"));
         assert!(fetch("status=completed").contains(r#""filter_status":"completed""#));
         assert!(fetch("status=finished").contains("session-b"));
+        let mut unclear = control.sessions.read().unwrap()[0].clone();
+        unclear.id = "session-c".into();
+        unclear.status = crate::sessions::SessionStatus::Uncertain;
+        unclear.activity = crate::sessions::Activity::Inferred;
+        Arc::make_mut(&mut *control.sessions.write().unwrap()).push(unclear);
+        let working = fetch("status=working");
+        assert!(working.contains("session-c") && !working.contains("session-a"));
+        assert!(fetch("status=uncertain").contains(r#""tab":"working""#));
         let combined = fetch("status=completed%2Cfinished");
         assert!(combined.contains("session-a") && combined.contains("session-b"));
         let limited = fetch("status=waiting%2Cfinished&limit=1");
@@ -1046,7 +1055,7 @@ pub(super) mod tests {
         control.desktop.affinity.write().unwrap().insert("codex:hidden-project".into(), preferred);
         *control.desktop.snapshot.write().unwrap() = json!({"settings":{"privacy":false},
             "profiles":{"codex":[{"id":preferred,"label":"Preferred"},{"id":Uuid::new_v4(),"label":"Other","active":true}]}});
-        let response = fetch("status=working");
+        let response = fetch("status=completed");
         let data: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(data[0]["affinity"]["mismatch"], true);
         assert_eq!(data[0]["affinity"]["options"][0]["id"], preferred.to_string());

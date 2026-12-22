@@ -1,6 +1,6 @@
 use crate::i18n::t;
 use super::{
-    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
+    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, resolve_state, Liveness,
     file_mtime_utc, json_str, open_shared_readonly, parse_rfc3339, Activity,
     truncate_text, update_time_bounds,
 };
@@ -34,9 +34,10 @@ pub fn parse_session_registry_bytes(bytes: &[u8]) -> Option<ClaudePidSession> {
     let started_at = v["startedAt"].as_i64().and_then(DateTime::from_timestamp_millis);
     let updated_at = v["updatedAt"].as_i64().and_then(DateTime::from_timestamp_millis);
     let status = json_str(&v["status"]);
-    let proc_start_ft = v["procStartFt"]
-        .as_str()
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let proc_start_ft = ["procStart", "procStartFt"].iter().find_map(|key| {
+        let value = &v[*key];
+        value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+    });
     let name = json_str(&v["name"]);
     Some(ClaudePidSession {
         pid,
@@ -50,21 +51,19 @@ pub fn parse_session_registry_bytes(bytes: &[u8]) -> Option<ClaudePidSession> {
     })
 }
 
-pub fn is_pid_session_alive(
-    entry: &ClaudePidSession,
-    pid_map: &HashMap<u32, Option<u64>>,
-) -> bool {
-    let Some(actual_ft) = pid_map.get(&entry.pid) else {
-        return false;
-    };
-    match (entry.proc_start_ft, *actual_ft) {
-        (Some(expected), Some(actual)) => expected.abs_diff(actual) <= 10_000_000,
-        _ => true,
+fn pid_liveness(entry: &ClaudePidSession, processes: Option<&super::process::ProcessSnapshot>) -> Liveness {
+    let Some(snapshot) = processes else { return Liveness::Unknown };
+    match (entry.proc_start_ft, snapshot.claude_pids.get(&entry.pid)) {
+        (_, None) => Liveness::Dead,
+        (Some(expected), Some(Some(actual))) if expected == *actual => Liveness::Alive,
+        (Some(_), Some(Some(_))) => Liveness::Dead,
+        _ => Liveness::Unknown,
     }
 }
 
 pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
     let mut parsed = ParsedSession::default();
+    let mut pending_calls = Vec::new();
     let mut summed_tokens = TokenUsage::default();
     let mut cost_state_tokens = TokenUsage::default();
     let mut seen_msg_ids: HashSet<String> = HashSet::new();
@@ -78,6 +77,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
             continue;
         };
 
+        let main = v["isSidechain"] != true && v["isMeta"] != true;
         if parsed.id.is_none() {
             parsed.id = json_str(&v["sessionId"]);
         }
@@ -91,13 +91,28 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         let kind = v["type"].as_str().unwrap_or("");
         match kind {
             "user" => {
-                parsed.activity = Activity::default();
-                parsed.turn_active = true;
                 let content = &v["message"]["content"];
+                let texts = content.as_str().into_iter().chain(content.as_array().into_iter()
+                    .flatten().filter_map(|block| block["text"].as_str())).map(str::trim);
+                let interrupt = texts.clone().any(|text| matches!(text,
+                    "[Request interrupted by user]" | "[Request interrupted by user for tool use]"));
+                let command = texts.clone().any(|text| ["<command-name>", "<command-message>", "<local-command-stdout>", "<local-command-caveat>"]
+                    .iter().any(|tag| text.starts_with(tag)));
+                let prompt = main && !command && !interrupt;
+                if main && interrupt {
+                    parsed.set_turn(false);
+                    parsed.activity = Activity::default();
+                } else if prompt {
+                    if !parsed.turn_active || content.is_string() || texts.clone().any(|text| !text.is_empty()) {
+                        pending_calls.clear();
+                    }
+                    parsed.activity = Activity::default();
+                    parsed.set_turn(true);
+                }
                 if let Some(text) = content.as_str() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        if parsed.title.is_none() {
+                        if prompt && parsed.title.is_none() {
                             parsed.title = super::presentation::title(trimmed);
                         }
                         parsed.events.push(SessionEvent {
@@ -113,7 +128,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         match block["type"].as_str().unwrap_or("") {
                             "text" => {
                                 if let Some(text) = json_str(&block["text"]) {
-                                    if parsed.title.is_none() {
+                                    if prompt && parsed.title.is_none() {
                                         parsed.title = super::presentation::title(&text);
                                     }
                                     parsed.events.push(SessionEvent {
@@ -151,13 +166,18 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                 }
             }
             "assistant" => {
-                parsed.turn_active = !matches!(
-                    v["message"]["stop_reason"].as_str(),
-                    Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
-                );
-                parsed.activity = if v["isApiErrorMessage"] == true {
-                    Activity::Error
-                } else if parsed.turn_active { Activity::default() } else { Activity::Completed };
+                if main {
+                    if !parsed.turn_active {
+                        pending_calls.clear();
+                    }
+                    parsed.set_turn(!matches!(
+                        v["message"]["stop_reason"].as_str(),
+                        Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
+                    ));
+                    parsed.activity = if v["isApiErrorMessage"] == true {
+                        Activity::Error
+                    } else if parsed.turn_active { Activity::default() } else { Activity::Completed };
+                }
                 let msg = &v["message"];
                 if let Some(model) = json_str(&msg["model"]).or_else(|| json_str(&v["requestedModel"]))
                 {
@@ -191,7 +211,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                             "tool_use" => {
                                 let name =
                                     json_str(&block["name"]).unwrap_or_else(|| t("sessions.tool").into());
-                                parsed.activity = if name == "AskUserQuestion" { Activity::Input } else { Activity::Tool };
+                                if main {
+                                    pending_calls.push(parsed.events.len());
+                                    parsed.activity = if name == "AskUserQuestion" { Activity::Input } else { Activity::Tool };
+                                }
                                 let input_text = if block["input"].is_null() {
                                     String::new()
                                 } else {
@@ -244,7 +267,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
             }
             "summary" => {
                 if let Some(summary) = json_str(&v["summary"]) {
-                    if parsed.title.is_none() {
+                    if main && parsed.title.is_none() {
                         parsed.title = Some(truncate_text(&summary, 90));
                     }
                     parsed.events.push(SessionEvent {
@@ -262,7 +285,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                 }
             }
             "last-prompt" => {
-                if parsed.title.is_none() {
+                if main && parsed.title.is_none() {
                     if let Some(prompt) = json_str(&v["lastPrompt"]) {
                         parsed.title = super::presentation::title(&prompt);
                     }
@@ -273,12 +296,8 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
     }
 
     if parsed.turn_active {
-        for event in parsed.events.iter_mut().rev() {
-            match event.kind {
-                EventKind::ToolCall => event.meta.pending = event.meta.call_id.is_some(),
-                EventKind::ToolResult => {}
-                _ => break,
-            }
+        for index in pending_calls {
+            parsed.events[index].meta.pending = true;
         }
     }
     parsed.tokens = if summed_tokens.effective_total() >= cost_state_tokens.effective_total() {
@@ -292,20 +311,19 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 pub fn scan_sessions(
     cache: &mut super::SummaryCache,
     claude_dir: &Path,
-    pid_map: &HashMap<u32, Option<u64>>,
-    claude_proc_running: bool,
+    inputs: &super::ScanInputs<'_>,
     now: DateTime<Utc>,
 ) -> Vec<SessionSummary> {
     if !claude_dir.is_dir() {
         return Vec::new();
     }
 
-    let live_registry = read_live_registry(claude_dir, pid_map);
+    let registry = read_registry(claude_dir, inputs.processes);
     let jsonl_files = collect_project_jsonl_files(claude_dir);
 
     let mut summaries = Vec::with_capacity(jsonl_files.len());
     for path in jsonl_files {
-        let Ok((parsed, file_size)) = cache.read(&path, parse_bytes) else { continue; };
+        let Ok((parsed, file_size)) = cache.read(&path, now, parse_bytes) else { continue; };
 
         let file_stem = path
             .file_stem()
@@ -314,8 +332,15 @@ pub fn scan_sessions(
             .into_owned();
         let id = parsed.id.clone().unwrap_or(file_stem);
 
-        let reg = live_registry.get(&id);
         let mtime = file_mtime_utc(&path);
+        let entry = registry.as_ref().and_then(|entries| entries.get(&id));
+        let own = match entry {
+            Some(r) => pid_liveness(r, inputs.processes),
+            None if registry.is_some() && !parsed.turn_active && super::quiet_log(mtime, now) => Liveness::Dead,
+            None => Liveness::Unknown,
+        };
+        let liveness = inputs.liveness(ProviderId::Claude, &id, own);
+        let reg = entry.filter(|_| own != Liveness::Dead);
         let last_activity = [parsed.last_activity, mtime, reg.and_then(|r| r.updated_at)]
             .into_iter()
             .flatten()
@@ -325,13 +350,16 @@ pub fn scan_sessions(
             .flatten()
             .min();
 
-        let idle = reg.and_then(|r| r.status.as_deref()) == Some("idle");
-        let status = determine_status(
-            parsed.turn_active && !idle,
-            reg.is_some() || claude_proc_running,
-            mtime,
-            now,
-        );
+        let (active, activity) = match reg.and_then(|r| r.status.as_deref()) {
+            Some("waiting_for_approval" | "permission_request") => (true, Activity::Approval),
+            Some("waiting_for_input" | "waiting") => (true, Activity::Input),
+            Some("idle") if parsed.activity.live_only() => (false, Activity::default()),
+            Some("idle") => (false, parsed.activity),
+            Some("busy") if matches!(parsed.activity, Activity::Completed | Activity::Unknown) => (true, Activity::default()),
+            Some("busy") => (true, parsed.activity),
+            _ => (parsed.turn_active, parsed.activity),
+        };
+        let (status, activity) = resolve_state(active, activity, liveness, mtime, now);
 
         let project_dir = parsed
             .project_dir
@@ -342,7 +370,7 @@ pub fn scan_sessions(
             .unwrap_or_else(|| tr!("sessions.fallback", tool = "Claude", id = truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
-            pid: reg.map(|r| r.pid),
+            pid: reg.filter(|_| own == Liveness::Alive).map(|r| r.pid),
             tool: ProviderId::Claude,
             id,
             project_dir,
@@ -353,12 +381,10 @@ pub fn scan_sessions(
             profile_id: None,
             agents: Vec::new(),
             execution: parsed.execution,
-            activity: match reg.and_then(|r| r.status.as_deref()) {
-                Some("waiting_for_approval" | "permission_request") => Activity::Approval,
-                Some("waiting_for_input") => Activity::Input,
-                _ if idle && parsed.activity.live_only() => Activity::default(),
-                _ => parsed.activity,
-            },
+            activity,
+            log_mtime: mtime,
+            liveness,
+            tool_present: false,
             account_label: None,
             title,
             model: parsed.model,
@@ -373,14 +399,12 @@ pub fn scan_sessions(
     summaries
 }
 
-fn read_live_registry(
+fn read_registry(
     claude_dir: &Path,
-    pid_map: &HashMap<u32, Option<u64>>,
-) -> HashMap<String, ClaudePidSession> {
+    processes: Option<&super::process::ProcessSnapshot>,
+) -> Option<HashMap<String, ClaudePidSession>> {
     let sessions_dir = claude_dir.join("sessions");
-    let Ok(entries) = fs::read_dir(&sessions_dir) else {
-        return HashMap::new();
-    };
+    let entries = fs::read_dir(&sessions_dir).ok()?;
     let mut map = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -395,12 +419,14 @@ fn read_live_registry(
             continue;
         }
         if let Some(reg) = parse_session_registry_bytes(&bytes) {
-            if is_pid_session_alive(&reg, pid_map) {
+            if map.get(&reg.session_id).is_none_or(|old| {
+                pid_liveness(old, processes) != Liveness::Alive && pid_liveness(&reg, processes) != Liveness::Dead
+            }) {
                 map.insert(reg.session_id.clone(), reg);
             }
         }
     }
-    map
+    Some(map)
 }
 
 fn collect_project_jsonl_files(claude_dir: &Path) -> Vec<PathBuf> {
@@ -532,6 +558,70 @@ mod tests {
     use crate::{fsutil::TestDir, sessions::SessionStatus};
 
     #[test]
+    fn interrupts_and_noise_preserve_main_turn() {
+        let main = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"main","name":"Bash"}]}}"#;
+        let child = r#"{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":17},"content":[{"type":"tool_use","id":"child","name":"Bash"}]}}"#;
+        let only = parse_bytes(child.as_bytes());
+        assert_eq!(only.events.len(), 1);
+        assert_eq!(only.tokens.input_tokens, 17);
+        assert!(!only.state_seen && !only.events[0].meta.pending);
+        let noise = r#"{"type":"user","isMeta":true,"message":{"content":"meta"}}
+{"type":"user","isSidechain":true,"message":{"content":"child"}}
+{"type":"assistant","isSidechain":true,"message":{"stop_reason":"end_turn","content":[{"type":"tool_use","name":"AskUserQuestion"}]}}
+{"type":"user","message":{"content":"<command-name>/test</command-name>"}}
+{"type":"user","message":{"content":[{"type":"text","text":"<command-message>test"}]}}
+{"type":"user","message":{"content":"<local-command-stdout>ok"}}
+{"type":"user","message":{"content":"<local-command-caveat>ignore"}}"#;
+        assert!(!parse_bytes(noise.as_bytes()).turn_active);
+        let parsed = parse_bytes(format!("{main}\n{child}\n{noise}").as_bytes());
+        assert!(parsed.turn_active && parsed.title.is_none());
+        assert_eq!(parsed.activity, Activity::Tool);
+        assert_eq!(parsed.events.len(), 9);
+        assert_eq!(parsed.tokens.input_tokens, 17);
+        assert!(parsed.events[1..].iter().all(|e| !e.meta.pending));
+        assert!(parsed.events[0].meta.pending);
+        for content in [serde_json::json!("[Request interrupted by user]"),
+            serde_json::json!([{"type":"text","text":"[Request interrupted by user for tool use]"}])] {
+            let interrupt = serde_json::json!({"type":"user","message":{"content":content}});
+            let parsed = parse_bytes(format!("{main}\n{interrupt}\n{noise}").as_bytes());
+            assert!(parsed.events[1].text.starts_with("[Request interrupted by user"));
+            assert!(!parsed.turn_active && !parsed.events[0].meta.pending);
+            assert_eq!(parsed.activity, Activity::Inferred);
+        }
+    }
+
+    #[test]
+    fn registry_filetime_and_pid_reuse() {
+        use super::super::{ScanInputs, SessionStatus, process::ProcessSnapshot};
+        let dir = TestDir::new();
+        let home = &dir.0;
+        fs::create_dir_all(home.join("projects/demo")).unwrap();
+        fs::create_dir(home.join("sessions")).unwrap();
+        let log = home.join("projects/demo/s.jsonl");
+        fs::write(&log, r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#).unwrap();
+        let scan = |status, ft| {
+            let value = serde_json::json!({"pid":7,"sessionId":"s","procStart":"1234","status":status});
+            fs::write(home.join("sessions/7.json"), value.to_string()).unwrap();
+            let mut p = ProcessSnapshot::default();
+            p.claude_pids.insert(7, ft);
+            let inputs = ScanInputs { processes: Some(&p), ..Default::default() };
+            scan_sessions(&mut Default::default(), home, &inputs, Utc::now()).remove(0)
+        };
+        let busy = scan("busy", Some(1234));
+        assert_eq!((busy.liveness, busy.status, busy.activity), (Liveness::Alive, SessionStatus::Running, Activity::Inferred));
+        assert_eq!(scan("waiting", Some(1234)).activity, Activity::Input);
+        assert_eq!(scan("busy", None).liveness, Liveness::Unknown);
+        fs::write(&log, r#"{"type":"user","message":{"content":"hello"}}"#).unwrap();
+        assert_eq!(scan("idle", Some(1234)).status, SessionStatus::Idle);
+        let reused = scan("busy", Some(1235));
+        assert_eq!((reused.liveness, reused.activity), (Liveness::Dead, Activity::Interrupted));
+        for key in ["procStart", "procStartFt"] {
+            let value = serde_json::json!({"pid":7,"sessionId":"s",key:1234});
+            assert_eq!(parse_session_registry_bytes(value.to_string().as_bytes()).unwrap().proc_start_ft, Some(1234));
+        }
+    }
+
+    #[test]
     fn parses_claude_fixture_skips_noise_and_tolerates_corrupt_lines() {
         let fixture_dir = Path::new("tests/fixtures/sessions/claude");
         let log_path = fixture_dir
@@ -566,9 +656,10 @@ mod tests {
         assert_eq!(reg.pid, 12345);
         assert_eq!(reg.proc_start_ft, Some(134000000000000000));
 
-        let mut pid_map = HashMap::new();
-        pid_map.insert(12345, Some(134000000000000000));
-        assert!(is_pid_session_alive(&reg, &pid_map));
+        let mut snapshot = super::super::process::ProcessSnapshot::default();
+        snapshot.claude_pids.insert(12345, Some(134000000000000000));
+        let inputs = super::super::ScanInputs { processes: Some(&snapshot), ..Default::default() };
+        assert_eq!(pid_liveness(&reg, inputs.processes), Liveness::Alive);
 
         let tmp = TestDir::new();
         std::fs::create_dir_all(tmp.0.join("sessions")).unwrap();
@@ -585,11 +676,11 @@ mod tests {
         .unwrap();
 
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
-        let scanned = scan_sessions(&mut Default::default(), &tmp.0, &pid_map, true, now);
+        let scanned = scan_sessions(&mut Default::default(), &tmp.0, &inputs, now);
         assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].status, SessionStatus::Finished);
+        assert_eq!(scanned[0].status, SessionStatus::Idle);
         let recent = file_mtime_utc(scanned[0].log_path.as_ref().unwrap()).unwrap();
-        assert_eq!(scan_sessions(&mut Default::default(), &tmp.0, &pid_map, true, recent)[0].status, SessionStatus::Idle);
+        assert_eq!(scan_sessions(&mut Default::default(), &tmp.0, &inputs, recent)[0].status, SessionStatus::Idle);
         assert_eq!(scanned[0].title, "demo-app-inspection");
         assert_eq!(scanned[0].project_dir.as_deref(), Some("C:\\Projects\\demo-app"));
     }

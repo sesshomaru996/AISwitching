@@ -34,11 +34,15 @@ pub struct RunningProcess {
 #[derive(Clone, Debug, Default)]
 pub struct ProcessSnapshot {
     pub processes: Vec<RunningProcess>,
+    pub background: std::collections::HashSet<ProviderId>,
+    pub claude_pids: HashMap<u32, Option<u64>>,
 }
 
 impl ProcessSnapshot {
     pub fn has_tool(&self, tool: ProviderId) -> bool {
-        self.processes.iter().any(|p| p.tool == tool && p.session_candidate)
+        self.background.contains(&tool)
+            || (tool == ProviderId::Claude && !self.claude_pids.is_empty())
+            || self.processes.iter().any(|p| p.tool == tool && p.session_candidate)
     }
 
     pub fn labels_for(&self, tool: ProviderId) -> Vec<String> {
@@ -54,13 +58,6 @@ impl ProcessSnapshot {
             }
         }
         labels
-    }
-
-    pub fn pid_creation_map(&self) -> HashMap<u32, Option<u64>> {
-        self.processes
-            .iter()
-            .map(|p| (p.pid, p.creation_filetime))
-            .collect()
     }
 }
 
@@ -90,7 +87,11 @@ pub fn classify_process(exe_name: &str, cmdline: Option<&str>) -> Option<Provide
         }
     }
 
-    match lower_name.as_str() {
+    tool_identity(&lower_name, cmdline)
+}
+
+fn tool_identity(lower_name: &str, cmdline: Option<&str>) -> Option<ProviderId> {
+    match lower_name {
         "codex.exe" => Some(ProviderId::Codex),
         "claude.exe" => Some(ProviderId::Claude),
         "agy.exe" => Some(ProviderId::Agy),
@@ -143,25 +144,40 @@ pub fn scan_processes() -> ProcessSnapshot {
 
 pub fn scan(strict: bool) -> anyhow::Result<ProcessSnapshot> {
     let raw = snapshot_candidate_processes()?;
-    let cmdlines = if !raw.is_empty() {
-        match query_cmdlines_hidden() {
-            Ok(lines) => lines,
-            Err(e) if strict => return Err(e),
-            Err(_) => HashMap::new(),
-        }
-    } else {
-        HashMap::new()
-    };
+    let cmdlines = if raw.is_empty() { Ok(HashMap::new()) } else { query_cmdlines_hidden() };
+    build_snapshot(raw, cmdlines, strict)
+}
 
-    let mut processes = Vec::new();
+fn build_snapshot(raw: Vec<RawCandidate>, query: anyhow::Result<HashMap<u32, String>>, strict: bool) -> anyhow::Result<ProcessSnapshot> {
+    let cmdlines = if strict { query? } else { query.unwrap_or_default() };
+    let mut snapshot = ProcessSnapshot::default();
     for item in raw {
         let cmdline = cmdlines.get(&item.pid).map(String::as_str).filter(|s| !s.is_empty());
+        let identity = tool_identity(&item.name.to_ascii_lowercase(), cmdline);
+        if identity == Some(ProviderId::Claude) {
+            snapshot.claude_pids.insert(item.pid, item.creation_filetime);
+        }
+        if identity == Some(ProviderId::Agy) && cmdline.is_some_and(|cmd| {
+            let command = cmd.trim_start();
+            let args = if let Some(quoted) = command.strip_prefix('"') {
+                quoted.split_once('"').map(|(_, args)| args)
+            } else {
+                command.split_once(char::is_whitespace).map(|(_, args)| args)
+            };
+            args.and_then(|args| args.split_ascii_whitespace().next())
+                .is_some_and(|arg| arg.trim_matches('"').eq_ignore_ascii_case("usage"))
+        }) {
+            continue;
+        }
         let candidate = cmdline.and_then(|cmd| classify_process(&item.name, Some(cmd)));
         // Background helpers are not interactive switch targets.
-        if cmdline.is_some() && candidate.is_none() { continue; }
-        if let Some(tool) = candidate.or_else(|| classify_process(&item.name, None)) {
+        if candidate.is_none() {
+            snapshot.background.extend(identity);
+            if cmdline.is_some() { continue; }
+        }
+        if let Some(tool) = candidate.or(identity) {
             let verified = cmdline.is_some_and(|cmd| crate::process::eligible(tool, item.pid, std::process::id(), &item.name, cmd));
-            processes.push(RunningProcess {
+            snapshot.processes.push(RunningProcess {
                 stoppable: verified && item.creation_filetime.is_some(),
                 pid: item.pid,
                 session_candidate: candidate.is_some(),
@@ -172,7 +188,7 @@ pub fn scan(strict: bool) -> anyhow::Result<ProcessSnapshot> {
         }
     }
 
-    Ok(ProcessSnapshot { processes })
+    Ok(snapshot)
 }
 
 struct RawCandidate {
@@ -303,6 +319,42 @@ fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_command_lines_are_not_switch_targets() {
+        let raw = ["codex.exe", "claude.exe", "agy.exe", "node.exe"].into_iter().enumerate()
+            .map(|(i, name)| RawCandidate { pid: i as u32 + 1, name: name.into(), creation_filetime: Some(42) })
+            .collect();
+        let snapshot = build_snapshot(raw, Ok([(4, String::new())].into()), true).unwrap();
+        assert_eq!(snapshot.background, [ProviderId::Codex, ProviderId::Claude, ProviderId::Agy].into());
+        assert_eq!(snapshot.claude_pids, [(2, Some(42))].into());
+        assert_eq!(snapshot.processes.len(), 3);
+        assert!(snapshot.processes.iter().all(|p| !p.stoppable && !p.session_candidate && p.pid != 4));
+        assert!(build_snapshot(Vec::new(), Err(anyhow::anyhow!("query failed")), true).is_err());
+    }
+
+    #[test]
+    fn failed_scan_keeps_background_evidence() {
+        use crate::sessions::{Liveness, ScanInputs, SessionMonitor};
+        let raw = || vec![
+            RawCandidate { pid: 1, name: "codex.exe".into(), creation_filetime: Some(1) },
+            RawCandidate { pid: 2, name: "agy.exe".into(), creation_filetime: Some(2) },
+        ];
+        let mut monitor = SessionMonitor::default();
+        let evidence = |m: &SessionMonitor, tool| ScanInputs {
+            processes: m.processes.as_ref(), ..Default::default()
+        }.liveness(tool, "other", Liveness::Unknown);
+        monitor.record_scan(build_snapshot(raw(), Err(anyhow::anyhow!("query failed")), true));
+        assert_eq!(evidence(&monitor, ProviderId::Agy), Liveness::Unknown);
+        monitor.record_scan(build_snapshot(raw(), Ok([(1, "codex app-server".into()),
+            (2, r#""C:\Program Files\agy.exe" usage --json"#.into())].into()), true));
+        assert!(monitor.processes.as_ref().unwrap().processes.is_empty());
+        monitor.record_scan(build_snapshot(raw(), Err(anyhow::anyhow!("query failed")), true));
+        assert_eq!(evidence(&monitor, ProviderId::Codex), Liveness::Unknown);
+        assert_eq!(evidence(&monitor, ProviderId::Agy), Liveness::Dead);
+        monitor.record_scan(Ok(Default::default()));
+        assert_eq!(evidence(&monitor, ProviderId::Codex), Liveness::Dead);
+    }
 
     #[test]
     fn ignores_background_servers_for_sessions() {

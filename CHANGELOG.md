@@ -2,6 +2,11 @@
 
 The v1–v3 headings describe development milestones, not published package versions.
 
+## Unreleased
+
+- Track session liveness per instance and thread, including Remote runs. Separate Working, Needs you, Open, Done and All sessions across desktop and Remote counts. Show unclear and interrupted turns, retain live requests and avoid stall alerts during long tool calls.
+- Correct Claude registry and interruption handling, recover oversized log tails and keep the last successful process scan on failure.
+
 ## 0.1.0 — 2026-12-16
 
 - Redesigned the account overview, session views and statistics dashboard, including endpoint reachability checks.

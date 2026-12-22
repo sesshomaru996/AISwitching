@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     os::windows::fs::OpenOptionsExt,
@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 
 pub const DEFAULT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 pub const SUMMARY_HEAD_BYTES: usize = 32 * 1024;
+const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 pub const SUMMARY_TAIL_BYTES: u64 = 128 * 1024;
 pub const RUNNING_WINDOW_SECS: i64 = 2 * 60;
 pub const IDLE_WINDOW_SECS: i64 = 30 * 60;
@@ -91,14 +92,20 @@ pub struct ToolMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SessionStatus {
     Running,
+    Uncertain,
     Idle,
     Finished,
 }
 
 impl SessionStatus {
+    pub fn busy(self) -> bool {
+        matches!(self, Self::Running | Self::Uncertain)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => t("sessions.running"),
+            Self::Uncertain => t("sessions.uncertain"),
             Self::Idle => t("sessions.idle"),
             Self::Finished => t("sessions.finished"),
         }
@@ -107,8 +114,9 @@ impl SessionStatus {
     pub fn sort_rank(self) -> u8 {
         match self {
             Self::Running => 0,
-            Self::Idle => 1,
-            Self::Finished => 2,
+            Self::Uncertain => 1,
+            Self::Idle => 2,
+            Self::Finished => 3,
         }
     }
 }
@@ -152,6 +160,12 @@ pub struct SessionSummary {
     pub started: Option<DateTime<Utc>>,
     pub last_activity: Option<DateTime<Utc>>,
     pub status: SessionStatus,
+    #[serde(skip)]
+    pub liveness: Liveness,
+    #[serde(skip)]
+    pub log_mtime: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub tool_present: bool,
     #[serde(default)]
     pub activity: Activity,
     #[serde(skip)]
@@ -176,6 +190,7 @@ pub struct SessionSummary {
 #[serde(rename_all = "lowercase")]
 pub enum SessionFilter {
     Running,
+    Uncertain,
     Waiting,
     Completed,
     Idle,
@@ -183,7 +198,68 @@ pub enum SessionFilter {
     Finished,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionTab {
+    #[default]
+    Working,
+    Waiting,
+    Open,
+    Done,
+    All,
+}
+
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct SessionCounts {
+    pub working: usize,
+    pub waiting: usize,
+    pub open: usize,
+    pub done: usize,
+    pub all: usize,
+}
+
+impl SessionCounts {
+    pub fn of<'a>(sessions: impl IntoIterator<Item = &'a SessionSummary>) -> Self {
+        let mut counts = Self::default();
+        for s in sessions {
+            counts.all += 1;
+            match s.tab() {
+                SessionTab::Working => counts.working += 1,
+                SessionTab::Waiting => counts.waiting += 1,
+                SessionTab::Open => counts.open += 1,
+                SessionTab::Done => counts.done += 1,
+                SessionTab::All => unreachable!(),
+            }
+        }
+        counts
+    }
+}
+
 impl SessionSummary {
+    pub fn tab(&self) -> SessionTab {
+        if self.status == SessionStatus::Finished {
+            SessionTab::Done
+        } else if matches!(self.activity, Activity::Approval | Activity::Input) {
+            SessionTab::Waiting
+        } else if self.status.busy() {
+            SessionTab::Working
+        } else {
+            SessionTab::Open
+        }
+    }
+
+    pub fn in_tab(&self, tab: SessionTab) -> bool {
+        tab == SessionTab::All || self.tab() == tab
+    }
+
+    pub fn external(&self) -> bool {
+        self.status.busy() || self.liveness == Liveness::Alive || self.can_override_external()
+    }
+
+    pub fn can_override_external(&self) -> bool {
+        self.status == SessionStatus::Idle && self.liveness == Liveness::Unknown && self.tool_present
+    }
+
     pub fn filter_status(&self) -> SessionFilter {
         match (self.status, self.activity) {
             // Failures remain actionable even after the process exits.
@@ -191,6 +267,7 @@ impl SessionSummary {
             (SessionStatus::Finished, _) => SessionFilter::Finished,
             (_, Activity::Approval | Activity::Input) => SessionFilter::Waiting,
             (_, Activity::Completed) => SessionFilter::Completed,
+            (SessionStatus::Uncertain, _) => SessionFilter::Uncertain,
             (SessionStatus::Running, _) => SessionFilter::Running,
             (SessionStatus::Idle, _) => SessionFilter::Idle,
         }
@@ -208,9 +285,17 @@ impl SessionSummary {
     }
 }
 
+impl ParsedSession {
+    fn set_turn(&mut self, active: bool) {
+        self.state_seen = true;
+        self.turn_active = active;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ParsedSession {
     pub turn_active: bool,
+    state_seen: bool,
     execution: Option<monitor::Execution>,
     parent_thread: Option<(String, String)>,
     pub activity: Activity,
@@ -234,10 +319,7 @@ pub struct SessionScanPaths {
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionStats {
-    pub total_sessions: usize,
-    pub running_sessions: usize,
-    pub idle_sessions: usize,
-    pub finished_sessions: usize,
+    pub counts: SessionCounts,
     pub total_tokens: TokenUsage,
     pub tokens_by_tool: BTreeMap<ProviderId, TokenUsage>,
     pub tokens_by_account: BTreeMap<String, TokenUsage>,
@@ -290,24 +372,30 @@ pub fn open_shared_readonly(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Reads at most `max_bytes` from the end of `path` without holding file locks.
+/// Grow the initial window up to 16 MiB if it contains only a partial leading record.
 /// When truncated, advances past the first newline so no partial leading line is returned.
 pub fn read_tail_bytes(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, u64, bool)> {
     let mut file = open_shared_readonly(path)?;
     let len = file.metadata()?.len();
-    if len <= max_bytes {
-        let mut buf = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut buf)?;
-        return Ok((buf, len, false));
-    }
-    let start = len - max_bytes;
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::with_capacity(max_bytes as usize);
-    file.read_to_end(&mut buf)?;
-    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-        Ok((buf[pos + 1..].to_vec(), len, true))
-    } else {
-        Ok((Vec::new(), len, true))
+    let mut window = max_bytes.clamp(1, MAX_TAIL_BYTES);
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        (&mut file).take(len - start).read_to_end(&mut buf)?;
+        if start == 0 {
+            return Ok((buf, len, false));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.drain(..=pos);
+            if !buf.iter().all(u8::is_ascii_whitespace) {
+                return Ok((buf, len, true));
+            }
+        }
+        if window == MAX_TAIL_BYTES {
+            return Ok((Vec::new(), len, true));
+        }
+        window = (window * 2).min(MAX_TAIL_BYTES);
     }
 }
 
@@ -317,35 +405,85 @@ pub fn file_mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from(modified))
 }
 
-/// Checks whether a `.lock` file is held exclusively (`ERROR_SHARING_VIOLATION` = 32)
-/// without creating or modifying the file.
-pub fn is_file_exclusively_locked(path: &Path) -> bool {
-    if !path.exists() {
-        return false;
-    }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    Alive,
+    Dead,
+    #[default]
+    Unknown,
+}
+
+fn quiet_log(mtime: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    mtime.is_some_and(|at| now - at > chrono::Duration::seconds(RUNNING_WINDOW_SECS))
+}
+
+fn lock_liveness(path: &Path, missing_is_dead: bool) -> Liveness {
     match OpenOptions::new().read(true).share_mode(0).open(path) {
-        Ok(_) => false,
-        Err(err) => err.raw_os_error() == Some(ERROR_SHARING_VIOLATION),
+        Ok(_) => Liveness::Dead,
+        Err(err) if missing_is_dead && err.kind() == io::ErrorKind::NotFound => Liveness::Dead,
+        Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Liveness::Alive,
+        Err(_) => Liveness::Unknown,
     }
 }
 
 pub fn determine_status(
     turn_active: bool,
-    session_open: bool,
+    liveness: Liveness,
     log_mtime: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> SessionStatus {
-    let Some(mtime) = log_mtime else {
-        return SessionStatus::Finished;
-    };
-    let age = now.signed_duration_since(mtime);
-    if turn_active && age <= chrono::Duration::seconds(RUNNING_WINDOW_SECS) {
-        SessionStatus::Running
-    } else if session_open && age <= chrono::Duration::seconds(IDLE_WINDOW_SECS) {
-        SessionStatus::Idle
-    } else {
-        SessionStatus::Finished
+    use SessionStatus::*;
+    match liveness {
+        Liveness::Alive => if turn_active { Running } else { Idle },
+        Liveness::Dead => Finished,
+        Liveness::Unknown => {
+            let Some(age) = log_mtime.map(|at| now - at) else { return Finished };
+            if age > chrono::Duration::seconds(IDLE_WINDOW_SECS) {
+                Finished
+            } else if !turn_active {
+                Idle
+            } else if age <= chrono::Duration::seconds(RUNNING_WINDOW_SECS) {
+                Running
+            } else {
+                Uncertain
+            }
+        }
     }
+}
+
+pub type RunningSessions = HashSet<(ProviderId, Option<uuid::Uuid>, String)>;
+
+#[derive(Default)]
+pub struct ScanInputs<'a> {
+    pub processes: Option<&'a process::ProcessSnapshot>,
+    pub running: RunningSessions,
+    pub history: &'a [SwitchHistoryEntry],
+    pub profiles: &'a [Profile],
+    pub instance: Option<uuid::Uuid>,
+}
+
+impl ScanInputs<'_> {
+    fn liveness(&self, tool: ProviderId, id: &str, own: Liveness) -> Liveness {
+        if own == Liveness::Alive || (!self.running.is_empty() && self.running.contains(&(tool, self.instance, id.to_owned()))) {
+            Liveness::Alive
+        } else if own == Liveness::Dead || self.processes.is_some_and(|p| !p.has_tool(tool)) {
+            Liveness::Dead
+        } else {
+            Liveness::Unknown
+        }
+    }
+}
+
+fn resolve_state(active: bool, activity: Activity, live: Liveness, mtime: Option<DateTime<Utc>>, now: DateTime<Utc>) -> (SessionStatus, Activity) {
+    let status = determine_status(active, live, mtime, now);
+    let activity = if active && live == Liveness::Dead {
+        Activity::Interrupted
+    } else if status == SessionStatus::Finished && activity.live_only() {
+        Activity::default()
+    } else {
+        activity
+    };
+    (status, activity)
 }
 
 pub fn resume_command(tool: ProviderId, id: &str) -> Option<String> {
@@ -363,7 +501,7 @@ pub fn resume_command(tool: ProviderId, id: &str) -> Option<String> {
 
 pub fn compute_stats(sessions: &[SessionSummary]) -> SessionStats {
     let mut stats = SessionStats {
-        total_sessions: sessions.len(),
+        counts: SessionCounts::of(sessions),
         ..Default::default()
     };
     for pid in ALL_PROVIDERS {
@@ -371,11 +509,6 @@ pub fn compute_stats(sessions: &[SessionSummary]) -> SessionStats {
     }
 
     for s in sessions {
-        match s.status {
-            SessionStatus::Running => stats.running_sessions += 1,
-            SessionStatus::Idle => stats.idle_sessions += 1,
-            SessionStatus::Finished => stats.finished_sessions += 1,
-        }
         stats.total_tokens.add_assign(s.tokens);
         stats
             .tokens_by_tool
@@ -488,35 +621,44 @@ pub struct SummaryCache(HashMap<PathBuf, CachedSummary>);
 
 struct CachedSummary {
     seen: bool,
-    modified: std::time::SystemTime,
+    modified: Option<std::time::SystemTime>,
     bytes: u64,
     parsed: ParsedSession,
 }
 
 impl SummaryCache {
     // Only retain parsed metadata. Recompute locks, account attribution and status every poll.
-    fn read(&mut self, path: &Path, parse: fn(&[u8]) -> ParsedSession) -> io::Result<(ParsedSession, u64)> {
+    fn read(&mut self, path: &Path, now: DateTime<Utc>, parse: fn(&[u8]) -> ParsedSession) -> io::Result<(ParsedSession, u64)> {
         let meta = path.metadata()?;
-        let modified = meta.modified()?;
+        let modified = meta.modified().ok();
         if let Some(entry) = self.0.get_mut(path) {
-            if entry.modified == modified && entry.bytes == meta.len() {
+            if modified.is_some() && entry.modified == modified && entry.bytes == meta.len() {
                 entry.seen = true;
                 return Ok((entry.parsed.clone(), entry.bytes));
             }
         }
         let (mut head, tail, bytes) = read_head_and_tail(path)?;
-        if !tail.is_empty() {
+        let sampled = bytes > head.len() as u64;
+        if sampled {
             head.push(b'\n');
             head.extend_from_slice(&tail);
         }
         let mut parsed = parse(&head);
-        if parsed.activity != Activity::Completed && modified.elapsed().unwrap_or_default().as_secs() <= IDLE_WINDOW_SECS as u64 {
-            if bytes <= SUMMARY_HEAD_BYTES as u64 + SUMMARY_TAIL_BYTES {
-                parsed.execution = monitor::Execution::latest(&parsed.events);
-            } else if !tail.is_empty() {
-                // A pending call in the head may have completed in the omitted middle.
-                parsed.execution = monitor::Execution::latest(&parse(&tail).events);
-            }
+        if sampled {
+            // Keep combined metadata and token accounting, never state across the gap.
+            let recent = parse(&tail);
+            parsed.state_seen = recent.state_seen;
+            parsed.turn_active = recent.turn_active;
+            parsed.activity = if !recent.state_seen && recent.activity == Activity::Inferred {
+                Activity::Unknown
+            } else {
+                recent.activity
+            };
+            parsed.events = recent.events;
+        }
+        let recent = modified.is_some_and(|at| now - DateTime::<Utc>::from(at) < chrono::Duration::seconds(IDLE_WINDOW_SECS));
+        if parsed.activity != Activity::Completed && (parsed.turn_active || recent) {
+            parsed.execution = monitor::Execution::latest(&parsed.events);
         }
         parsed.events = Vec::new();
         self.0.insert(path.to_owned(), CachedSummary { seen: true, modified, bytes, parsed: parsed.clone() });
@@ -527,40 +669,24 @@ impl SummaryCache {
 pub fn scan_all_sessions(
     cache: &mut SummaryCache,
     paths: &SessionScanPaths,
-    procs: &process::ProcessSnapshot,
-    history: &[SwitchHistoryEntry],
-    profiles: &[Profile],
+    mut inputs: ScanInputs<'_>,
     now: DateTime<Utc>,
 ) -> Vec<SessionSummary> {
     let mut all = Vec::new();
-    let pid_map = procs.pid_creation_map();
-
-    all.extend(codex::scan_sessions(
-        cache,
-        &paths.codex_home,
-        procs.has_tool(ProviderId::Codex),
-        now,
-    ));
-    all.extend(claude::scan_sessions(
-        cache,
-        &paths.claude_config,
-        &pid_map,
-        procs.has_tool(ProviderId::Claude),
-        now,
-    ));
-    all.extend(agy::scan_sessions(
-        cache,
-        &paths.gemini_dir,
-        procs.has_tool(ProviderId::Agy),
-        now,
-    ));
+    inputs.instance = None;
+    let profiles = inputs.profiles;
+    let history = inputs.history;
+    all.extend(codex::scan_sessions(cache, &paths.codex_home, &inputs, now));
+    all.extend(claude::scan_sessions(cache, &paths.claude_config, &inputs, now));
+    all.extend(agy::scan_sessions(cache, &paths.gemini_dir, &inputs, now));
 
     for (home, tool, profile_id) in crate::stats::instances(&paths.vault_root) {
         let Some(instance) = home.file_name().and_then(|s| s.to_str()).
             and_then(|s| uuid::Uuid::parse_str(s).ok()) else {continue;};
+        inputs.instance = Some(instance);
         let mut scoped = match tool {
-            ProviderId::Codex => codex::scan_sessions(cache,&home,false,now),
-            ProviderId::Claude => claude::scan_sessions(cache,&home,&pid_map,false,now),
+            ProviderId::Codex => codex::scan_sessions(cache, &home, &inputs, now),
+            ProviderId::Claude => claude::scan_sessions(cache, &home, &inputs, now),
             ProviderId::Agy => continue,
         };
         for s in &mut scoped {
@@ -577,9 +703,7 @@ pub fn scan_all_sessions(
             s.profile_id = store::resolve_entry_for_time(s.tool, ref_time, history).map(|entry| entry.profile_id);
             s.account_label = store::resolve_account_for_time(s.tool, ref_time, history, profiles);
         }
-        if s.status == SessionStatus::Finished && s.activity.live_only() {
-            s.activity = Activity::default();
-        }
+        s.tool_present = inputs.processes.is_some_and(|p| p.has_tool(s.tool));
         s.title = redact(&s.title);
         s.model = s.model.as_deref().map(redact);
     }
@@ -764,7 +888,7 @@ pub(crate) fn read_head_and_tail(path: &Path) -> io::Result<(Vec<u8>, Vec<u8>, u
     let len = file.metadata()?.len();
     if len <= SUMMARY_HEAD_BYTES as u64 + SUMMARY_TAIL_BYTES {
         let mut all = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut all)?;
+        file.take(len).read_to_end(&mut all)?;
         return Ok((all, Vec::new(), len));
     }
     let mut head = vec![0u8; SUMMARY_HEAD_BYTES];
@@ -772,17 +896,20 @@ pub(crate) fn read_head_and_tail(path: &Path) -> io::Result<(Vec<u8>, Vec<u8>, u
     head.truncate(n);
     if let Some(last_nl) = head.iter().rposition(|&b| b == b'\n') {
         head.truncate(last_nl);
+    } else {
+        head.clear();
     }
 
-    let tail_start = len - SUMMARY_TAIL_BYTES;
-    file.seek(SeekFrom::Start(tail_start))?;
-    let mut tail = Vec::with_capacity(SUMMARY_TAIL_BYTES as usize);
-    file.read_to_end(&mut tail)?;
-    let tail = if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
-        tail[pos + 1..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let (tail, _, truncated) = read_tail_bytes(path, SUMMARY_TAIL_BYTES)?;
+    if !truncated {
+        return Ok((tail, Vec::new(), len));
+    }
+    if !head.is_empty() && tail.len() + head.len() + 1 >= len as usize {
+        file.seek(SeekFrom::Start(0))?;
+        head.clear();
+        file.take(len).read_to_end(&mut head)?;
+        return Ok((head, Vec::new(), len));
+    }
     Ok((head, tail, len))
 }
 
@@ -807,7 +934,7 @@ mod tests {
                 br#"{"type":"session_meta","payload":{"id":"same"}}"#).unwrap();
         }
         fs::write(home.join("aiswitching.json"),serde_json::json!({"provider":"codex","profile_id":profile}).to_string()).unwrap();
-        let scanned=scan_all_sessions(&mut Default::default(),&paths,&process::ProcessSnapshot::default(),&[],&[],Utc::now());
+        let scanned=scan_all_sessions(&mut Default::default(),&paths,Default::default(),Utc::now());
         assert_eq!(scanned.len(),2);
         let scoped = scanned.iter().find(|s|s.instance==Some(instance)).unwrap();
         assert_eq!(scoped.profile_id,Some(profile));
@@ -848,7 +975,7 @@ mod tests {
         let meta = r#"{"type":"session_meta","payload":{"id":"worker","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_nickname":"Ada"}}}}}"#;
         let lines = format!("{meta}\n{}\n{}\n", call("a","cargo test"), call("b","cargo check"));
         fs::write(&log, &lines).unwrap();
-        let mut all = codex::scan_sessions(&mut cache, &dir.0, true, now);
+        let mut all = codex::scan_sessions(&mut cache, &dir.0, &Default::default(), now);
         let mut other = all.iter().find(|s| s.id == "parent").unwrap().clone();
         other.instance = Some(uuid::Uuid::new_v4());
         all.push(other);
@@ -861,7 +988,7 @@ mod tests {
         assert!(worker.execution_label(true, now).is_none());
         assert!(!serde_json::to_string(worker).unwrap().contains("cargo test"));
         fs::write(&log, lines + r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"ok"}}"#).unwrap();
-        let refreshed = codex::scan_sessions(&mut cache, &dir.0, true, now);
+        let refreshed = codex::scan_sessions(&mut cache, &dir.0, &Default::default(), now);
         let worker = refreshed.iter().find(|s| s.id == "worker").unwrap();
         let label = worker.execution_label(false, now + chrono::Duration::seconds(5)).unwrap();
         assert!(label.contains("0:05") && label.contains("cargo test") && !label.contains("cargo check"), "{label}");
@@ -873,12 +1000,12 @@ mod tests {
         let log = dir.0.join("summary.jsonl");
         let mut cache = SummaryCache::default();
         fs::write(&log, br#"{"type":"event_msg","payload":{"type":"task_complete"}}"#).unwrap();
-        let (summary, _) = cache.read(&log, codex::parse_bytes).unwrap();
+        let (summary, _) = cache.read(&log, Utc::now(), codex::parse_bytes).unwrap();
         assert!(summary.events.is_empty());
         assert_eq!(summary.activity, Activity::Completed);
-        cache.read(&log, |_| panic!("unchanged log parsed twice")).unwrap();
+        cache.read(&log, Utc::now(), |_| panic!("unchanged log parsed twice")).unwrap();
         fs::write(&log, br#"{"type":"event_msg","payload":{"type":"error"}}"#).unwrap();
-        assert_eq!(cache.read(&log, codex::parse_bytes).unwrap().0.activity, Activity::Error);
+        assert_eq!(cache.read(&log, Utc::now(), codex::parse_bytes).unwrap().0.activity, Activity::Error);
     }
 
     #[test]
@@ -930,20 +1057,23 @@ mod tests {
     }
 
     #[test]
-    fn status_windows_require_recent_log_activity() {
+    fn status_matrix() {
+        use Liveness::*;
         use SessionStatus::*;
-        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let status = |active, open, seconds| {
-            let mtime = now - chrono::Duration::seconds(seconds);
-            determine_status(active, open, Some(mtime), now)
-        };
-        assert_eq!(status(true, false, RUNNING_WINDOW_SECS), Running);
-        assert_eq!(status(true, true, RUNNING_WINDOW_SECS + 1), Idle);
-        assert_eq!(status(false, true, 0), Idle);
-        assert_eq!(status(false, false, 0), Finished);
-        assert_eq!(status(true, true, IDLE_WINDOW_SECS), Idle);
-        assert_eq!(status(true, true, IDLE_WINDOW_SECS + 1), Finished);
-        assert_eq!(determine_status(true, true, None, now), Finished);
+        let now = Utc::now();
+        for (live, active, expected) in [
+            (Alive, true, [Running; 6]),
+            (Alive, false, [Idle; 6]),
+            (Dead, true, [Finished; 6]),
+            (Dead, false, [Finished; 6]),
+            (Unknown, true, [Running, Running, Uncertain, Uncertain, Finished, Finished]),
+            (Unknown, false, [Idle, Idle, Idle, Idle, Finished, Finished]),
+        ] {
+            for (age, status) in [Some(0), Some(120), Some(121), Some(1800), Some(1801), None].into_iter().zip(expected) {
+                let time = age.map(|s| now - chrono::Duration::seconds(s));
+                assert_eq!(determine_status(active, live, time, now), status, "{live:?} {active} {age:?}");
+            }
+        }
     }
 
     fn make_summary(id: &str, status: SessionStatus, last: DateTime<Utc>) -> SessionSummary {
@@ -954,6 +1084,9 @@ mod tests {
             project_dir: Some("C:\\Projects\\demo".into()),
             started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap() - chrono::Duration::minutes(20)),
             last_activity: Some(last),
+            log_mtime: Some(last),
+            liveness: Liveness::Alive,
+            tool_present: false,
             status,
             agents: Vec::new(),
             execution: None,
@@ -969,6 +1102,253 @@ mod tests {
             partial_only: false,
             note: None,
         }
+    }
+
+    #[test]
+    fn exclusive_tabs_and_external_guard() {
+        use SessionStatus::*;
+        use SessionTab::*;
+        let mut rows = Vec::new();
+        for status in [Running, Uncertain, Idle, Finished] {
+            for activity in [Activity::Inferred, Activity::Input, Activity::Approval, Activity::Error] {
+                let mut s = make_summary("s", status, Utc::now());
+                s.activity = activity;
+                assert!(s.in_tab(All));
+                assert_eq!([Working, Waiting, Open, Done].into_iter().filter(|&t| s.in_tab(t)).count(), 1);
+                assert!(s.external());
+                s.liveness = Liveness::Unknown;
+                assert_eq!(s.external(), matches!(status, Running | Uncertain));
+                s.tool_present = true;
+                assert_eq!(s.external(), status != Finished);
+                rows.push(s);
+            }
+        }
+        let counts = SessionCounts::of(&rows);
+        assert_eq!((counts.working, counts.waiting, counts.open, counts.done, counts.all), (4, 6, 2, 4, 16));
+    }
+
+    #[test]
+    fn one_process_does_not_own_other_threads() {
+        let dir = TestDir::new();
+        let paths = SessionScanPaths {
+            vault_root: dir.0.clone(), codex_home: dir.0.join("global"),
+            claude_config: dir.0.join("claude"), gemini_dir: dir.0.join("agy"),
+        };
+        fs::create_dir(&paths.codex_home).unwrap();
+        fs::write(paths.codex_home.join("rollout-demo.jsonl"),
+            include_bytes!("../../tests/fixtures/sessions/codex/turn.jsonl")).unwrap();
+        fs::write(paths.codex_home.join("rollout-other.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"other"}}"#).unwrap();
+        let mut snapshot = process::ProcessSnapshot::default();
+        snapshot.processes.push(process::RunningProcess {
+            tool: ProviderId::Codex, name: "codex.exe".into(), pid: 1,
+            creation_filetime: Some(1), session_candidate: true, stoppable: false,
+        });
+        let now = Utc::now() + chrono::Duration::minutes(3);
+        let inputs = ScanInputs { processes: Some(&snapshot), ..Default::default() };
+        let rows = scan_all_sessions(&mut Default::default(), &paths, inputs, now);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|s| s.liveness == Liveness::Unknown && s.external()));
+        assert_eq!(rows[0].status, SessionStatus::Uncertain);
+        assert_eq!(rows[1].status, SessionStatus::Idle);
+        assert!(!rows[0].can_override_external() && rows[1].can_override_external());
+    }
+
+    #[test]
+    fn missing_session_markers_after_two_minutes() {
+        use Liveness::*;
+        let dir = TestDir::new();
+        let home = &dir.0;
+        let log = home.join("rollout-demo.jsonl");
+        fs::write(&log, include_bytes!("../../tests/fixtures/sessions/codex/turn.jsonl")).unwrap();
+        let at = file_mtime_utc(&log).unwrap();
+        let codex = |age, inputs: &ScanInputs<'_>| {
+            codex::scan_sessions(&mut Default::default(), home, inputs, at + chrono::Duration::seconds(age)).remove(0)
+        };
+        let inputs = ScanInputs::default();
+        assert_eq!(codex(121, &inputs).liveness, Unknown);
+        fs::create_dir(home.join("thread-writer-locks")).unwrap();
+        assert_eq!(codex(120, &inputs).liveness, Unknown);
+        let closed = codex(121, &inputs);
+        assert_eq!((closed.liveness, closed.activity), (Dead, Activity::Interrupted));
+        let remote = ScanInputs { running: [(ProviderId::Codex, None, "demo".into())].into(), ..Default::default() };
+        assert_eq!(codex(121, &remote).liveness, Alive);
+
+        fs::create_dir_all(home.join("projects/demo")).unwrap();
+        let log = home.join("projects/demo/s.jsonl");
+        let claude = |age| {
+            let now = file_mtime_utc(&log).unwrap() + chrono::Duration::seconds(age);
+            claude::scan_sessions(&mut Default::default(), home, &inputs, now)[0].liveness
+        };
+        fs::write(&log, r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#).unwrap();
+        assert_eq!(claude(121), Unknown);
+        fs::create_dir(home.join("sessions")).unwrap();
+        assert_eq!(claude(120), Unknown);
+        assert_eq!(claude(121), Dead);
+        fs::write(&log, r#"{"type":"user","message":{"content":"hello"}}"#).unwrap();
+        assert_eq!(claude(121), Unknown);
+    }
+
+    #[test]
+    fn cold_cache_skips_old_inactive_execution() {
+        let dir = TestDir::new();
+        let log = dir.0.join("rollout-demo.jsonl");
+        fs::write(&log, r#"{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command"}}
+{"type":"event_msg","payload":{"type":"turn_aborted"}}"#).unwrap();
+        let at = file_mtime_utc(&log).unwrap();
+        let read = |age| SummaryCache::default().read(&log, at + chrono::Duration::seconds(age), codex::parse_bytes).unwrap().0;
+        assert!(read(1799).execution.is_some());
+        assert!(read(1800).execution.is_none());
+    }
+
+    #[test]
+    fn lock_exit_interrupts_without_completion() {
+        let dir = TestDir::new();
+        let log = dir.0.join("rollout-demo.jsonl");
+        fs::write(&log, include_bytes!("../../tests/fixtures/sessions/codex/turn.jsonl")).unwrap();
+        let locks = dir.0.join("thread-writer-locks");
+        fs::create_dir(&locks).unwrap();
+        let lock = File::create(locks.join("demo.lock")).unwrap();
+        let now = Utc::now();
+        let mut monitor = SessionMonitor::default();
+        let scan = |cache: &mut SummaryCache| codex::scan_sessions(cache, &dir.0, &Default::default(), now);
+        let rows = scan(&mut monitor.cache);
+        assert_eq!((rows[0].liveness, rows[0].status), (Liveness::Alive, SessionStatus::Running));
+        monitor.update(&rows, now);
+        drop(lock);
+        let rows = scan(&mut monitor.cache);
+        assert_eq!((rows[0].liveness, rows[0].status, rows[0].activity),
+            (Liveness::Dead, SessionStatus::Finished, Activity::Interrupted));
+        assert!(monitor.update(&rows, now).is_empty());
+        fs::write(&log, r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#).unwrap();
+        assert_ne!(scan(&mut monitor.cache)[0].activity, Activity::Interrupted);
+    }
+
+    #[test]
+    fn late_requests_alert_once() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(2);
+        for activity in [Activity::Input, Activity::Approval] {
+            let mut monitor = SessionMonitor::default();
+            let mut row = make_summary("late", SessionStatus::Finished, old);
+            (row.status, row.activity) = resolve_state(true, activity, Liveness::Unknown, Some(old), now);
+            assert_eq!(row.tab(), SessionTab::Done);
+            monitor.update(std::slice::from_ref(&row), now);
+            (row.status, row.activity) = resolve_state(true, activity, Liveness::Alive, Some(old), now);
+            assert_eq!(row.tab(), SessionTab::Waiting);
+            let rows = [row];
+            assert!(matches!(monitor.update(&rows, now).as_slice(), [SessionAlert::Attention { .. }]));
+            assert!(monitor.update(&rows, now).is_empty());
+        }
+    }
+
+    #[test]
+    fn quiet_periods_skip_cached_tools() {
+        let dir = TestDir::new();
+        let log = dir.0.join("rollout-demo.jsonl");
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(2);
+        fs::write(&log, r#"{"type":"session_meta","payload":{"id":"demo"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command"}}"#).unwrap();
+        File::options().write(true).open(&log).unwrap().set_modified(old.into()).unwrap();
+        let mut monitor = SessionMonitor::default();
+        let scan = |cache: &mut SummaryCache| codex::scan_sessions(cache, &dir.0, &Default::default(), now);
+        let rows = scan(&mut monitor.cache);
+        assert_eq!(rows[0].status, SessionStatus::Finished);
+        monitor.update(&rows, now);
+        fs::create_dir(dir.0.join("thread-writer-locks")).unwrap();
+        let _lock = File::create(dir.0.join("thread-writer-locks/demo.lock")).unwrap();
+        let mut rows = scan(&mut monitor.cache);
+        assert_eq!(rows[0].status, SessionStatus::Running);
+        assert!(rows[0].execution_label(false, now).is_some());
+        assert!(monitor.update(&rows, now).is_empty());
+        rows[0].execution = None;
+        rows[0].activity = Activity::Inferred;
+        for start in [now, now + chrono::Duration::hours(1)] {
+            rows[0].log_mtime = Some(start);
+            assert!(monitor.update(&rows, start).is_empty());
+            let later = start + chrono::Duration::minutes(10);
+            assert!(matches!(monitor.update(&rows, later).as_slice(), [SessionAlert::Stalled { .. }]));
+            assert!(monitor.update(&rows, later).is_empty());
+            rows[0].liveness = Liveness::Unknown;
+            rows[0].status = SessionStatus::Uncertain;
+            assert!(monitor.update(&rows, later).is_empty());
+            rows[0].liveness = Liveness::Alive;
+            rows[0].status = SessionStatus::Running;
+            assert!(monitor.update(&rows, later).is_empty());
+        }
+    }
+
+    #[test]
+    fn tail_never_inherits_head_state() {
+        let dir = TestDir::new();
+        let path = dir.0.join("large.jsonl");
+        let head = r#"{"type":"event_msg","payload":{"type":"exec_approval_request"}}"#;
+        let mut cache = SummaryCache::default();
+        for (kind, size, expected) in [
+            ("task_complete", 300_000, Activity::Completed),
+            ("token_count", 300_000, Activity::Unknown),
+            ("task_complete", MAX_TAIL_BYTES as usize + 1, Activity::Unknown),
+        ] {
+            let tail = serde_json::json!({"type":"event_msg","payload":{"type":kind,"padding":"x".repeat(size)}});
+            fs::write(&path, format!("{head}\n{}\n{tail}\n", " ".repeat(350_000))).unwrap();
+            let parsed = cache.read(&path, Utc::now(), codex::parse_bytes).unwrap().0;
+            assert_eq!(parsed.activity, expected);
+            assert!(!parsed.turn_active && parsed.execution.is_none());
+        }
+    }
+
+    #[test]
+    fn isolated_registry_uses_process_scan() {
+        let dir = TestDir::new();
+        let paths = SessionScanPaths {
+            vault_root: dir.0.clone(), codex_home: dir.0.join("global"),
+            claude_config: dir.0.join("claude"), gemini_dir: dir.0.join("agy"),
+        };
+        let instance = uuid::Uuid::new_v4();
+        let home = dir.0.join("instances").join(instance.to_string());
+        fs::create_dir_all(home.join("projects/demo")).unwrap();
+        fs::create_dir(home.join("sessions")).unwrap();
+        fs::write(home.join("aiswitching.json"), serde_json::json!({"provider":"claude","profile_id":uuid::Uuid::new_v4()}).to_string()).unwrap();
+        fs::write(home.join("sessions/7.json"), r#"{"pid":7,"sessionId":"s","procStart":"123","status":"busy"}"#).unwrap();
+        fs::write(home.join("projects/demo/s.jsonl"), r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#).unwrap();
+        let mut snapshot = process::ProcessSnapshot::default();
+        snapshot.claude_pids.insert(7, Some(123));
+        let inputs = ScanInputs { processes: Some(&snapshot), ..Default::default() };
+        let rows = scan_all_sessions(&mut Default::default(), &paths, inputs, Utc::now() + chrono::Duration::hours(1));
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].instance, rows[0].status, rows[0].pid), (Some(instance), SessionStatus::Running, Some(7)));
+    }
+
+    #[test]
+    fn scoped_lock_and_runner_match_exactly() {
+        let dir = TestDir::new();
+        let instance = uuid::Uuid::new_v4();
+        let paths = SessionScanPaths {
+            vault_root: dir.0.clone(), codex_home: dir.0.join("global"),
+            claude_config: dir.0.join("claude"), gemini_dir: dir.0.join("agy"),
+        };
+        let home = dir.0.join("instances").join(instance.to_string());
+        for root in [&home, &paths.codex_home] {
+            fs::create_dir_all(root.join("sessions")).unwrap();
+            fs::write(root.join("sessions/rollout-demo.jsonl"), include_bytes!("../../tests/fixtures/sessions/codex/turn.jsonl")).unwrap();
+        }
+        fs::write(home.join("aiswitching.json"), serde_json::json!({"provider":"codex","profile_id":uuid::Uuid::new_v4()}).to_string()).unwrap();
+        fs::create_dir(home.join("thread-writer-locks")).unwrap();
+        let lock = File::create(home.join("thread-writer-locks/demo.lock")).unwrap();
+        let empty = process::ProcessSnapshot::default();
+        let scan = |running| scan_all_sessions(&mut Default::default(), &paths, ScanInputs {
+            processes: Some(&empty), running, ..Default::default()
+        }, Utc::now() + chrono::Duration::hours(1));
+        let rows = scan(Default::default());
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].instance, rows[0].status), (Some(instance), SessionStatus::Running));
+        assert_eq!(rows[1].liveness, Liveness::Dead);
+        drop(lock);
+        let rows = scan([(ProviderId::Codex, Some(instance), "demo".into()),
+            (ProviderId::Claude, None, "demo".into())].into());
+        assert_eq!((rows[0].instance, rows[0].liveness), (Some(instance), Liveness::Alive));
+        assert_eq!(rows[1].status, SessionStatus::Finished);
     }
 
     #[test]
@@ -1065,6 +1445,7 @@ mod tests {
 
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let s1 = SessionSummary {
+            log_mtime: None, liveness: Liveness::Unknown, tool_present: false,
             pid: None,
             tool: ProviderId::Codex,
             id: "s-1".into(),
@@ -1093,6 +1474,7 @@ mod tests {
             note: None,
         };
         let s2 = SessionSummary {
+            log_mtime: None, liveness: Liveness::Unknown, tool_present: false,
             pid: None,
             tool: ProviderId::Claude,
             id: "s-2".into(),
@@ -1122,9 +1504,9 @@ mod tests {
         };
 
         let stats = compute_stats(&[s1.clone(), s2]);
-        assert_eq!(stats.total_sessions, 2);
-        assert_eq!(stats.running_sessions, 1);
-        assert_eq!(stats.finished_sessions, 1);
+        assert_eq!(stats.counts.all, 2);
+        assert_eq!(stats.counts.working, 1);
+        assert_eq!(stats.counts.done, 1);
         assert_eq!(stats.total_tokens.effective_total(), 1600);
         assert_eq!(stats.tokens_by_tool[&ProviderId::Codex].effective_total(), 1200);
         assert_eq!(stats.tokens_by_account["Demo profile"].effective_total(), 1200);

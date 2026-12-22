@@ -1,7 +1,7 @@
 use crate::i18n::t;
 use super::{
-    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
-    file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
+    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, resolve_state,
+    file_mtime_utc, lock_liveness, json_str, open_shared_readonly, parse_rfc3339,
     Activity, truncate_text, update_time_bounds,
 };
 use crate::providers::ProviderId;
@@ -86,29 +86,30 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
         match (kind, payload["type"].as_str().unwrap_or("")) {
             ("event_msg", "task_complete" | "turn_aborted" | "shutdown" | "shutdown_complete") => {
                 pending.clear();
-                parsed.turn_active = false;
+                parsed.set_turn(false);
             }
+            ("event_msg", "exec_approval_request" | "apply_patch_approval_request" | "request_user_input") => parsed.set_turn(true),
             ("event_msg", "task_started" | "user_message") => {
                 pending.clear();
-                parsed.turn_active = true;
+                parsed.set_turn(true);
             }
             ("response_item", "function_call" | "custom_tool_call") => {
                 pending.insert(payload["call_id"].as_str().unwrap_or("").to_owned());
-                parsed.turn_active = true;
+                parsed.set_turn(true);
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
                 pending.remove(payload["call_id"].as_str().unwrap_or(""));
-                parsed.turn_active = true;
+                parsed.set_turn(true);
             }
             ("event_msg", "agent_message") | ("response_item", "message")
                 if kind == "event_msg" || payload["role"] == "assistant" =>
             {
-                parsed.turn_active = !pending.is_empty() || payload["phase"] == "commentary";
+                parsed.set_turn(!pending.is_empty() || payload["phase"] == "commentary");
             }
             ("response_item", "message") if payload["role"] == "user" => {
-                parsed.turn_active = true;
+                parsed.set_turn(true);
             }
-            ("response_item", "reasoning" | "web_search_call") => parsed.turn_active = true,
+            ("response_item", "reasoning" | "web_search_call") => parsed.set_turn(true),
             _ => {}
         }
 
@@ -316,7 +317,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 
     if parsed.turn_active && !pending.is_empty() {
         for event in parsed.events.iter_mut().rev() {
-            if event.kind == EventKind::ToolCall && event.meta.call_id.as_ref().is_some_and(|id| pending.remove(id)) {
+            if event.kind == EventKind::ToolCall && pending.remove(event.meta.call_id.as_deref().unwrap_or("")) {
                 event.meta.pending = true;
             }
             if pending.is_empty() { break; }
@@ -329,13 +330,15 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 pub fn scan_sessions(
     cache: &mut super::SummaryCache,
     codex_home: &Path,
-    codex_proc_running: bool,
+    inputs: &super::ScanInputs<'_>,
     now: DateTime<Utc>,
 ) -> Vec<SessionSummary> {
     if !codex_home.is_dir() {
         return Vec::new();
     }
 
+    let locks = codex_home.join("thread-writer-locks");
+    let tracks_writers = locks.is_dir();
     let index = read_index(codex_home);
     let mut rollout_files = Vec::new();
     let sessions_root = codex_home.join("sessions");
@@ -348,7 +351,7 @@ pub fn scan_sessions(
 
     let mut summaries = Vec::with_capacity(rollout_files.len());
     for path in rollout_files {
-        let Ok((parsed, file_size)) = cache.read(&path, parse_bytes) else { continue; };
+        let Ok((parsed, file_size)) = cache.read(&path, now, parse_bytes) else { continue; };
 
         let id = parsed
             .id
@@ -367,11 +370,10 @@ pub fn scan_sessions(
         .flatten()
         .max();
 
-        let lock_path = codex_home
-            .join("thread-writer-locks")
-            .join(format!("{id}.lock"));
-        let has_lock = is_file_exclusively_locked(&lock_path);
-        let status = determine_status(parsed.turn_active, has_lock || codex_proc_running, mtime, now);
+        let lock_path = locks.join(format!("{id}.lock"));
+        let own = lock_liveness(&lock_path, tracks_writers && super::quiet_log(mtime, now));
+        let liveness = inputs.liveness(ProviderId::Codex, &id, own);
+        let (status, activity) = resolve_state(parsed.turn_active, parsed.activity, liveness, mtime, now);
 
         let title = idx_entry
             .and_then(|e| e.thread_name.clone())
@@ -385,12 +387,12 @@ pub fn scan_sessions(
             project_dir: parsed.project_dir,
             started: parsed.started.or(last_activity),
             last_activity,
-            status,
+            status, liveness, tool_present: false, log_mtime: mtime,
             instance: None,
             profile_id: None,
             agents: Vec::new(),
             execution: parsed.execution,
-            activity: parsed.activity,
+            activity,
             account_label: None,
             title,
             model: parsed.model,
@@ -591,27 +593,27 @@ mod tests {
     }
 
     #[test]
-    fn rollout_status_follows_turn_and_mtime_not_writer_lock() {
+    fn rollout_status_follows_turn_and_writer_lock() {
         let tmp = TestDir::new();
         let path = tmp.0.join("rollout-demo.jsonl");
         let mut log = include_str!("../../tests/fixtures/sessions/codex/turn.jsonl").to_owned();
         std::fs::write(&path, &log).unwrap();
         let now = file_mtime_utc(&path).unwrap();
-        let status = |proc, time| scan_sessions(&mut Default::default(), &tmp.0, proc, time)[0].status;
-        assert_eq!(status(false, now), SessionStatus::Running);
+        let status = |time| scan_sessions(&mut Default::default(), &tmp.0, &Default::default(), time)[0].status;
+        assert_eq!(status(now), SessionStatus::Running);
 
         let locks = tmp.0.join("thread-writer-locks");
         std::fs::create_dir(&locks).unwrap();
         let lock = std::fs::File::create(locks.join("demo.lock")).unwrap();
-        assert!(is_file_exclusively_locked(&locks.join("demo.lock")));
-        assert_eq!(status(true, now + chrono::Duration::minutes(31)), SessionStatus::Finished);
+        assert_eq!(lock_liveness(&locks.join("demo.lock"), false), super::super::Liveness::Alive);
+        assert_eq!(status(now + chrono::Duration::minutes(31)), SessionStatus::Running);
 
         log.push_str(include_str!("../../tests/fixtures/sessions/codex/complete.jsonl"));
         std::fs::write(&path, log).unwrap();
         let now = file_mtime_utc(&path).unwrap();
-        assert_eq!(status(true, now), SessionStatus::Idle);
+        assert_eq!(status(now), SessionStatus::Idle);
         drop(lock);
-        assert_eq!(status(false, now), SessionStatus::Finished);
+        assert_eq!(status(now), SessionStatus::Finished);
     }
 
     #[test]
@@ -659,7 +661,7 @@ mod tests {
         .unwrap();
 
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
-        let scanned = scan_sessions(&mut Default::default(), &tmp.0, false, now);
+        let scanned = scan_sessions(&mut Default::default(), &tmp.0, &Default::default(), now);
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].title, "Inspect workspace crates");
         assert_eq!(scanned[0].status, SessionStatus::Finished);

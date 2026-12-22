@@ -31,6 +31,7 @@ pub(super) fn link_agents(all: &mut [SessionSummary], cache: &SummaryCache, now:
 pub struct Execution {
     titles: Vec<String>,
     active: usize,
+    pending: bool,
     since: Option<DateTime<Utc>>,
 }
 
@@ -43,7 +44,8 @@ impl Execution {
         let first = running.next().or_else(|| calls.next())?;
         let titles = std::iter::once(first).chain(running).take(4)
             .map(|r| truncate_text(&redact(&r.title), 80)).collect();
-        Some(Self { titles, active, since: events[first.event].time })
+        let pending = rows.iter().any(|r| events[r.event].meta.pending && r.status == timeline::Status::Unknown);
+        Some(Self { titles, active, pending, since: events[first.event].time })
     }
 }
 
@@ -84,6 +86,7 @@ pub enum Activity {
     Approval,
     Input,
     Completed,
+    Interrupted,
     Error,
     Unknown,
 }
@@ -91,10 +94,12 @@ pub enum Activity {
 impl Activity {
     pub fn label(self, status: SessionStatus) -> &'static str {
         match self {
+            Self::Tool if status == SessionStatus::Uncertain => status.label(),
             Self::Inferred => status.label(),
             Self::Tool => t("sx.tool"),
             Self::Approval => t("sx.approval"),
             Self::Input => t("sx.input"),
+            Self::Interrupted => t("sessions.interrupted"),
             Self::Completed => t("sessions.complete"),
             Self::Error => t("sx.error"),
             Self::Unknown => t("stats.unknown"),
@@ -181,11 +186,18 @@ pub enum SessionAlert<'a> {
 #[derive(Default)]
 pub struct SessionMonitor {
     pub cache: SummaryCache,
+    pub processes: Option<process::ProcessSnapshot>,
     initialized: bool,
-    previous: HashMap<(ProviderId, String), (SessionStatus, Activity, bool)>,
+    previous: HashMap<(ProviderId, String), (SessionStatus, Activity, Option<DateTime<Utc>>)>,
 }
 
 impl SessionMonitor {
+    pub fn record_scan(&mut self, result: Result<process::ProcessSnapshot>) {
+        if let Ok(snapshot) = result {
+            self.processes = Some(snapshot);
+        }
+    }
+
     pub fn update<'a>(
         &mut self,
         sessions: &'a [SessionSummary],
@@ -198,18 +210,22 @@ impl SessionMonitor {
             let key = s.key();
             let previous = self.previous.get(&key).copied();
             let age = s
-                .last_activity
+                .log_mtime
                 .map(|last| (now - last).num_seconds())
                 .unwrap_or(0);
             // Inactivity alone is not proof of a blocked task.
             let stale = age >= STALLED_WINDOW_SECS
-                && (s.status == SessionStatus::Running || s.activity == Activity::Tool);
-            next.insert(key, (s.status, s.activity, stale));
+                && s.status == SessionStatus::Running && s.liveness == Liveness::Alive
+                && !s.activity.attention()
+                && !s.execution.as_ref().is_some_and(|e| e.active > 0 || e.pending);
+            let alerted = previous.and_then(|(_, _, at)| at).filter(|&at| Some(at) == s.log_mtime);
+            next.insert(key, (s.status, s.activity, if stale { s.log_mtime } else { alerted }));
             if !self.initialized {
                 continue;
             }
             let changed = previous.is_none_or(|(_, activity, _)| activity != s.activity);
-            if s.activity.attention() && changed && age <= IDLE_WINDOW_SECS {
+            if changed && (s.tab() == SessionTab::Waiting
+                || (s.activity == Activity::Error && age <= IDLE_WINDOW_SECS)) {
                 alerts.push(SessionAlert::Attention { session });
             } else if (s.activity == Activity::Completed && changed && age <= RUNNING_WINDOW_SECS)
                 || (s.status == SessionStatus::Finished
@@ -218,7 +234,7 @@ impl SessionMonitor {
                     && age < RUNNING_WINDOW_SECS)
             {
                 alerts.push(SessionAlert::Finished { session });
-            } else if stale && previous.is_some_and(|(_, _, old)| !old) {
+            } else if stale && alerted.is_none() {
                 alerts.push(SessionAlert::Stalled {
                     session,
                     stale_minutes: age / 60,

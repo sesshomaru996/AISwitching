@@ -234,7 +234,7 @@ impl App {
                     ui_theme::section_eyebrow(ui, t("nav.tools"));
                     let n = {
                         let st = self.sessions_state.lock().unwrap();
-                        format!("{}/{}", st.stats.running_sessions, st.stats.total_sessions)
+                        format!("{}/{}", st.stats.counts.working, st.stats.counts.all)
                     };
                     nav(ui, self, ActivePage::Sessions, '\u{E8B7}', t("desk.sessions"), &n);
                     nav(ui, self, ActivePage::Stats, '\u{E9D2}', t("main.stats"), "");
@@ -307,7 +307,7 @@ impl App {
         let mut running: Vec<_> = sessions
             .iter()
             .filter(|s| {
-                s.status == SessionStatus::Running
+                s.in_tab(sessions::SessionTab::Working)
                     || s.activity.attention() && s.status != SessionStatus::Finished
             })
             .collect();
@@ -350,7 +350,7 @@ impl App {
             for ((col, accent), (label, value)) in cols.iter_mut().zip(colors).zip([
                 (
                     t("desk.running"),
-                    running.iter().filter(|s| s.status == SessionStatus::Running).count().to_string(),
+                    sessions::SessionCounts::of(running.iter().copied()).working.to_string(),
                 ),
                 (t("desk.today"), tokens),
                 (t("desk.low"), low.to_string()),

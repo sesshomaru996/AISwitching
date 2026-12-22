@@ -626,6 +626,31 @@ mod tests {
     }
 
     #[test]
+    fn runner_reports_exact_live_session() {
+        let root = crate::fsutil::TestDir::new();
+        let control = process_tests::control(&root.0);
+        let (_, mut entry) = fixture(Codex, Value::Null);
+        let instance = Uuid::new_v4();
+        entry.run.instance = Some(instance);
+        entry.run.session_id = Some("one".into());
+        entry.run.cwd = root.0.clone();
+        let id = entry.run.id;
+        control.registry.begin(&entry.run, "test");
+        control.registry.record(&entry.run);
+        control.state.lock().unwrap().entries.insert(id, entry);
+        assert_eq!(control.running_sessions(), [(Codex, Some(instance), "one".into())].into());
+        let mut rows = Vec::new();
+        control.apply_running_sessions(&mut rows);
+        assert_eq!(sessions::SessionCounts::of(&rows).working, 1);
+        control.state.lock().unwrap().entries.get_mut(&id).unwrap().run.approval = Some(json!({"kind":"question"}));
+        control.apply_running_sessions(&mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tab(), sessions::SessionTab::Waiting);
+        control.state.lock().unwrap().entries.get_mut(&id).unwrap().run.status = RunStatus::Completed;
+        assert!(control.running_sessions().is_empty());
+    }
+
+    #[test]
     fn restricted_chat_preserves_prompt_and_forces_plan_without_escalation() {
         use crate::remote::devices::Role;
         let prompt = "A **real** prompt\n  context: <example>  ";

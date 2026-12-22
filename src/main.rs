@@ -236,7 +236,7 @@ struct SwitchRequest {
 
 impl SwitchRequest {
     fn running(&self) -> impl Iterator<Item = &SessionSummary> {
-        self.sessions.iter().filter(|s| s.status == SessionStatus::Running)
+        self.sessions.iter().filter(|s| s.status.busy())
     }
 
     fn can_close(&self) -> bool {
@@ -887,7 +887,7 @@ impl App {
         std::thread::spawn(move || {
             let scan = process::targets(pid);
             let sessions = state.lock().unwrap().sessions.iter()
-                .filter(|s| s.tool == pid && (s.status == SessionStatus::Running || s.pid.is_some()))
+                .filter(|s| s.tool == pid && (s.status.busy() || s.pid.is_some()))
                 .cloned().collect();
             let _ = tx.send(SwitchEvent::Checked(SwitchRequest {
                 provider: pid, profile_id: id, profile_name, sessions,
@@ -2907,7 +2907,7 @@ fn refresh_session_worker_once(
     ctx: &egui::Context,
 ) {
     let now = Utc::now();
-    let procs = sessions::process::scan_processes();
+    monitor.record_scan(sessions::process::scan(true));
 
     let (history, profiles) = {
         let mut guard = core.lock().unwrap();
@@ -2915,8 +2915,10 @@ fn refresh_session_worker_once(
             let label = guard.vault.active(provider).and_then(|id| guard.vault.profiles().iter().find(|profile| profile.id == id)).map(|profile| profile.name.clone());
             (provider.slug().to_owned(), serde_json::json!(label))
         }).collect());
-        for pid in ALL_PROVIDERS {
-            guard.running_procs.insert(pid, procs.labels_for(pid));
+        if let Some(procs) = &monitor.processes {
+            for pid in ALL_PROVIDERS {
+                guard.running_procs.insert(pid, procs.labels_for(pid));
+            }
         }
         (
             guard.vault.switch_history().to_vec(),
@@ -2924,13 +2926,21 @@ fn refresh_session_worker_once(
         )
     };
 
-    let scanned = sessions::scan_all_sessions(&mut monitor.cache, scan_paths, &procs, &history, &profiles, now);
+    let inputs = sessions::ScanInputs {
+        processes: monitor.processes.as_ref(),
+        running: control.running_sessions(),
+        history: &history,
+        profiles: &profiles,
+        instance: None,
+    };
+    let mut scanned = sessions::scan_all_sessions(&mut monitor.cache, scan_paths, inputs, now);
+    control.apply_running_sessions(&mut scanned);
     let stats = sessions::compute_stats(&scanned);
     let changed={
         let mut c=core.lock().unwrap();
         let attention=scanned.iter().filter(|s|s.activity.attention() && s.status!=SessionStatus::Finished).count();
-        let changed=c.running_count!=stats.running_sessions || c.attention_count!=attention;
-        c.running_count=stats.running_sessions;
+        let changed=c.running_count!=stats.counts.working || c.attention_count!=attention;
+        c.running_count=stats.counts.working;
         c.attention_count=attention;
         changed.then(||c.tray_model())
     };

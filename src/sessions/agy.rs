@@ -1,7 +1,7 @@
 use crate::i18n::t;
 use super::{
-    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, determine_status,
-    file_mtime_utc, is_file_exclusively_locked, json_str, open_shared_readonly, parse_rfc3339,
+    EventKind, ParsedSession, SessionEvent, SessionSummary, TokenUsage, resolve_state,
+    file_mtime_utc, lock_liveness, json_str, open_shared_readonly, parse_rfc3339,
     Activity, truncate_text, update_time_bounds,
 };
 use crate::providers::ProviderId;
@@ -142,11 +142,11 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
             _ => parsed.activity,
         };
         match (step_type, v["status"].as_str().unwrap_or("")) {
-            (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => parsed.turn_active = false,
+            (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => parsed.set_turn(false),
             ("PLANNER_RESPONSE", "DONE") => {
-                parsed.turn_active = v["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+                parsed.set_turn(v["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()));
             }
-            (_, "RUNNING") | ("USER_INPUT" | "GENERIC", _) => parsed.turn_active = true,
+            (_, "RUNNING" | "WAITING_FOR_INPUT" | "WAITING_FOR_APPROVAL") | ("USER_INPUT" | "GENERIC", _) => parsed.set_turn(true),
             _ => {}
         }
 
@@ -288,7 +288,7 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
 pub fn scan_sessions(
     cache: &mut super::SummaryCache,
     gemini_dir: &Path,
-    agy_proc_running: bool,
+    inputs: &super::ScanInputs<'_>,
     now: DateTime<Utc>,
 ) -> Vec<SessionSummary> {
     if !gemini_dir.is_dir() {
@@ -333,7 +333,7 @@ pub fn scan_sessions(
                     continue;
                 }
 
-                let Ok((parsed, file_size)) = cache.read(&transcript_path, parse_transcript_bytes) else { continue; };
+                let Ok((parsed, file_size)) = cache.read(&transcript_path, now, parse_transcript_bytes) else { continue; };
 
                 let hist = history.get(&id);
                 let mtime = file_mtime_utc(&transcript_path);
@@ -347,8 +347,8 @@ pub fn scan_sessions(
                     .min();
 
                 let lock_path = root.join("presence").join(format!("{id}.lock"));
-                let has_lock = is_file_exclusively_locked(&lock_path);
-                let status = determine_status(parsed.turn_active, has_lock || agy_proc_running, mtime, now);
+                let liveness = inputs.liveness(ProviderId::Agy, &id, lock_liveness(&lock_path, false));
+                let (status, activity) = resolve_state(parsed.turn_active, parsed.activity, liveness, mtime, now);
 
                 let title = hist
                     .and_then(|h| h.display.clone())
@@ -363,12 +363,12 @@ pub fn scan_sessions(
                     project_dir,
                     started,
                     last_activity,
-                    status,
+                    status, liveness, tool_present: false, log_mtime: mtime,
                     instance: None,
                     profile_id: None,
                     agents: Vec::new(),
                     execution: parsed.execution,
-                    activity: parsed.activity,
+                    activity,
                     account_label: None,
                     title,
                     model: parsed.model,
@@ -419,8 +419,8 @@ pub fn scan_sessions(
                 .flatten()
                 .max();
             let lock_path = root.join("presence").join(format!("{id}.lock"));
-            let has_lock = is_file_exclusively_locked(&lock_path);
-            let status = determine_status(false, has_lock || agy_proc_running, last_activity, now);
+            let liveness = inputs.liveness(ProviderId::Agy, &id, lock_liveness(&lock_path, false));
+            let (status, activity) = resolve_state(false, Activity::Unknown, liveness, db_mtime, now);
             let title = hist
                 .and_then(|h| h.display.clone())
                 .unwrap_or_else(|| tr!("sessions.fallback", tool = crate::providers::ProviderId::Agy.display_name(), id = truncate_text(&id, 12)));
@@ -432,12 +432,12 @@ pub fn scan_sessions(
                 project_dir: hist.and_then(|h| h.workspace.clone()),
                 started: hist.and_then(|h| h.timestamp).or(last_activity),
                 last_activity,
-                status,
+                status, liveness, tool_present: false, log_mtime: db_mtime,
                 instance: None,
                 profile_id: None,
                 agents: Vec::new(),
                 execution: None,
-                activity: Activity::Unknown,
+                activity,
                 account_label: None,
                 title,
                 model: None,
@@ -525,7 +525,7 @@ mod tests {
         std::fs::copy(fixture_dir.join("history.jsonl"), cli_dir.join("history.jsonl")).unwrap();
 
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
-        let scanned = scan_sessions(&mut Default::default(), &tmp.0, false, now);
+        let scanned = scan_sessions(&mut Default::default(), &tmp.0, &Default::default(), now);
         assert_eq!(scanned.len(), 2);
 
         let full = scanned
@@ -534,7 +534,7 @@ mod tests {
             .unwrap();
         assert!(!full.partial_only);
         let recent = file_mtime_utc(full.log_path.as_ref().unwrap()).unwrap();
-        assert!(scan_sessions(&mut Default::default(), &tmp.0, true, recent)
+        assert!(scan_sessions(&mut Default::default(), &tmp.0, &Default::default(), recent)
             .iter()
             .all(|s| s.status != super::super::SessionStatus::Running));
         assert_eq!(full.note, None);

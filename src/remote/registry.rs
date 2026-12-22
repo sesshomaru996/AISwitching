@@ -63,6 +63,9 @@ impl Turn {
             } else {
                 SessionStatus::Finished
             },
+            liveness: if self.state == "running" { sessions::Liveness::Alive } else { sessions::Liveness::Unknown },
+            log_mtime: None,
+            tool_present: false,
             started: Some(self.time),
             last_activity: Some(self.time),
             partial_only: true,
@@ -73,7 +76,7 @@ impl Turn {
             model: None,
             agents: Vec::new(),
             execution: None,
-            activity: Default::default(),
+            activity: if self.state == "interrupted" { sessions::Activity::Interrupted } else { Default::default() },
             profile_id: None,
             note: None,
             tokens: Default::default(),
@@ -222,11 +225,16 @@ impl Registry {
                 "running" | "queued" => "Running",
                 "done" => "Completed",
                 "failed" => "Error",
+                "interrupted" => "Interrupted",
                 _ => continue,
             };
             if let Some(row) = row {
                 if turn.active() {
+                    if kind == "Running" && (row["activity"] == "Input" || row["activity"] == "Approval") {
+                        continue;
+                    }
                     row["activity"] = json!(kind);
+                    row["tab"] = json!(if approval { sessions::SessionTab::Waiting } else { sessions::SessionTab::Working });
                     row["status"] = json!("Running");
                 }
             } else {

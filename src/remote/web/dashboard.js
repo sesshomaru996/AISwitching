@@ -116,6 +116,7 @@
   const names = {codex:'Codex', claude:'Claude Code', agy:'Antigravity'};
   const states = {
     Approval: t('Chờ phê duyệt', 'Approval needed'), Input: t('Chờ phản hồi', 'Input needed'),
+    Uncertain: t('Không rõ', 'Unclear'), Interrupted: t('Dừng giữa chừng', 'Stopped mid-turn'),
     Error: t('Lỗi', 'Error'), Completed: t('Đã hoàn tất', 'Completed'), Running: t('Đang chạy', 'Running'),
   };
   const sessionHash = item => '#session/' + encodeURIComponent(item.tool) + '/' + encodeURIComponent(item.id);
@@ -133,7 +134,7 @@
       const kind = states[item.activity] ? item.activity : item.status === 'Finished' ? 'Completed' : item.status;
       const title = (names[item.tool] || item.tool) + ' · ' + (states[kind] || kind);
       latest.set(hash, {kind, at:item.at});
-      if (item.status !== 'Finished' && (kind === 'Running' || ['Input','Approval','Error'].includes(kind))) {
+      if (item.status !== 'Finished' && (kind === 'Running' || ['Uncertain','Input','Approval','Error'].includes(kind))) {
         const link = node('a', 'quick-session ' + kind);
         link.href = hash;
         link.append(node('strong', '', title), node('span', '', item.title || item.id.slice(-8)));
@@ -142,9 +143,9 @@
       }
       const before = previous?.get(hash);
       const justChanged = before ? before.kind !== kind || before.at !== item.at : previous !== null;
-      if (!justChanged || alerts.value === 'off' || !states[kind] || kind === 'Running') continue;
+      if (!justChanged || alerts.value === 'off' || !states[kind] || ['Running','Uncertain','Interrupted'].includes(kind)) continue;
       if (before?.kind === kind && kind !== 'Completed') continue;
-      if (!before && (!item.at || Date.parse(updated_at) - Date.parse(item.at) > 30000)) continue;
+      if (!before && !['Input','Approval'].includes(kind) && (!item.at || Date.parse(updated_at) - Date.parse(item.at) > 30000)) continue;
       if (kind === 'Completed' && item.activity !== 'Completed' && before?.kind !== 'Running') continue;
       toast(title, hash);
       // Keep private chat titles out of the OS notification center.

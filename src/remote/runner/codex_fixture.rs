@@ -87,7 +87,7 @@ enabled = false
     assert_eq!(run.status, RunStatus::Completed, "{run:?}");
     assert_eq!(run.output.trim(), "answer-1");
     let sid = run.session_id.unwrap();
-    let mut sessions = sessions::codex::scan_sessions(&mut Default::default(), &home, false, chrono::Utc::now());
+    let mut sessions = sessions::codex::scan_sessions(&mut Default::default(), &home, &Default::default(), chrono::Utc::now());
     assert_eq!(sessions.len(), 1);
     let mut session = sessions.pop().unwrap();
     assert_eq!(session.id, sid);

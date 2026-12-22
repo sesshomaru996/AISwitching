@@ -11,16 +11,16 @@ pub struct Bridge {
 pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value), Report(Value), Budget(Option<Value>) }
 
 fn activity_snapshot(sessions: &[sessions::SessionSummary], private: bool) -> Value {
+    let counts = sessions::SessionCounts::of(sessions);
     let cutoff = Utc::now() - chrono::Duration::hours(1);
     let sessions: Vec<_> = sessions.iter().filter(|s| {
-        s.status == SessionStatus::Running || s.last_activity.is_some_and(|at| at >= cutoff)
-            || (s.activity.attention() && s.status != SessionStatus::Finished)
+        !s.in_tab(sessions::SessionTab::Done) || s.last_activity.is_some_and(|at| at >= cutoff)
     }).take(200).map(|s| {
-        json!({"tool":s.tool.slug(), "id":s.scoped_id(), "status":s.status, "activity":s.activity,
+        json!({"tool":s.tool.slug(), "id":s.scoped_id(), "status":s.status, "tab":s.tab(), "activity":s.activity,
             "title":if private { String::new() } else { logs::mask_secrets(&s.title) },
             "execution":s.execution_label(private, Utc::now()), "at":s.last_activity})
     }).collect();
-    json!({"sessions":sessions,"updated_at":Utc::now(),"privacy":private})
+    json!({"sessions":sessions,"counts":counts,"updated_at":Utc::now(),"privacy":private})
 }
 
 fn quota_issue(state: &QuotaState) -> Option<&'static str> {
@@ -132,7 +132,7 @@ impl App {
                     if !value.is_object() || value.get("force").is_some_and(|v| !v.is_boolean()) { (400,json!({"error":"invalid switch request"})) }
                     else if let Some(pid)=found {
                         if self.pre_switch_rx.is_some() || self.modal.is_some() || self.desk.busy() { (409,json!({"reason":"desktop is busy"})) } else {
-                            let scan=process::targets(pid); let active=scan.is_err() || scan.as_ref().is_ok_and(|p|!p.is_empty()) || self.sessions_state.lock().unwrap().sessions.iter().any(|s|s.tool==pid && s.status==SessionStatus::Running);
+                            let scan=process::targets(pid); let active=scan.is_err() || scan.as_ref().is_ok_and(|p|!p.is_empty()) || self.sessions_state.lock().unwrap().sessions.iter().any(|s|s.tool==pid && s.status.busy());
                             let stage=process::start(self.core.lock().unwrap().settings.switch_policy, active, scan.as_ref().is_ok_and(|p|!p.is_empty() && p.iter().all(|p|p.stoppable)));
                             if stage==Stage::Confirm { (409,json!({"reason":"desktop policy requires closing processes on the desktop"})) }
                             else if stage==Stage::Ask && !force { (409,json!({"reason":"running processes require confirmation","force_allowed":true})) }

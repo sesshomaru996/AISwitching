@@ -1,5 +1,5 @@
 use super::*;
-use crate::sessions::format_token_count;
+use crate::sessions::{format_token_count, SessionTab, SessionCounts};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, os::windows::process::CommandExt};
 
@@ -52,19 +52,18 @@ impl Notes {
     }
 }
 
-#[derive(Default, PartialEq, Copy, Clone)]
+#[derive(PartialEq, Copy, Clone, Hash)]
 enum View {
-    #[default]
-    Working,
-    All,
+    Tab(SessionTab),
     Projects,
     History,
     Favorites,
     Archive,
 }
-impl View {
-    fn accepts(self, status: SessionStatus) -> bool {
-        self != Self::Working || matches!(status, SessionStatus::Running | SessionStatus::Idle)
+
+impl Default for View {
+    fn default() -> Self {
+        Self::Tab(SessionTab::Working)
     }
 }
 
@@ -72,6 +71,7 @@ impl SessionFilter {
     fn label(self) -> &'static str {
         match self {
             Self::Running => SessionStatus::Running.label(),
+            Self::Uncertain => SessionStatus::Uncertain.label(),
             Self::Waiting => t("sx.activity.wait"),
             Self::Completed => t("sx.activity.done"),
             Self::Idle => SessionStatus::Idle.label(),
@@ -195,7 +195,7 @@ fn title<'a>(s: &'a SessionSummary, note: Option<&'a Note>) -> &'a str {
 }
 
 fn status(ui: &mut egui::Ui, s: &SessionSummary) {
-    let tone = if s.activity.attention() || s.status == SessionStatus::Idle {
+    let tone = if s.activity.attention() || matches!(s.status, SessionStatus::Idle | SessionStatus::Uncertain) {
         ui_theme::Tone::Warning
     } else if s.status == SessionStatus::Running {
         ui_theme::Tone::Success
@@ -225,7 +225,7 @@ impl App {
     ) {
         self.reset_sessions();
         // Explicit history links may target finished sessions.
-        self.session_workspace.filters.view = View::All;
+        self.session_workspace.filters.view = View::Tab(SessionTab::All);
         self.session_tool_filter = tool;
         self.session_workspace.filters.profile = profile;
         self.session_workspace.filters.project = project;
@@ -321,8 +321,8 @@ impl App {
                 st.selected_truncated,
                 st.last_refreshed,
                 st.event_error.clone(),
-                st.stats.running_sessions,
-                st.stats.idle_sessions,
+                st.stats.counts.working,
+                st.stats.counts.open,
                 st.stats.total_tokens.effective_total(),
             )
         };
@@ -371,16 +371,44 @@ impl App {
             ws.checked.clear();
             ws.timeline = Default::default();
             if ws.filters.view == View::Projects {
-                ws.filters.view = View::All;
+                ws.filters.view = View::Tab(SessionTab::All);
             }
         }
         let today = Local::now().date_naive();
         let f = &mut ws.filters;
+        let mut filtered = sessions::filter_sessions(
+            &all,
+            &self.session_query,
+            self.session_tool_filter,
+            &self.session_status_filter,
+            |s, q| {
+                notes
+                    .get(s)
+                    .is_some_and(|n| n.alias.to_lowercase().contains(q) || n.tags.to_lowercase().contains(q))
+            },
+        );
+        filtered.retain(|s| {
+            (f.profile.is_none() || f.profile == s.profile_id)
+                && (f.model.is_none() || f.model == s.model)
+                && (f.period == 0 || f.period == age_bucket(s, today))
+                && f.paths.as_ref().is_none_or(|paths| s.log_path.as_ref().is_some_and(|p| paths.contains(p)))
+        });
+        let counts = SessionCounts::of(filtered.iter().copied().filter(|s| {
+            (f.paths.is_some() || !notes.get(s).is_some_and(|n| n.archived))
+                && f.project.as_ref().is_none_or(|p| s.project_dir.as_deref().unwrap_or("") == p)
+        }));
         let mut clear = false;
         ui.horizontal_wrapped(|ui| {
+            for (tab, label, count) in [
+                (SessionTab::Working, t("sx.working"), counts.working),
+                (SessionTab::Waiting, t("sx.needs_you"), counts.waiting),
+                (SessionTab::Open, t("sx.open"), counts.open),
+                (SessionTab::Done, t("sx.done"), counts.done),
+                (SessionTab::All, t("sx.all"), counts.all),
+            ] {
+                ui.selectable_value(&mut f.view, View::Tab(tab), format!("{label} ({count})"));
+            }
             for (view, label) in [
-                (View::Working, t("sx.working")),
-                (View::All, t("sx.all")),
                 (View::Projects, t("sx.projects")),
                 (View::History, t("sx.history")),
                 (View::Favorites, t("sx.favorites")),
@@ -456,20 +484,19 @@ impl App {
                     }
                     for st in [
                         SessionFilter::Running,
+                        SessionFilter::Uncertain,
                         SessionFilter::Waiting,
                         SessionFilter::Completed,
                         SessionFilter::Idle,
                         SessionFilter::Error,
                         SessionFilter::Finished,
                     ] {
-                        if f.view != View::Working || st != SessionFilter::Finished {
-                            let mut checked = statuses.contains(&st);
-                            if ui.checkbox(&mut checked, st.label()).changed() {
-                                if checked {
-                                    statuses.push(st);
-                                } else {
-                                    statuses.retain(|item| *item != st);
-                                }
+                        let mut checked = statuses.contains(&st);
+                        if ui.checkbox(&mut checked, st.label()).changed() {
+                            if checked {
+                                statuses.push(st);
+                            } else {
+                                statuses.retain(|item| *item != st);
                             }
                         }
                     }
@@ -514,7 +541,7 @@ impl App {
                         }
                     });
             }
-            if f.view == View::History {
+            if f.view == View::History || f.period != 0 {
                 let names = group_labels();
                 egui::ComboBox::from_id_salt("sx.period")
                     .selected_text(names[f.period])
@@ -530,29 +557,14 @@ impl App {
             self.reset_sessions();
             return;
         }
-        let mut filtered = sessions::filter_sessions(
-            &all,
-            &self.session_query,
-            self.session_tool_filter,
-            &self.session_status_filter,
-            |s, q| {
-                notes
-                    .get(s)
-                    .is_some_and(|n| n.alias.to_lowercase().contains(q) || n.tags.to_lowercase().contains(q))
-            },
-        );
         filtered.retain(|s| {
             let note = notes.get(s);
-            (f.paths.is_some() && f.view == View::All
-                || note.is_some_and(|n| n.archived) == (f.view == View::Archive))
-                && f.view.accepts(s.status)
-                && (f.view != View::Favorites || note.is_some_and(|n| n.favorite))
-                && (f.profile.is_none() || f.profile == s.profile_id)
-                && (f.model.is_none() || f.model == s.model)
-                && (f.period == 0 || f.period == age_bucket(s, today))
-                && f.paths
-                    .as_ref()
-                    .is_none_or(|paths| s.log_path.as_ref().is_some_and(|p| paths.contains(p)))
+            match f.view {
+                View::Tab(tab) => s.in_tab(tab) && (f.paths.is_some() || !note.is_some_and(|n| n.archived)),
+                View::Archive => note.is_some_and(|n| n.archived),
+                View::Favorites => note.is_some_and(|n| n.favorite && !n.archived),
+                _ => !note.is_some_and(|n| n.archived),
+            }
         });
         if f.view == View::Projects && f.project.is_none() {
             let mut projects: BTreeMap<&str, (usize, usize, u64)> = BTreeMap::new();
@@ -561,7 +573,7 @@ impl App {
                     .entry(s.project_dir.as_deref().unwrap_or(""))
                     .or_default();
                 group.0 += 1;
-                group.1 += usize::from(s.status == SessionStatus::Running);
+                group.1 += usize::from(s.in_tab(SessionTab::Working));
                 group.2 = group.2.saturating_add(s.tokens.effective_total());
             }
             if projects.is_empty() {
@@ -623,7 +635,7 @@ impl App {
                     let now = chrono::Utc::now();
                     let row_height = if !private && filtered.iter().any(|s| s.status != SessionStatus::Finished && s.execution.is_some()) { 98. } else { 80. };
                     let mut scroll = egui::ScrollArea::vertical()
-                        .id_salt(("sx.list", ws.filters.view as u8))
+                        .id_salt(("sx.list", ws.filters.view))
                         .max_height(height)
                         .auto_shrink([false, false]);
                     if let Some(index) = ws
@@ -1206,7 +1218,10 @@ impl App {
                     let settings = self.core.lock().unwrap().settings.remote.clone();
                     match self.session_control.submit(s, &ws.composer, false, &settings) {
                         Ok(_) => { ws.composer.clear(); ws.run_error = None; ws.send_confirm = false; }
-                        Err(e) if e == remote::runner::EXTERNAL_SESSION => { ws.send_confirm = true; ws.run_error = None; }
+                        Err(e) if e == remote::runner::EXTERNAL_SESSION => {
+                            ws.send_confirm = s.can_override_external();
+                            ws.run_error = (!ws.send_confirm).then(|| t("desktop.external").into());
+                        }
                         Err(e) => ws.run_error = Some(e),
                     }
                 }
@@ -1227,7 +1242,7 @@ impl App {
                 if ui.button(format!("{} {}", t("desktop.stop"), &run.id.to_string()[..8])).clicked() { self.session_control.cancel(run.id); }
             }
         });
-        if ws.send_confirm && !terminal_active && !slash_terminal {
+        if ws.send_confirm && s.can_override_external() && !terminal_active && !slash_terminal {
             ui.horizontal_wrapped(|ui| {
                 ui.label(t("desktop.external"));
                 if ui.button(t("desktop.send_anyway")).clicked() {
@@ -1525,10 +1540,7 @@ mod tests {
     #[test]
     fn working_is_default_and_never_includes_finished() {
         let view = Filters::default().view;
-        assert!(view.accepts(SessionStatus::Running));
-        assert!(view.accepts(SessionStatus::Idle));
-        assert!(!view.accepts(SessionStatus::Finished));
-        assert!(View::All.accepts(SessionStatus::Finished));
+        assert!(view == View::Tab(SessionTab::Working));
     }
 
     #[test]
@@ -1615,7 +1627,7 @@ mod tests {
             "../tests/fixtures/sessions/codex/rollout-2026-12-14T10-00-00-00000000-0000-7000-8000-000000000001.jsonl"
         );
         std::fs::write(&log, fixture).unwrap();
-        let mut records = sessions::codex::scan_sessions(&mut Default::default(), &temp.0, false, Utc::now());
+        let mut records = sessions::codex::scan_sessions(&mut Default::default(), &temp.0, &Default::default(), Utc::now());
         let s = records.pop().unwrap();
         let path = temp.0.join("notes.json");
         let mut notes = Notes::load(&path).unwrap();

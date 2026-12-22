@@ -24,7 +24,9 @@
 
   const VALID_PAGES = new Set(['overview', 'accounts', 'sessions', 'stats', 'settings']);
 
+  const interruptedLabel = tr('Dừng giữa chừng', 'Stopped mid-turn');
   const STATUS_LABELS = {
+    uncertain: tr('Không rõ', 'Unclear'),
     running: tr('Đang chạy', 'Running'),
     waiting: tr('Chờ phản hồi', 'Waiting'),
     completed: tr('Đã hoàn thành', 'Completed'),
@@ -658,12 +660,12 @@
       if (toolFilter && normTool(s.tool) !== toolFilter) return false;
       const st = normStatus(s.status);
       if (statuses.includes('working')) {
-        if (st !== 'running' && st !== 'idle') return false;
+        if (s.tab !== 'working') return false;
       } else if (statuses.includes('recent')) {
         const ts = s.last_activity ? new Date(s.last_activity).getTime() : 0;
         const recentWindowMs = 24 * 60 * 60 * 1000;
-        if (st !== 'running' && (!ts || Date.now() - ts > recentWindowMs)) return false;
-      } else if (statuses.length && !statuses.includes(sessionStatus(s))) return false;
+        if (st !== 'running' && st !== 'uncertain' && (!ts || Date.now() - ts > recentWindowMs)) return false;
+      } else if (statuses.length && !statuses.includes(sessionStatus(s)) && !(st === 'uncertain' && statuses.includes(st))) return false;
       if (query) {
         const hay = [
           s.title,
@@ -738,7 +740,7 @@
       const dot = document.createElement('span');
       const status = sessionStatus(s);
       dot.className = 'status-dot ' + (status || 'finished');
-      dot.title = STATUS_LABELS[status] || status;
+      dot.title = s.activity === 'Interrupted' ? interruptedLabel : STATUS_LABELS[status] || status;
 
       const badge = document.createElement('span');
       badge.className = 'tool-badge tool-' + key.tool;
@@ -911,7 +913,7 @@
       const status = sessionStatus(s);
       dot.className = 'status-dot ' + status;
       const txt = document.createElement('span');
-      txt.textContent = STATUS_LABELS[status] || status;
+      txt.textContent = s.activity === 'Interrupted' ? interruptedLabel : STATUS_LABELS[status] || status;
       stWrap.append(dot, txt);
       dom.sessionMeta.appendChild(stWrap);
     }
@@ -2821,7 +2823,7 @@
 
     const kpis = [
       {
-        label: tr('Phiên đang chạy', 'Running sessions'),
+        label: tr('Phiên đang làm', 'Working sessions'),
         value: formatNumber(ov.running ?? 0),
         sub: tr('Nhấn để mở danh sách phiên', 'Open session list'),
         accent: Number(ov.running) > 0 ? 'accent-success' : '',
@@ -4130,7 +4132,7 @@
     const statusMenu = $('session-status');
     const summary = statusMenu.querySelector('summary');
     const choices = {
-      working: tr('Phiên đang mở', 'Open sessions'),
+      working: tr('Đang làm', 'Working'),
       '': tr('Tất cả trạng thái', 'All statuses'),
       recent: tr('Gần đây', 'Recent'),
       ...STATUS_LABELS,
