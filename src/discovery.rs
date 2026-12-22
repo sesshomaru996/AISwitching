@@ -4,7 +4,8 @@ use settings::Detection;
 #[derive(Default)]
 pub(super) struct State {
     pub live: HashMap<ProviderId, Uuid>,
-    pub ignored: HashMap<ProviderId, String>,
+    pub identities: HashMap<ProviderId, String>,
+    ignored_unknown: HashMap<ProviderId, String>,
     pub fingerprints: HashMap<ProviderId, String>,
     pub stable: HashSet<ProviderId>,
 }
@@ -36,14 +37,154 @@ pub(super) fn stable_identity(provider: &dyn Provider, snapshot: &Snapshot) -> b
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Import {
+    Added(Uuid),
+    Updated(Uuid),
+    Unchanged(Uuid),
+    NotSignedIn,
+    NotRecognised(&'static str),
+    Skipped,
+    Failed(&'static str),
+}
+
+impl Import {
+    pub fn id(self) -> Option<Uuid> {
+        match self {
+            Self::Added(id) | Self::Updated(id) | Self::Unchanged(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+fn identity_hash(provider: &dyn Provider, snapshot: &Snapshot) -> Option<String> {
+    provider.identity(snapshot).key.map(|key| providers::fingerprint("identity", &key))
+}
+
+fn keep_saved(saved: &Snapshot, live: &Snapshot) -> bool {
+    // Do not revert a newer vault renewal, including when freshness is unknown.
+    match (expiry(&providers::profile_info(saved)), expiry(&providers::profile_info(live))) {
+        (Some(a), Some(b)) => a > b,
+        _ => saved != live,
+    }
+}
+
 impl AppCore {
+    fn ignored(&self, pid: ProviderId, key: &str) -> bool {
+        self.settings.ignored.get(&pid).is_some_and(|set| set.contains(key))
+    }
+
+    pub(super) fn ignore_current(&mut self, pid: ProviderId) {
+        if let Some(key) = self.discovery.identities.get(&pid) {
+            self.settings.ignored.entry(pid).or_default().insert(key.clone());
+            if settings::save_settings(&self.vault_root, &self.settings).is_err() {
+                self.set_notice(NoticeKind::Error, t("desk.save_error"));
+            }
+        } else if let Some(sig) = self.discovery.fingerprints.get(&pid) {
+            self.discovery.ignored_unknown.insert(pid, sig.clone());
+        }
+    }
+
+    pub(super) fn delete_profile(&mut self, pid: ProviderId, id: Uuid) -> anyhow::Result<()> {
+        // A damaged snapshot has no identity to remember, but must still be deletable.
+        if let Some(key) = self.vault.snapshot(id).ok().and_then(|s| identity_hash(self.provider(pid), &s)) {
+            let mut next = self.settings.clone();
+            next.ignored.entry(pid).or_default().insert(key);
+            settings::save_settings(&self.vault_root, &next)?;
+            self.settings = next;
+        }
+        self.vault.delete(id)
+    }
+
+    pub(super) fn save_explicit(&mut self, pid: ProviderId, id: Option<Uuid>, name: &str, live: Snapshot, active: bool) -> anyhow::Result<Uuid> {
+        let key = identity_hash(self.provider(pid), &live);
+        let provider: &dyn Provider = match pid {
+            ProviderId::Claude => &self.claude,
+            ProviderId::Codex => &self.codex,
+            ProviderId::Agy => &self.agy,
+        };
+        let id = self.vault.save_with_active(provider, id, name, live, active)?;
+        if let Some(key) = key {
+            self.clear_ignored(pid, &key)?;
+        }
+        self.discovery.ignored_unknown.remove(&pid);
+        Ok(id)
+    }
+
+    fn clear_ignored(&mut self, pid: ProviderId, key: &str) -> anyhow::Result<()> {
+        if self.ignored(pid, key) {
+            let mut next = self.settings.clone();
+            next.ignored.entry(pid).or_default().remove(key);
+            settings::save_settings(&self.vault_root, &next)?;
+            self.settings = next;
+        }
+        Ok(())
+    }
+
+    pub(super) fn unique_name(&self, pid: ProviderId, live: &Snapshot) -> String {
+        let base = suggested_profile_name(self.provider(pid), live);
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.vault.profiles().iter().any(|p| p.provider == pid && p.name.eq_ignore_ascii_case(&name)) {
+            name = format!("{base} ({n})");
+            n += 1;
+        }
+        name
+    }
+
+    pub(super) fn import_current(&mut self, pid: ProviderId, anyway: bool) -> Import {
+        match self.refresh_provider_status(pid) {
+            None if self.statuses[&pid].warning.is_some() => Import::Failed("import.read_error"),
+            None => Import::NotSignedIn,
+            Some(live) => self.import_snapshot(pid, live, anyway).unwrap_or(Import::Failed("import.save_error")),
+        }
+    }
+
+    pub(super) fn import_snapshot(&mut self, pid: ProviderId, live: Snapshot, anyway: bool) -> anyhow::Result<Import> {
+        if matches!(live, Snapshot::Agy { possibly_stale: true, .. }) {
+            return Ok(Import::NotRecognised("providers.agy.stale"));
+        }
+        if providers::profile_info(&live).auth_kind != "oauth" {
+            return Ok(Import::NotRecognised("import.endpoint"));
+        }
+        let provider = self.provider(pid);
+        // A refresh-token fingerprint alone does not identify a Codex account.
+        let Some(identity) = provider.identity(&live).key.filter(|k| pid != ProviderId::Codex || !k.starts_with("refresh:")) else {
+            return Ok(Import::NotRecognised("import.unknown"));
+        };
+        let key = providers::fingerprint("identity", &identity);
+        if !anyway && self.ignored(pid, &key) {
+            return Ok(Import::Skipped);
+        }
+        let result = if let Some(id) = self.vault.duplicate(provider, &live)? {
+            let saved = self.vault.snapshot(id)?;
+            if saved == live || keep_saved(&saved, &live) {
+                self.clear_ignored(pid, &key)?;
+                Import::Unchanged(id)
+            } else {
+                let name = self.vault.profiles().iter().find(|p| p.id == id).unwrap().name.clone();
+                self.save_explicit(pid, Some(id), &name, live, true)?;
+                Import::Updated(id)
+            }
+        } else {
+            let name = self.unique_name(pid, &live);
+            Import::Added(self.save_explicit(pid, None, &name, live, true)?)
+        };
+        self.discovery.live.insert(pid, result.id().unwrap());
+        Ok(result)
+    }
+
     pub(super) fn observe(&mut self, pid: ProviderId, snapshot: Option<&Snapshot>) {
         self.discovery.live.remove(&pid);
+        self.discovery.identities.remove(&pid);
         self.discovery.stable.remove(&pid);
         let Some(snapshot) = snapshot else {
             self.discovery.fingerprints.remove(&pid);
             return;
         };
+        if let Some(key) = identity_hash(self.provider(pid), snapshot) {
+            self.discovery.identities.insert(pid, key);
+        }
         let signature =
             providers::fingerprint("local", &serde_json::to_string(snapshot).unwrap_or_default());
         if self.discovery.fingerprints.insert(pid, signature.clone()).as_ref() == Some(&signature) {
@@ -86,7 +227,8 @@ impl AppCore {
                 .discovery
                 .fingerprints
                 .get(&pid)
-                .is_some_and(|f| self.discovery.ignored.get(&pid) != Some(f))
+                .is_some_and(|f| self.discovery.ignored_unknown.get(&pid) != Some(f))
+            && !self.discovery.identities.get(&pid).is_some_and(|key| self.ignored(pid, key))
     }
 
     pub(super) fn reconcile(&mut self, pid: ProviderId) -> anyhow::Result<()> {
@@ -119,14 +261,7 @@ impl AppCore {
             if !stable_identity(provider, &saved) {
                 return Ok(());
             }
-            // Do not revert a newer vault renewal to an older local token.
-            if let (Some(a), Some(b)) =
-                (expiry(&providers::profile_info(&saved)), expiry(&providers::profile_info(&live)))
-            {
-                if a > b {
-                    return Ok(());
-                }
-            } else if saved != live {
+            if keep_saved(&saved, &live) {
                 return Ok(());
             }
         }

@@ -132,14 +132,25 @@ impl App {
                     if !value.is_object() || value.get("force").is_some_and(|v| !v.is_boolean()) { (400,json!({"error":"invalid switch request"})) }
                     else if let Some(pid)=found {
                         if self.pre_switch_rx.is_some() || self.modal.is_some() || self.desk.busy() { (409,json!({"reason":"desktop is busy"})) } else {
-                            let scan=process::targets(pid); let active=scan.is_err() || scan.as_ref().is_ok_and(|p|!p.is_empty()) || self.sessions_state.lock().unwrap().sessions.iter().any(|s|s.tool==pid && s.status.busy());
-                            let stage=process::start(self.core.lock().unwrap().settings.switch_policy, active, scan.as_ref().is_ok_and(|p|!p.is_empty() && p.iter().all(|p|p.stoppable)));
+                            let policy = self.core.lock().unwrap().settings.switch_policy;
+                            let stage = if policy == Policy::Now {
+                                Stage::Switch
+                            } else {
+                                let scan = process::targets(pid);
+                                let active = scan.is_err() || scan.as_ref().is_ok_and(|p| !p.is_empty())
+                                    || self.sessions_state.lock().unwrap().sessions.iter().any(|s| s.tool == pid && s.status.busy());
+                                process::start(policy, active, scan.as_ref().is_ok_and(|p| !p.is_empty() && p.iter().all(|p| p.stoppable)))
+                            };
                             if stage==Stage::Confirm { (409,json!({"reason":"desktop policy requires closing processes on the desktop"})) }
                             else if stage==Stage::Ask && !force { (409,json!({"reason":"running processes require confirmation","force_allowed":true})) }
                             else {
-                                let (result, model)={ let mut c=self.core.lock().unwrap(); let result=c.switch_profile(pid,id); (result,c.tray_model()) };
-                                sync_tray_model(&self.tray,model);
-                                match result { Ok(_) => { quota_worker::after_switch(&self.core,&self.tray,ctx,pid,id); spawn_process_check(self.core.clone(),pid,ctx.clone()); (200,json!({"switched":true})) }, Err(_) => (409,json!({"reason":"switch failed or could not be verified"})) }
+                                if self.perform_switch_profile(pid, id, ctx, SwitchIntent::Manual) {
+                                    (200,json!({"switched":true}))
+                                } else if matches!(self.modal, Some(Modal::Unsaved { .. })) {
+                                    (409,json!({"reason":t("switch.unsaved")}))
+                                } else {
+                                    (409,json!({"reason":"switch failed or could not be verified"}))
+                                }
                             }
                         }
                     } else { (404,json!({"error":"profile not found"})) }

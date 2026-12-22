@@ -625,7 +625,7 @@ impl Vault {
         Ok(())
     }
 
-    pub fn switch(&mut self, provider: &dyn Provider, id: Uuid) -> Result<()> {
+    pub fn switch(&mut self, provider: &dyn Provider, id: Uuid, expected: Option<&Snapshot>) -> Result<()> {
         ensure!(self.profile(id)?.provider == provider.id(), crate::i18n::t("store.tool"));
         let mut next = self.index.clone();
         let mut tx = Transaction::default();
@@ -633,10 +633,10 @@ impl Vault {
         if let Some(active) = self.active(provider.id()).filter(|&a| self.profile(a).is_ok()) {
             let saved = self.snapshot(active)?;
             let identity = provider.identity(&saved);
-            if let Some(live) = provider.capture_optional()? {
-                let live_identity = provider.identity(&live);
+            if let Some(live) = expected {
+                let live_identity = provider.identity(live);
                 if identity.key.is_some() && identity.key == live_identity.key {
-                    self.stage_snapshot(&mut tx, active, &live)?;
+                    self.stage_snapshot(&mut tx, active, live)?;
                     let current = next.profiles.iter_mut().find(|p| p.id == active)
                         .context(crate::i18n::t("store.active"))?;
                     current.updated_at = Utc::now();
@@ -644,21 +644,23 @@ impl Vault {
                     current.plan = live_identity.plan;
                     let old_email = current.info.email.take();
                     let origin=current.info.origin.take();
-                    current.info = profile_info(&live);
+                    current.info = profile_info(live);
                     current.info.origin=origin;
                     if provider.id() == ProviderId::Agy && current.info.email.is_none() {
                         current.info.email = current.label.as_deref().and_then(agy::email_in).map(str::to_owned).or(old_email);
                     }
                     if active == id {
-                        destination = live;
+                        destination = live.clone();
                     }
-                } else if active == id && saved == live {
+                } else if active == id && &saved == live {
                     // With no stable identity, identical raw snapshots require no write-back.
-                    destination = live;
+                    destination = live.clone();
                 }
             }
         }
         provider.apply(&destination, &mut tx)?;
+        // Bind the staged transaction to the login the user approved, including logout.
+        ensure!(provider.capture_optional()?.as_ref() == expected, crate::i18n::t("fsutil.changed"));
         let now = Utc::now();
         let target_profile = next.profiles.iter_mut().find(|p| p.id == id)
             .ok_or_else(|| anyhow!(crate::i18n::t("store.target")))?;
@@ -1051,7 +1053,7 @@ mod tests {
         assert_eq!(dup, Some(id_b));
 
         // Switch back to A
-        vault.switch(&codex, id_a).unwrap();
+        vault.switch(&codex, id_a, codex.capture_optional().unwrap().as_ref()).unwrap();
         assert_eq!(std::fs::read(codex_dir.0.join("auth.json")).unwrap(), auth_a_v1);
         assert_eq!(vault.active(ProviderId::Codex), Some(id_a));
 
@@ -1059,7 +1061,7 @@ mod tests {
         std::fs::write(codex_dir.0.join("auth.json"), &auth_a_v2).unwrap();
 
         // Now switch to B -> A must be re-captured (write-back) before applying B
-        vault.switch(&codex, id_b).unwrap();
+        vault.switch(&codex, id_b, codex.capture_optional().unwrap().as_ref()).unwrap();
         assert_eq!(std::fs::read(codex_dir.0.join("auth.json")).unwrap(), auth_b);
         assert_eq!(vault.snapshot(id_a).unwrap(), Snapshot::Codex(auth_a_v2));
 
@@ -1124,12 +1126,12 @@ mod tests {
             )
             .unwrap();
 
-        vault.switch(&agy, id_a).unwrap();
+        vault.switch(&agy, id_a, agy.capture_optional().unwrap().as_ref()).unwrap();
         assert_eq!(vault.active(ProviderId::Agy), Some(id_a));
 
         // Inject credential write failure when switching to B
         agy.credentials.fail_write.set(true);
-        assert!(vault.switch(&agy, id_b).is_err());
+        assert!(vault.switch(&agy, id_b, agy.capture_optional().unwrap().as_ref()).is_err());
         assert_eq!(vault.active(ProviderId::Agy), Some(id_a));
         assert_eq!(
             std::fs::read(gemini_dir.0.join("jetski-standalone-oauth-token")).unwrap(),
@@ -1301,9 +1303,9 @@ mod tests {
         std::fs::write(codex_dir.0.join("auth.json"), &auth_b).unwrap();
         let id_b = vault.save(&codex, None, "Account B", codex.capture().unwrap()).unwrap();
 
-        vault.switch(&codex, id_a).unwrap();
+        vault.switch(&codex, id_a, codex.capture_optional().unwrap().as_ref()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
-        vault.switch(&codex, id_b).unwrap();
+        vault.switch(&codex, id_b, codex.capture_optional().unwrap().as_ref()).unwrap();
 
         let reloaded = Vault::load(vault_dir.0.clone()).unwrap();
         let codex_history: Vec<&SwitchHistoryEntry> = reloaded
@@ -1438,7 +1440,7 @@ mod tests {
         assert_eq!(vault.match_live_agy(&agy, &live), Some(id_a));
 
         // Switch from Bob (active) to Alice -> preserves live extra fields
-        vault.switch(&agy, id_a).unwrap();
+        vault.switch(&agy, id_a, agy.capture_optional().unwrap().as_ref()).unwrap();
         assert_eq!(vault.active(ProviderId::Agy), Some(id_a));
         let updated: serde_json::Value = serde_json::from_slice(
             &agy.credentials.read("gemini:antigravity-unified").unwrap().unwrap(),
@@ -1452,7 +1454,7 @@ mod tests {
         // Write failure during switch to Bob rolls back active profile and credential/backup
         let before_cred = agy.credentials.read("gemini:antigravity-unified").unwrap().unwrap();
         agy.credentials.fail_write.set(true);
-        assert!(vault.switch(&agy, id_b).is_err());
+        assert!(vault.switch(&agy, id_b, agy.capture_optional().unwrap().as_ref()).is_err());
         assert_eq!(vault.active(ProviderId::Agy), Some(id_a));
         assert_eq!(agy.credentials.read("gemini:antigravity-unified").unwrap().as_deref(), Some(before_cred.as_slice()));
         assert_eq!(std::fs::read(&backup).unwrap(), before_cred);

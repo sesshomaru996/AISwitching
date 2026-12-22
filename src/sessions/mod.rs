@@ -224,6 +224,12 @@ pub struct SessionCounts {
 }
 
 impl SessionCounts {
+    pub fn open_for_switch(sessions: &[SessionSummary], tool: ProviderId) -> usize {
+        let counts = Self::of(sessions.iter().filter(|s|
+            s.tool == tool && s.instance.is_none() && s.origin.is_none()));
+        counts.all - counts.done
+    }
+
     pub fn of<'a>(sessions: impl IntoIterator<Item = &'a SessionSummary>) -> Self {
         let mut counts = Self::default();
         for s in sessions {
@@ -1140,6 +1146,22 @@ mod tests {
             partial_only: false,
             note: None,
         }
+    }
+
+    #[test]
+    fn switch_counts_include_idle_but_exclude_instances_and_other_tools() {
+        use SessionStatus::*;
+        let mut rows = [Running, Uncertain, Idle, Finished, Running, Idle]
+            .map(|status| make_summary("fixture", status, Utc::now()));
+        rows[4].instance = Some(uuid::Uuid::new_v4());
+        rows[5].tool = ProviderId::Claude;
+        assert_eq!(SessionCounts::open_for_switch(&rows, ProviderId::Codex), 3);
+        let request = crate::SwitchRequest {
+            provider: ProviderId::Codex, profile_id: uuid::Uuid::new_v4(), profile_name: String::new(),
+            processes: vec![], sessions: vec![rows[0].clone()], scan_failed: false,
+        };
+        assert!(request.blocks_automatic());
+        assert!(crate::SwitchRequest { sessions: vec![], scan_failed: true, ..request }.blocks_automatic());
     }
 
     #[test]

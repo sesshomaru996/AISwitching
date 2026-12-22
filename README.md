@@ -41,8 +41,9 @@ Copy `ai-center.exe` to a stable location before enabling startup with Windows. 
 
 ## Start from Overview
 
+- **Overview → Import accounts on this PC** reads the current Codex, Claude Code and Antigravity logins once, without prompts. It adds or updates identified OAuth accounts, even if expired, and queues quota checks for added, updated and unchanged accounts, subject to provider pauses. Archived profiles stay archived. Stale fallback files and unknown identities are skipped. Use **Save current account** for API keys and endpoints.
 - **Review local logins** checks the three configured CLI homes. Select new accounts to import. **Add account** offers supported CLI login, local capture, endpoints and backups. Explicitly saving OAuth logins can trigger a quota check even with scheduling off.
-- **Settings → Local logins** defaults to **Detect & ask**. It checks for changes periodically and can synchronize an identified, matching login. **Auto import** also saves new identified OAuth logins after two stable reads, excluding known expired and stale fallback data. **Off** stops periodic detection.
+- **Settings → Local logins** defaults to **Auto import** on new installations. Existing settings keep their detection choice (or **Detect & ask** if missing). Ignored or deleted logins stay skipped across restarts. Choose **Import anyway** to restore one. **Detect & ask** can synchronize a matching login without adding new accounts. **Auto import** also saves new identified OAuth logins after two stable reads, excluding known expired and stale fallback data. **Off** stops periodic detection.
 - **In use** is the last observed matching login, distinct from **Last selected**. Logout does not delete a profile. **Details** shows origin, expiry, usage, pinning and grouping. **Archived → Details → Restore** reverses an archive; permanent deletion has no undo.
 - **Ctrl+K** searches commands, accounts and sessions. Left-click the tray for compact quotas and switching, double-click to open, right-click for the full menu. Privacy mode masks labels, not stored files.
 - **Sessions** offers live, project and history views with conversation, timeline, usage and details. Favorites, aliases, tags and archives leave the transcript intact. Configure notifications and quiet hours in Settings. In **Statistics**, select a period, calendar cell or session link to drill down; see [calculation details](docs/STATISTICS.md).
@@ -65,7 +66,9 @@ The built-in Codex and Claude login flows use temporary configuration directorie
 
 **API endpoints:** For Codex or Claude Code, save an existing endpoint configuration or add one manually. Verify the URL, model and key before switching. The CLI may send prompts and credentials to that server. Switching back to OAuth removes managed endpoint overrides; external environment variables may still take precedence.
 
-Select **Switch** on a profile or use the tray menu. If activity is detected, cancel, switch and restart sessions yourself, or review the process list and confirm closure. Remaining processes may be forcibly stopped, losing unsaved work. If a PID cannot be verified, close the affected CLI yourself. Check the account in a **new** CLI session afterward.
+Select **Switch** on a profile or use the tray menu. Switching is immediate by default. If your current OAuth login is unsaved, choose whether to save it first, switch without saving or cancel. The notice estimates how many open sessions still use the previous login. **Undo** restores the previous saved account for up to 60 seconds, unless you switch again for that tool or the live login changes.
+
+Existing **Ask every time** settings move to immediate switching once. To restore the prompt, select **Settings → Accounts & Switching → Running processes when switching → Ask every time**. The close policy is unchanged. When prompted, you can cancel, restart sessions yourself or review and confirm closure. Remaining processes may be forcibly stopped, losing unsaved work. If a PID cannot be verified, close the affected CLI yourself. Check the account in a **new** CLI session afterward.
 
 ## Monitor usage
 

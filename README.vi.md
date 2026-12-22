@@ -39,8 +39,9 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 
 ## Bắt đầu từ Tổng quan
 
+- **Tổng quan → Nhập tài khoản trên máy** đọc một lần thông tin đăng nhập hiện tại của Codex, Claude Code và Antigravity, không hỏi tên. Ứng dụng thêm hoặc cập nhật tài khoản OAuth xác định được danh tính, kể cả khi đã hết hạn. Hồ sơ đã lưu trữ vẫn nằm trong mục lưu trữ. Ứng dụng kiểm tra quota cho cả tài khoản mới, đã cập nhật và không thay đổi, trừ khi nhà cung cấp đang tạm dừng kiểm tra. Ứng dụng bỏ qua dữ liệu dự phòng có thể đã cũ và tài khoản chưa xác định được danh tính. Với khóa API hoặc điểm cuối, hãy dùng **Lưu tài khoản hiện tại**.
 - **Tổng quan → Xem đăng nhập cục bộ**: kiểm tra ba CLI, chọn các tài khoản mới rồi bấm **Nhập mục đã chọn**. Hoặc mở từng công cụ → **Thêm tài khoản** để chọn phương thức đăng nhập, hồ sơ API hoặc bản sao lưu. Khi bạn lưu trực tiếp một đăng nhập OAuth, app có thể kiểm tra quota ngay cả khi tắt lịch tự động.
-- **Cài đặt → Đăng nhập cục bộ**: mặc định **Phát hiện và hỏi** định kỳ kiểm tra vị trí đăng nhập của CLI, đồng bộ hồ sơ đã khớp khi có thông tin mới phù hợp, không tự lưu tài khoản mới. **Tự động nhập** chỉ lưu OAuth có định danh đủ mạnh, không phát hiện hết hạn và ổn định qua hai lần đọc. **Tắt** dừng kiểm tra nền. Không quét trình duyệt.
+- **Cài đặt → Đăng nhập cục bộ**: bản cài mới mặc định **Tự động nhập**. Bản cũ giữ lựa chọn hiện có, hoặc dùng **Phát hiện và hỏi** nếu chưa có thiết lập này. Chế độ hỏi chỉ đồng bộ hồ sơ đã khớp. Tài khoản đã bỏ qua hoặc xóa sẽ không tự xuất hiện lại sau khi khởi động lại. Chọn **Vẫn nhập** để nhập lại. **Tự động nhập** chỉ lưu OAuth có định danh đủ mạnh, không phát hiện hết hạn và ổn định qua hai lần đọc. **Tắt** dừng kiểm tra nền. Không quét trình duyệt.
 - **Đang dùng** là đăng nhập khớp trên máy ở lần kiểm tra cuối; **Đã chọn gần nhất** là lựa chọn trước đó. Đăng xuất CLI không xóa hồ sơ. Trong **Chi tiết**, xem nguồn, hạn đăng nhập, lịch sử quota, các phiên và thống kê; có thể ghim, đặt nhóm hoặc lưu trữ. Dùng **Đã lưu trữ → Chi tiết → Khôi phục** để hoàn tác. Xóa thật không có nút hoàn tác.
 - **Ctrl+K** tìm trang, phiên, lệnh và tài khoản. Nhấp trái biểu tượng khay để xem nhanh số phiên, quota và chọn tài khoản; nhấp đúp mở cửa sổ, nhấp phải mở menu đầy đủ. Chế độ riêng tư che thông tin trên giao diện, không mã hóa dữ liệu đã ghi.
 - **Phiên**: xem trực tiếp, theo dự án hoặc lịch sử. Chọn phiên để đọc hội thoại, dòng thời gian, mức sử dụng, lỗi và chi tiết. Tên riêng, thẻ và mục đã lưu trữ không sửa log CLI. Tùy chỉnh thông báo, giờ yên lặng và thời gian tối thiểu trong Cài đặt.
@@ -64,7 +65,9 @@ Luồng thêm tài khoản tích hợp của Codex và Claude dùng thư mục c
 
 **Endpoint API:** Với Codex hoặc Claude Code, lưu cấu hình endpoint hiện tại hoặc thêm thủ công. Kiểm tra URL, mô hình và khóa trước khi chuyển vì CLI có thể gửi nội dung và thông tin xác thực đến máy chủ đó. Khi trở lại OAuth, ứng dụng gỡ các tùy chỉnh endpoint do mình quản lý. Biến môi trường bên ngoài vẫn có thể được ưu tiên.
 
-Bấm **Chuyển** trên hồ sơ hoặc chọn từ khay hệ thống. Khi phát hiện hoạt động, bạn có thể hủy, chuyển rồi tự khởi động lại phiên, hoặc xem danh sách tiến trình và xác nhận đóng. Tiến trình chưa thoát có thể bị buộc dừng, gây mất dữ liệu chưa lưu. Nếu không xác minh được PID, hãy tự đóng CLI liên quan. Kiểm tra lại tài khoản trong **phiên CLI mới**.
+Bấm **Chuyển** trên hồ sơ hoặc chọn từ khay hệ thống. Mặc định, tài khoản được chuyển ngay. Nếu chưa lưu tài khoản OAuth đang dùng, bạn có thể lưu rồi chuyển, chuyển mà không lưu hoặc hủy. Thông báo sau khi chuyển cho biết số phiên ước tính vẫn dùng tài khoản trước. Nút **Hoàn tác** giúp trở về hồ sơ đã lưu trước đó trong 60 giây, trừ khi bạn đã chuyển lần nữa trên cùng công cụ hoặc thông tin đăng nhập đã thay đổi.
+
+Thiết lập **Hỏi mỗi lần** cũ được đổi sang chuyển ngay một lần duy nhất. Để bật lại, vào **Cài đặt → Tài khoản & Chuyển đổi → Tiến trình đang chạy khi chuyển tài khoản → Hỏi mỗi lần**. Chế độ đóng tiến trình không thay đổi. Khi được hỏi, bạn có thể hủy, tự khởi động lại phiên hoặc xem danh sách tiến trình và xác nhận đóng. Tiến trình chưa thoát có thể bị buộc dừng, gây mất dữ liệu chưa lưu. Nếu không xác minh được PID, hãy tự đóng CLI liên quan. Kiểm tra lại tài khoản trong **phiên CLI mới**.
 
 ## Theo dõi sử dụng
 

@@ -83,7 +83,7 @@ fn quick_model_change_only_updates_the_selected_endpoint() {
         vault.change_endpoint_model(provider, &original, "b", None).unwrap();
         assert!(!path.exists());
         assert!(vault.active(pid).is_none());
-        vault.switch(provider, id).unwrap();
+        vault.switch(provider, id, provider.capture_optional().unwrap().as_ref()).unwrap();
         let current = vault.profiles()[0].clone();
         assert_eq!(current.info.model.as_deref(), Some("b"));
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -151,7 +151,7 @@ fn discovery_checks_stability_workspace_and_logout() {
     core.refresh_provider_status(pid);
     assert_eq!(core.displayed_active_id(pid), None);
     assert_eq!(core.vault.profiles().len(), 2);
-    core.switch_profile(pid, a).unwrap();
+    core.switch_profile(pid, a, SwitchIntent::Manual).unwrap();
     assert_eq!(core.displayed_active_id(pid), Some(a));
 }
 
@@ -185,7 +185,7 @@ fn overview_probes_the_active_endpoint_without_sending_its_key() {
         let AppCore { vault, codex, .. } = &mut *c;
         let snapshot = manual_endpoint(ProviderId::Codex, "local", &base, "private-key", "test-model").unwrap();
         let id = vault.save_with_active(codex, None, "local", snapshot, false).unwrap();
-        vault.switch(codex, id).unwrap();
+        vault.switch(codex, id, codex.capture_optional().unwrap().as_ref()).unwrap();
         c.refresh_provider_status(ProviderId::Codex);
         assert_eq!(c.displayed_active_id(ProviderId::Codex), Some(id));
     }
@@ -517,4 +517,190 @@ fn settings_zones_and_remote_render_in_both_themes_at_minimum_size() {
             }
         }
     }
+}
+
+#[test]
+fn explicit_import_preserves_metadata_and_never_reverts_renewal() {
+    use discovery::Import::*;
+    let dir = fsutil::TestDir::new();
+    let mut c = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    let pid = ProviderId::Claude;
+    assert_eq!(c.import_current(pid, false), NotSignedIn);
+    claude_fixture(&c, "a", 1);
+    let Added(id) = c.import_current(pid, false) else { panic!("expired login not imported") };
+    assert_eq!(c.vault.profiles()[0].name, "fixture@example.test");
+    assert_eq!(c.import_current(pid, false), Unchanged(id));
+    claude_fixture(&c, "b", 1);
+    assert!(matches!(c.import_current(pid, false), Added(_)));
+    assert_eq!(c.vault.profiles()[1].name, "fixture@example.test (2)");
+    c.vault.update_metadata(id, "Work", Some("note".into()), ColorTag::Blue).unwrap();
+    c.settings.archived.insert(id);
+    claude_fixture(&c, "a", 2200000000000);
+    assert_eq!(c.import_current(pid, false), Updated(id));
+    let p = &c.vault.profiles()[0];
+    assert_eq!(p.name, "Work");
+    assert_eq!(p.note.as_deref(), Some("note"));
+    assert_eq!(p.color_tag, ColorTag::Blue);
+    assert!(c.settings.archived.contains(&id));
+    let newer = c.claude.capture().unwrap();
+    claude_fixture(&c, "a", 2100000000000);
+    assert_eq!(c.import_current(pid, false), Unchanged(id));
+    assert!(c.vault.snapshot(id).unwrap() == newer);
+}
+
+#[test]
+fn explicit_import_rejects_unknown_stale_endpoint_and_unreadable_logins() {
+    use discovery::Import::*;
+    let dir = fsutil::TestDir::new();
+    let mut c = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    claude_fixture(&c, "a", 1);
+    std::fs::remove_file(c.claude.global().unwrap()).unwrap();
+    assert_eq!(c.import_current(ProviderId::Claude, false), NotRecognised("import.unknown"));
+    std::fs::create_dir_all(&c.codex.0).unwrap();
+    let path = c.codex.0.join("auth.json");
+    std::fs::write(&path, br#"{"OPENAI_API_KEY":"fixture"}"#).unwrap();
+    assert_eq!(c.import_current(ProviderId::Codex, false), NotRecognised("import.endpoint"));
+    std::fs::write(&path, b"invalid").unwrap();
+    assert_eq!(c.import_current(ProviderId::Codex, false), Failed("import.read_error"));
+    let stale = Snapshot::Agy {
+        primary: b"{}".to_vec(), unified: None, source: providers::AgySource::File, possibly_stale: true,
+    };
+    assert_eq!(c.import_snapshot(ProviderId::Agy, stale, true).unwrap(), NotRecognised("providers.agy.stale"));
+    assert!(c.vault.profiles().is_empty());
+    std::fs::write(c.claude.global().unwrap(), br#"{"oauthAccount":{"accountUuid":"x","organizationName":"Team"}}"#).unwrap();
+    assert!(matches!(c.import_current(ProviderId::Claude, false), Added(_)));
+    assert_eq!(c.vault.profiles()[0].name, "Team");
+}
+
+#[test]
+fn damaged_profile_can_be_deleted() {
+    let dir = fsutil::TestDir::new();
+    let mut c = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    claude_fixture(&c, "a", 2100000000000);
+    let discovery::Import::Added(id) = c.import_current(ProviderId::Claude, false) else { panic!("not imported") };
+    let snapshot = c.vault_root.join("profiles").join(id.to_string()).join("snapshot.dpapi");
+    std::fs::write(&snapshot, b"damaged").unwrap();
+    assert!(c.vault.snapshot(id).is_err());
+    c.delete_profile(ProviderId::Claude, id).unwrap();
+    assert!(c.vault.profiles().is_empty() && !snapshot.exists());
+}
+
+#[test]
+fn ignored_and_deleted_identities_survive_restart_and_explicit_import_clears_them() {
+    use discovery::Import::*;
+    let dir = fsutil::TestDir::new();
+    let paths = || fixture(&dir.0);
+    let reload = || AppCore::new(paths(), settings::load_settings(&paths().vault_root));
+    let mut c = reload();
+    let pid = ProviderId::Claude;
+    claude_fixture(&c, "deleted", 2100000000000);
+    let id = c.import_current(pid, false).id().unwrap();
+    claude_fixture(&c, "ignored", 2100000000000);
+    c.refresh_provider_status(pid);
+    c.ignore_current(pid);
+    c.delete_profile(pid, id).unwrap();
+    let mut c = reload();
+    assert_eq!(c.settings.ignored[&pid].len(), 2);
+    assert!(!serde_json::to_string(&c.settings.ignored).unwrap().contains("demo"));
+    for org in ["deleted", "ignored"] {
+        claude_fixture(&c, org, 2200000000000);
+        for _ in 0..2 {
+            c.refresh_provider_status(pid);
+            c.reconcile(pid).unwrap();
+        }
+        assert!(!c.pending_local(pid));
+        assert_eq!(c.import_current(pid, false), Skipped);
+    }
+    assert!(c.vault.profiles().is_empty());
+    assert!(matches!(c.import_current(pid, true), Added(_)));
+    assert!(matches!(reload().import_current(pid, false), Unchanged(_)));
+    claude_fixture(&c, "deleted", 2200000000000);
+    c.save_explicit(pid, None, "manual", c.claude.capture().unwrap(), false).unwrap();
+    assert!(reload().settings.ignored[&pid].is_empty());
+}
+
+#[test]
+fn undo_uses_actual_live_login_and_rejects_external_changes_or_expiry() {
+    use switching::{SwitchIntent::*, SwitchOutcome::*};
+    let dir = fsutil::TestDir::new();
+    let mut c = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    let pid = ProviderId::Claude;
+    claude_fixture(&c, "a", 2100000000000);
+    let a = c.import_current(pid, false).id().unwrap();
+    claude_fixture(&c, "b", 2100000000000);
+    let b = c.import_current(pid, false).id().unwrap();
+    claude_fixture(&c, "a", 2100000000000);
+    assert!(matches!(c.switch_profile(pid, b, Manual).unwrap(), Switched(_)));
+    assert!(matches!(c.switch_profile(pid, a, Undo).unwrap(), Switched(_)));
+    assert_eq!(c.displayed_active_id(pid), Some(a));
+    assert!(!c.switches.contains_key(&pid));
+    c.switch_profile(pid, b, Manual).unwrap();
+    claude_fixture(&c, "outside", 2100000000000);
+    assert!(c.switch_profile(pid, a, Undo).is_err());
+    assert_eq!(c.displayed_active_id(pid), None);
+    claude_fixture(&c, "b", 2100000000000);
+    c.switches.get_mut(&pid).unwrap().started -= Duration::from_secs(61);
+    assert!(c.switch_profile(pid, a, Undo).is_err());
+    assert_eq!(c.displayed_active_id(pid), Some(b));
+}
+
+#[test]
+fn unsaved_login_requires_a_choice_bound_to_the_live_snapshot() {
+    use switching::{SwitchIntent::*, SwitchOutcome::*};
+    let dir = fsutil::TestDir::new();
+    let mut c = AppCore::new(fixture(&dir.0), Ok(Default::default()));
+    let pid = ProviderId::Claude;
+    claude_fixture(&c, "saved", 2100000000000);
+    let id = c.import_current(pid, false).id().unwrap();
+    claude_fixture(&c, "outside", 2100000000000);
+    let original = c.claude.capture().unwrap();
+    for policy in [Policy::Ask, Policy::Close, Policy::Now] {
+        c.settings.switch_policy = policy;
+        assert!(matches!(c.switch_profile(pid, id, Manual).unwrap(), Unsaved(_)));
+        assert!(original == c.claude.capture().unwrap());
+    }
+    let Unsaved(signature) = c.switch_profile(pid, id, Manual).unwrap() else { panic!() };
+    claude_fixture(&c, "changed", 2100000000000);
+    assert!(c.switch_profile(pid, id, Confirmed { signature, save: false }).is_err());
+    let Unsaved(signature) = c.switch_profile(pid, id, Manual).unwrap() else { panic!() };
+    c.switch_profile(pid, id, Confirmed { signature, save: true }).unwrap();
+    assert_eq!(c.vault.profiles().len(), 2);
+    assert_eq!(c.displayed_active_id(pid), Some(id));
+    claude_fixture(&c, "outside", 2100000000000);
+    let Unsaved(signature) = c.switch_profile(pid, id, Manual).unwrap() else { panic!() };
+    c.switch_profile(pid, id, Confirmed { signature, save: false }).unwrap();
+    assert_eq!(c.vault.profiles().len(), 2);
+    assert_eq!(c.displayed_active_id(pid), Some(id));
+}
+
+#[test]
+fn import_queues_manual_quota_even_when_archived_but_obeys_pauses() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0), MIN_WINDOW_SIZE, Ok(Default::default()),
+    );
+    let pid = ProviderId::Claude;
+    {
+        let mut c = app.core.lock().unwrap();
+        assert!(!c.settings.auto_check_quota);
+        // Own the worker queue so no HTTP worker is started.
+        assert!(c.scheduler.enqueue(pid, Uuid::nil(), true, false));
+    }
+    for expiry in [2100000000000, 2200000000000, 2200000000000] {
+        claude_fixture(&app.core.lock().unwrap(), "a", expiry);
+        app.import_one(pid, false, &ctx);
+        let mut c = app.core.lock().unwrap();
+        let id = c.displayed_active_id(pid).unwrap();
+        assert_eq!(c.scheduler.next_job(pid), Some((id, false)));
+        assert!(c.quota_loading.remove(&id));
+        c.settings.archived.insert(id);
+    }
+    app.core.lock().unwrap().scheduler.providers.entry(pid).or_default().rate_limited_until =
+        Some(Utc::now() + chrono::Duration::hours(1));
+    app.import_one(pid, false, &ctx);
+    let mut c = app.core.lock().unwrap();
+    assert_eq!(c.scheduler.next_job(pid), Some((Uuid::nil(), true)));
+    assert!(c.quota_loading.is_empty());
 }

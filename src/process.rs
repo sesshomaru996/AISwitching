@@ -9,7 +9,7 @@ use windows_sys::Win32::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum Policy { #[default] Ask, Close, Now }
+pub enum Policy { Ask, Close, #[default] Now }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Choice { #[default] Cancel, Close, Now }

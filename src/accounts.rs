@@ -223,6 +223,7 @@ impl App {
                                 .size(15.0)
                                 .color(ui.visuals().text_color()),
                         );
+                        self.import_button(ui);
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(t("ui.add_hint"))

@@ -91,6 +91,7 @@ mod tests {
         std::fs::write(&path, [0; 10]).unwrap();
         assert_eq!(startup(&dir.0), [("settings.json", "recovery.restored")]);
         let loaded = crate::settings::load_settings(&dir.0).unwrap();
+        assert_eq!(loaded.detection, crate::settings::Detection::Off);
         assert!(loaded.compact && !loaded.remote.enabled && loaded.remote.token.is_empty());
         assert!(startup(&dir.0).is_empty());
         std::fs::write(&path, b"broken").unwrap();

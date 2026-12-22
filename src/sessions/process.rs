@@ -138,10 +138,6 @@ pub fn parse_powershell_pid_cmdlines(output: &str) -> HashMap<u32, String> {
     map
 }
 
-pub fn scan_processes() -> ProcessSnapshot {
-    scan(false).unwrap_or_default()
-}
-
 pub fn scan(strict: bool) -> anyhow::Result<ProcessSnapshot> {
     let raw = snapshot_candidate_processes()?;
     let cmdlines = if raw.is_empty() { Ok(HashMap::new()) } else { query_cmdlines_hidden() };

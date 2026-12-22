@@ -15,6 +15,7 @@ pub(super) enum SettingsZone {
 #[derive(Default)]
 pub(super) struct Desk {
     pub auto: Option<Uuid>,
+    pub imports: Vec<(ProviderId, discovery::Import)>,
     pub new_accounts: Vec<Uuid>,
     review: Option<Vec<(ProviderId, String, String, bool)>>,
 
@@ -267,6 +268,66 @@ impl App {
                 });
             });
     }
+    pub(super) fn import_button(&mut self, ui: &mut egui::Ui) {
+        if ui.button(t("import.pc")).clicked() {
+            self.desk.imports.clear();
+            for pid in ALL_PROVIDERS {
+                self.import_one(pid, false, ui.ctx());
+            }
+        }
+    }
+
+    pub(super) fn import_one(&mut self, pid: ProviderId, anyway: bool, ctx: &egui::Context) {
+        let (outcome, profile) = {
+            let mut c = self.core.lock().unwrap();
+            let outcome = c.import_current(pid, anyway);
+            let profile = outcome.id().and_then(|id| c.vault.profiles().iter().find(|p| p.id == id)).cloned();
+            (outcome, profile)
+        };
+        if let Some(row) = self.desk.imports.iter_mut().find(|r| r.0 == pid) {
+            row.1 = outcome;
+        } else {
+            self.desk.imports.push((pid, outcome));
+        }
+        if let Some(profile) = profile {
+            self.sync_tray();
+            self.start_quota_check(&profile, ctx);
+        }
+    }
+
+    pub(super) fn import_results(&mut self, ui: &mut egui::Ui) {
+        use discovery::Import::*;
+        let mut retry = None;
+        let mut close = false;
+        for &(pid, outcome) in &self.desk.imports {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(pid.display_name());
+                ui.label(t(match outcome {
+                    Added(_) => "import.added",
+                    Updated(_) => "import.updated",
+                    Unchanged(_) => "import.unchanged",
+                    NotSignedIn => "import.absent",
+                    NotRecognised(key) | Failed(key) => key,
+                    Skipped => "import.skipped",
+                }));
+                if outcome.id().is_some_and(|id| self.core.lock().unwrap().settings.archived.contains(&id)) {
+                    ui.weak(t("import.archived"));
+                }
+                if outcome == Skipped && ui.push_id(pid, |ui| ui.button(t("import.anyway"))).inner.clicked() {
+                    retry = Some(pid);
+                }
+                if pid == ALL_PROVIDERS[0] && ui.small_button(t("ui.close")).clicked() {
+                    close = true;
+                }
+            });
+        }
+        if close {
+            self.desk.imports.clear();
+        } else if let Some(pid) = retry {
+            self.import_one(pid, true, ui.ctx());
+        }
+    }
+
     pub(super) fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::ScrollArea::vertical().id_salt("home").show(ui, |ui| self.overview_body(ui, ctx));
     }
@@ -278,6 +339,7 @@ impl App {
                 if ui.add(ui_theme::primary_button(t("ui.check_now"))).clicked() {
                     let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
                 }
+                self.import_button(ui);
                 if !self.stats.privacy && ui.button(t("desk.check")).clicked() {
                     let mut c = self.core.lock().unwrap();
                     c.refresh_all_statuses();
@@ -302,6 +364,22 @@ impl App {
                 }
             });
         });
+        let suggest = {
+            let c = self.core.lock().unwrap();
+            !c.settings.auto_suggestion_dismissed && c.settings.detection != settings::Detection::Auto
+        };
+        if suggest {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("import.suggest"));
+                let enable = ui.button(t("desk.auto")).clicked();
+                if enable || ui.button(t("ui.close")).clicked() {
+                    self.edit_preferences(|s| {
+                        s.auto_suggestion_dismissed = true;
+                        if enable { s.detection = settings::Detection::Auto; }
+                    });
+                }
+            });
+        }
         ui.add_space(8.);
         let sessions = self.sessions_state.lock().unwrap().sessions.clone();
         let mut running: Vec<_> = sessions
@@ -604,9 +682,7 @@ impl App {
             }
             if ui.button(t("desk.ignore")).clicked() {
                 let mut c = self.core.lock().unwrap();
-                if let Some(sig) = c.discovery.fingerprints.get(&pid).cloned() {
-                    c.discovery.ignored.insert(pid, sig);
-                }
+                c.ignore_current(pid);
             }
         });
     }

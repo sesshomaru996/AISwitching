@@ -7,6 +7,8 @@ mod accounts;
 mod endpoint;
 mod cockpit;
 mod discovery;
+mod switching;
+use switching::SwitchIntent;
 #[cfg(test)]
 mod desktop_tests;
 mod launch;
@@ -239,6 +241,10 @@ impl SwitchRequest {
         self.sessions.iter().filter(|s| s.status.busy())
     }
 
+    fn blocks_automatic(&self) -> bool {
+        self.scan_failed || !self.processes.is_empty() || !self.sessions.is_empty()
+    }
+
     fn can_close(&self) -> bool {
         !self.scan_failed && !self.processes.is_empty() && self.processes.iter().all(|p| p.stoppable)
     }
@@ -293,6 +299,7 @@ fn agy_missing_and_read_error_are_distinct() {
 }
 
 enum Modal {
+    Unsaved { pid: ProviderId, id: Uuid, signature: String },
     AgySaveError(String),
     SaveCurrent {
         provider: ProviderId,
@@ -339,6 +346,7 @@ enum Modal {
 
 struct AppCore {
     discovery: discovery::State,
+    switches: HashMap<ProviderId, switching::SwitchNotice>,
     tray_switch: Option<(ProviderId, Uuid)>,
     vault_root: PathBuf,
     vault: Vault,
@@ -397,7 +405,7 @@ impl AppCore {
                     kind: NoticeKind::Warning,
                     text: tr!("main.settings_error", error=format!("{err:#}")),
                 };
-                AppSettings::default()
+                AppSettings { detection: settings::Detection::Off, ..Default::default() }
             }
         };
 
@@ -418,6 +426,7 @@ impl AppCore {
         });
         let mut core = Self {
             discovery: discovery::State::default(),
+            switches: HashMap::new(),
             tray_switch: None,
             vault_root: paths.vault_root,
             vault,
@@ -457,12 +466,12 @@ impl AppCore {
         }
     }
 
-    fn refresh_provider_status(&mut self, pid: ProviderId) {
+    fn refresh_provider_status(&mut self, pid: ProviderId) -> Option<Snapshot> {
         let (mut status, snapshot) = self.provider(pid).detect();
         self.observe(pid, snapshot.as_ref());
-        if let Some(live @ Snapshot::Agy { source, possibly_stale, .. }) = snapshot {
-            status.label = self.vault.agy_label(&live, status.label);
-            if possibly_stale && status.warning.is_none() {
+        if let Some(live @ Snapshot::Agy { source, possibly_stale, .. }) = snapshot.as_ref() {
+            status.label = self.vault.agy_label(live, status.label);
+            if *possibly_stale && status.warning.is_none() {
                 status.warning = Some(t("providers.agy.stale").into());
             }
             if !self.discovery.stable.contains(&pid) {
@@ -482,6 +491,7 @@ impl AppCore {
         if pid == ProviderId::Codex {
             self.codex_mode = self.codex.mode().ok();
         }
+        snapshot
     }
 
     fn set_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
@@ -548,7 +558,7 @@ impl AppCore {
         model
     }
 
-    fn switch_profile(&mut self, pid: ProviderId, id: Uuid) -> anyhow::Result<String> {
+    fn commit_switch(&mut self, pid: ProviderId, id: Uuid, live: Option<&Snapshot>) -> anyhow::Result<String> {
         let profile_name = self
             .vault
             .profiles()
@@ -559,11 +569,12 @@ impl AppCore {
 
         self.record_decision(pid, Some(id), "route.requested");
         let result = match pid {
-            ProviderId::Codex => self.vault.switch(&self.codex, id),
-            ProviderId::Claude => self.vault.switch(&self.claude, id),
-            ProviderId::Agy => self.vault.switch(&self.agy, id),
+            ProviderId::Codex => self.vault.switch(&self.codex, id, live),
+            ProviderId::Claude => self.vault.switch(&self.claude, id, live),
+            ProviderId::Agy => self.vault.switch(&self.agy, id, live),
         };
         self.refresh_provider_status(pid);
+        if result.is_ok() { self.switches.remove(&pid); }
         let verified = result.is_ok() && self.displayed_active_id(pid) == Some(id);
         self.record_decision(pid, None, if verified { "route.switched" } else { "route.failed" });
         match result {
@@ -822,18 +833,7 @@ impl App {
                 core.set_notice(NoticeKind::Warning,t("fsutil.changed"));
                 return;
             }
-            let AppCore {
-                vault,
-                codex,
-                claude,
-                agy,
-                ..
-            } = &mut *core;
-            let result = match pid {
-                ProviderId::Codex => vault.save(codex, None, &suggested_name, live),
-                ProviderId::Claude => vault.save(claude, None, &suggested_name, live),
-                ProviderId::Agy => vault.save(agy, None, &suggested_name, live),
-            };
+            let result = core.save_explicit(pid, None, &suggested_name, live, true);
             core.refresh_provider_status(pid);
             let new_id=result.as_ref().ok().copied();
             match result {
@@ -880,6 +880,10 @@ impl App {
             if core.settings.privacy {cockpit::alias(id)}else{name}
         };
 
+        if self.desk.auto.is_none() && self.core.lock().unwrap().settings.switch_policy == Policy::Now {
+            self.perform_switch_profile(pid, id, ctx, SwitchIntent::Manual);
+            return;
+        }
         let state = Arc::clone(&self.sessions_state);
         let (tx, rx) = mpsc::channel();
         self.pre_switch_rx = Some(rx);
@@ -895,28 +899,6 @@ impl App {
             }));
             ctx.request_repaint();
         });
-    }
-
-    fn perform_switch_profile(&self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
-        let (res, model) = {
-            let mut core = self.core.lock().unwrap();
-            if core.settings.archived.contains(&id){return}
-            let res = core.switch_profile(pid, id).map_err(|e| format!("{e:#}"));
-            let model = core.tray_model();
-            (res, model)
-        };
-        sync_tray_model(&self.tray, model);
-        match res {
-            Ok(name) => {
-                quota_worker::after_switch(&self.core, &self.tray, ctx, pid, id);
-                let (title, body) = format_switch_notification(pid, if self.core.lock().unwrap().settings.privacy { "•••" } else { &name });
-                show_tray_balloon(&self.tray, &title, &body, false);
-            }
-            Err(err) => {
-                show_tray_balloon(&self.tray, t("main.failed"), if self.stats.privacy {t("desk.unverified")}else{&err}, true);
-            }
-        }
-        spawn_process_check(Arc::clone(&self.core), pid, ctx.clone());
     }
 
     fn start_isolated_login(&mut self, pid: ProviderId, mode: LoginMode, ctx: &egui::Context) {
@@ -960,24 +942,24 @@ impl App {
                         let protected = self.session_control.sessions.read().unwrap().iter().any(|s|
                             s.origin.is_none() && s.tool == request.provider && s.instance.is_none() && s.status != SessionStatus::Finished
                             && s.project_dir.as_deref().is_some_and(|path| c.settings.protected_projects.contains(&launch::project_key(s.tool, path))));
-                        if protected || active || !request.sessions.is_empty() || c.vault.active(request.provider)!=Some(from)
+                        if protected || request.blocks_automatic() || c.vault.active(request.provider)!=Some(from)
                             || c.settings.switch_mode(from)!=scheduler::SwitchMode::Automatic
                             || !quota_worker::eligible_auto(&c,request.provider,from,request.profile_id)
                             || !quota_worker::recommendation(&c,request.provider).is_some_and(|s|s.from==from && s.to==request.profile_id){
                             let reason = if protected { "aff.protected" } else if request.scan_failed { "route.scan" }
-                                else if active || !request.sessions.is_empty() { "route.busy" }
+                                else if request.blocks_automatic() { "route.busy" }
                                 else { "route.changed" };
                             c.record_decision(request.provider, Some(request.profile_id), reason);
                             c.set_notice(NoticeKind::Warning,t("desk.skipped"));
                             return;
                         }
                         drop(c);
-                        self.perform_switch_profile(request.provider,request.profile_id,ctx);
+                        self.perform_switch_profile(request.provider, request.profile_id, ctx, SwitchIntent::Automatic(from));
                         return;
                     }
                     let stage = process::start(policy, active, request.can_close());
                     if stage == Stage::Switch {
-                        self.perform_switch_profile(request.provider, request.profile_id, ctx);
+                        self.perform_switch_profile(request.provider, request.profile_id, ctx, SwitchIntent::Manual);
                     } else {
                         self.modal = Some(Modal::ConfirmSwitchRunning { request, stage });
                     }
@@ -985,7 +967,7 @@ impl App {
                 Ok(SwitchEvent::Stopped(pid, id, result)) => {
                     self.pre_switch_rx = None;
                     match result {
-                        Ok(()) => self.perform_switch_profile(pid, id, ctx),
+                        Ok(()) => { self.perform_switch_profile(pid, id, ctx, SwitchIntent::Manual); }
                         Err(err) => self.core.lock().unwrap().set_notice(NoticeKind::Error,
                             tr!("main.not_switched", error=format!("{err:#}"))),
                     }
@@ -1039,24 +1021,7 @@ impl App {
                             if !matches!(core.vault.duplicate(core.provider(provider),&snapshot),Ok(None)){
                                 core.set_notice(NoticeKind::Warning,t("fsutil.changed"));return;
                             }
-                            let AppCore {
-                                vault,
-                                codex,
-                                claude,
-                                agy,
-                                ..
-                            } = &mut *core;
-                            let result = match provider {
-                                ProviderId::Codex => {
-                                    vault.save_with_active(codex, None, &suggested_name, snapshot, false)
-                                }
-                                ProviderId::Claude => {
-                                    vault.save_with_active(claude, None, &suggested_name, snapshot, false)
-                                }
-                                ProviderId::Agy => {
-                                    vault.save_with_active(agy, None, &suggested_name, snapshot, false)
-                                }
-                            };
+                            let result = core.save_explicit(provider, None, &suggested_name, snapshot, false);
                             core.refresh_provider_status(provider);
                             if let Ok(id)=&result{self.desk.new_accounts.push(*id);}
                             match result {
@@ -1228,10 +1193,18 @@ impl eframe::App for App {
         self.remote_desktop_tick(ctx);
         self.poll_background_events(ctx);
 
-        let (notice, log_count) = {
+        let (notice, log_count, switch_notices) = {
             let core = self.core.lock().unwrap();
-            (if core.settings.privacy { Notice { kind:core.notice.kind, text:t("desk.privacy").into() } } else { core.notice.clone() }, core.logs.len())
+            (if core.settings.privacy { Notice { kind:core.notice.kind, text:t("desk.privacy").into() } } else { core.notice.clone() }, core.logs.len(),
+                core.settings.show_switch_migration || !core.switches.is_empty())
         };
+
+        if switch_notices || !self.desk.imports.is_empty() {
+            egui::TopBottomPanel::bottom("account_notices").show(ctx, |ui| {
+                self.import_results(ui);
+                self.switch_notices(ui, ctx);
+            });
+        }
 
         // Bottom status bar
         let bar_p = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
@@ -1311,7 +1284,7 @@ impl eframe::App for App {
 
         self.desktop_actions(ctx);
         // Modals
-        if self.stats.privacy && !matches!(self.modal,None|Some(Modal::ConfirmSwitchRunning{..})){
+        if self.stats.privacy && !matches!(self.modal,None|Some(Modal::ConfirmSwitchRunning{..}|Modal::Unsaved{..})){
             if let Some(session)=self.login_session.take(){session.cancel();}
             self.modal=None;
         }
@@ -1723,6 +1696,9 @@ impl App {
                                 ] {
                                     ui_theme::segmented_pill(ui, &mut settings.detection, mode, label);
                                 }
+                                if settings.detection == settings::Detection::Auto {
+                                    settings.auto_suggestion_dismissed = true;
+                                }
                             });
                             ui.add_space(8.0);
                             ui.separator();
@@ -2068,6 +2044,7 @@ impl App {
             });
             return;
         }
+        let mut unsaved = None;
         let mut action_confirm_switch = None;
         let mut action_start_login: Option<(ProviderId, LoginMode)> = None;
         let mut action_cancel_login = false;
@@ -2081,6 +2058,22 @@ impl App {
 
         if let Some(modal) = &mut self.modal {
             match modal {
+                Modal::Unsaved { pid, id, signature } => {
+                    let response = egui::Modal::new("unsaved_login".into()).show(ctx, |ui| {
+                        ui.set_width(450.);
+                        ui.heading(pid.display_name());
+                        ui.label(t("switch.unsaved"));
+                        ui.horizontal_wrapped(|ui| {
+                            let save = ui.add(ui_theme::primary_button(t("switch.save"))).clicked()
+                                || (ui.input(|i| i.key_pressed(egui::Key::Enter)) && ui.memory(|m| m.focused().is_none()));
+                            if save || ui.button(t("switch.discard")).clicked() {
+                                unsaved = Some((*pid, *id, SwitchIntent::Confirmed { signature: signature.clone(), save }));
+                            }
+                            close_modal = ui.button(t("ui.cancel")).clicked();
+                        });
+                    });
+                    close_modal |= response.should_close();
+                }
                 Modal::AgySaveError(message) => {
                     let response = egui::Modal::new("agy_save_error".into()).show(ctx, |ui| {
                         ui.set_width(400.0);
@@ -2553,6 +2546,11 @@ impl App {
             }
         }
 
+        if let Some((pid, id, intent)) = unsaved {
+            self.modal = None;
+            self.perform_switch_profile(pid, id, ctx, intent);
+            return;
+        }
         if let Some(pid)=capture{self.modal=None;self.action_begin_save_current(pid);return}
         if wizard.is_some(){self.endpoint_draft=Default::default();self.modal=wizard;return}
         if close_modal || action_endpoint.is_some() { self.endpoint_draft = Default::default(); }
@@ -2578,7 +2576,7 @@ impl App {
                     ctx.request_repaint();
                 });
             } else {
-                self.perform_switch_profile(pid, profile_id, ctx);
+                self.perform_switch_profile(pid, profile_id, ctx, SwitchIntent::Manual);
             }
         }
         if let Some((pid, existing_id, name, snapshot, activate)) = action_save {
@@ -2589,24 +2587,7 @@ impl App {
                     core.set_notice(NoticeKind::Warning,t("fsutil.changed"));
                     return;
                 }
-                let AppCore {
-                    vault,
-                    codex,
-                    claude,
-                    agy,
-                    ..
-                } = &mut *core;
-                let result = match pid {
-                    ProviderId::Codex => {
-                        vault.save_with_active(codex, existing_id, &name, snapshot, activate)
-                    }
-                    ProviderId::Claude => {
-                        vault.save_with_active(claude, existing_id, &name, snapshot, activate)
-                    }
-                    ProviderId::Agy => {
-                        vault.save_with_active(agy, existing_id, &name, snapshot, activate)
-                    }
-                };
+                let result = core.save_explicit(pid, existing_id, &name, snapshot, activate);
                 core.refresh_provider_status(pid);
                 if let Ok(id)=&result{self.desk.new_accounts.push(*id);}
                 match result {
@@ -2626,18 +2607,11 @@ impl App {
                 let mut core = self.core.lock().unwrap();
                 let res = (|| -> anyhow::Result<()> {
                     let snapshot = manual_endpoint(pid, &name, &url, &key, &model)?;
-                    let AppCore {
-                        vault,
-                        codex,
-                        claude,
-                        ..
-                    } = &mut *core;
-                    let provider: &dyn Provider = if pid == ProviderId::Codex { codex } else { claude };
                     anyhow::ensure!(
-                        vault.duplicate(provider, &snapshot)?.is_none(),
+                        core.vault.duplicate(core.provider(pid), &snapshot)?.is_none(),
                         "{}", t("ui.duplicate_endpoint")
                     );
-                    vault.save_with_active(provider, None, &name, snapshot, false)?;
+                    core.save_explicit(pid, None, &name, snapshot, false)?;
                     Ok(())
                 })();
                 match &res {
@@ -2669,23 +2643,21 @@ impl App {
             {
                 let mut core = self.core.lock().unwrap();
                 let provider = core.vault.profiles().iter().find(|p| p.id == id).map(|p| p.provider);
-                match core.vault.delete(id) {
+                let Some(pid) = provider else { return };
+                match core.delete_profile(pid, id) {
                     Ok(()) => {
-                        if let Some(pid) = provider {
-                            if let Some(key)=core.discovery.fingerprints.get(&pid).cloned(){core.discovery.ignored.insert(pid,key);}
-                            core.refresh_provider_status(pid);
-                            core.settings.favorites.remove(&id);
-                            core.settings.archived.remove(&id);
-                            core.settings.groups.remove(&id);
-                            core.settings.project_profiles.retain(|_,v|*v!=id);
-                            core.settings.quota_policy.allowed.remove(&id);
-                            core.settings.quota_policy.priorities.remove(&id);
-                            core.settings.quota_policy.manual_only.remove(&id);
-                            if settings::save_settings(&core.vault_root,&core.settings).is_err(){core.log(LogLevel::Warn,t("desk.save_error"));}
-                            self.endpoint_checks.remove(&id);
-                            core.quotas.remove(pid, id);
-                            core.save_quotas();
-                        }
+                        core.refresh_provider_status(pid);
+                        core.settings.favorites.remove(&id);
+                        core.settings.archived.remove(&id);
+                        core.settings.groups.remove(&id);
+                        core.settings.project_profiles.retain(|_,v|*v!=id);
+                        core.settings.quota_policy.allowed.remove(&id);
+                        core.settings.quota_policy.priorities.remove(&id);
+                        core.settings.quota_policy.manual_only.remove(&id);
+                        if settings::save_settings(&core.vault_root,&core.settings).is_err(){core.log(LogLevel::Warn,t("desk.save_error"));}
+                        self.endpoint_checks.remove(&id);
+                        core.quotas.remove(pid, id);
+                        core.save_quotas();
                         core.set_notice(NoticeKind::Success, tr!("ui.profile_deleted", name = name));
                     }
                     Err(err) => core.set_notice(NoticeKind::Error, tr!("ui.delete_failed", err = format!("{err:#}"))),
@@ -2837,17 +2809,6 @@ fn run_controller(
             }
         }
     }
-}
-
-fn spawn_process_check(core: Arc<Mutex<AppCore>>, provider: ProviderId, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        let procs = sessions::process::scan_processes().labels_for(provider);
-        {
-            let mut guard = core.lock().unwrap();
-            guard.running_procs.insert(provider, procs);
-        }
-        ctx.request_repaint();
-    });
 }
 
 fn run_session_worker(

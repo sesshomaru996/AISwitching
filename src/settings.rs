@@ -35,7 +35,15 @@ pub struct AppSettings {
     pub tray_alert_icon: bool,
     pub compact: bool,
     pub theme: Theme,
+    #[serde(default)]
     pub detection: Detection,
+    #[serde(default)]
+    pub auto_suggestion_dismissed: bool,
+    pub ignored: std::collections::HashMap<crate::providers::ProviderId, std::collections::HashSet<String>>,
+    #[serde(default)]
+    pub switch_policy_migrated: bool,
+    #[serde(skip)]
+    pub show_switch_migration: bool,
     pub archived: std::collections::HashSet<uuid::Uuid>,
     pub favorites: std::collections::HashSet<uuid::Uuid>,
     pub groups: std::collections::HashMap<uuid::Uuid, String>,
@@ -44,6 +52,7 @@ pub struct AppSettings {
     pub language: crate::i18n::Language,
     pub auto_refresh_prices: bool,
     pub prices: Vec<crate::stats::Rate>,
+    #[serde(default = "legacy_policy")]
     pub switch_policy: crate::process::Policy,
     pub auto_check_quota: bool,
     pub quota_policy: crate::scheduler::Policy,
@@ -106,6 +115,10 @@ pub enum Detection {
     Auto,
 }
 
+fn legacy_policy() -> crate::process::Policy {
+    crate::process::Policy::Ask
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -114,7 +127,11 @@ impl Default for AppSettings {
             tray_alert_icon: false,
             compact: false,
             theme: Theme::default(),
-            detection: Detection::default(),
+            detection: Detection::Auto,
+            auto_suggestion_dismissed: true,
+            ignored: Default::default(),
+            switch_policy_migrated: true,
+            show_switch_migration: false,
             archived: Default::default(),
             favorites: Default::default(),
             groups: Default::default(),
@@ -162,6 +179,14 @@ pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
         .transpose()?
         .unwrap_or_default();
     settings.sanitize();
+    if !settings.switch_policy_migrated {
+        settings.switch_policy_migrated = true;
+        if settings.switch_policy == crate::process::Policy::Ask {
+            settings.show_switch_migration = true;
+            settings.switch_policy = crate::process::Policy::Now;
+        }
+        save_settings(vault_root, &settings)?;
+    }
     Ok(settings)
 }
 
@@ -191,7 +216,8 @@ mod tests {
     #[test]
     fn settings_defaults_match_spec() {
         let s = AppSettings::default();
-        assert_eq!(s.switch_policy, crate::process::Policy::Ask);
+        assert_eq!(s.switch_policy, crate::process::Policy::Now);
+        assert_eq!(s.detection, Detection::Auto);
         assert!(!s.auto_check_quota);
         assert_eq!(s.quota_interval_minutes, 15);
         assert_eq!(s.quota_check_scope, QuotaCheckScope::ActiveOnly);
@@ -248,6 +274,32 @@ mod tests {
         assert!(loaded.launch_on_startup);
         assert!(!loaded.session_notifications_enabled);
         assert!(loaded.wsl_sessions);
+    }
+
+    #[test]
+    fn existing_files_keep_detection_and_migrate_policy_once() {
+        use crate::process::Policy;
+        for (json, policy, notice) in [
+            ("{}", Policy::Now, true),
+            (r#"{"switch_policy":"ask"}"#, Policy::Now, true),
+            (r#"{"switch_policy":"close"}"#, Policy::Close, false),
+            (r#"{"switch_policy":"now"}"#, Policy::Now, false),
+        ] {
+            let dir = TestDir::new();
+            std::fs::write(settings_path(&dir.0), json).unwrap();
+            let mut old = load_settings(&dir.0).unwrap();
+            assert_eq!(old.detection, Detection::Ask);
+            assert!(!old.auto_suggestion_dismissed);
+            assert_eq!(old.switch_policy, policy);
+            assert_eq!(old.show_switch_migration, notice);
+            assert!(!load_settings(&dir.0).unwrap().show_switch_migration);
+            old.switch_policy = Policy::Ask;
+            old.auto_suggestion_dismissed = true;
+            save_settings(&dir.0, &old).unwrap();
+            let next = load_settings(&dir.0).unwrap();
+            assert_eq!(next.switch_policy, Policy::Ask);
+            assert!(next.auto_suggestion_dismissed);
+        }
     }
 
     #[test]
