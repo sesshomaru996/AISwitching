@@ -270,13 +270,18 @@ pub(crate) fn creation_time(handle: HANDLE) -> Option<u64> {
 }
 
 fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
-    let Ok(mut child) = Command::new("powershell.exe")
+    let output = hidden_output(Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='codex.exe' OR Name='claude.exe' OR Name='agy.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine -replace '[\\r\\n]', ' ')\" }",
-        ])
+        ]))?;
+    Ok(parse_powershell_pid_cmdlines(std::str::from_utf8(&output)?))
+}
+
+pub(super) fn hidden_output(command: &mut Command) -> anyhow::Result<Vec<u8>> {
+    let Ok(mut child) = command
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -292,9 +297,10 @@ fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
         anyhow::bail!(t("sessions.process_list"));
     };
 
-    let reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        stdout.read_to_string(&mut buf).map(|_| buf)
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut buf).map(|_| buf));
     });
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -312,8 +318,9 @@ fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
         }
     }
 
-    let output = reader.join().map_err(|_| anyhow::anyhow!(t("sessions.command")))??;
-    Ok(parse_powershell_pid_cmdlines(&output))
+    let output = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| anyhow::anyhow!(t("sessions.command")))??;
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -343,7 +350,7 @@ mod tests {
         let mut monitor = SessionMonitor::default();
         let evidence = |m: &SessionMonitor, tool| ScanInputs {
             processes: m.processes.as_ref(), ..Default::default()
-        }.liveness(tool, "other", Liveness::Unknown);
+        }.liveness(tool, "other", || Liveness::Unknown);
         monitor.record_scan(build_snapshot(raw(), Err(anyhow::anyhow!("query failed")), true));
         assert_eq!(evidence(&monitor, ProviderId::Agy), Liveness::Unknown);
         monitor.record_scan(build_snapshot(raw(), Ok([(1, "codex app-server".into()),

@@ -39,6 +39,14 @@ Inspect `%USERPROFILE%\.gemini` under `antigravity-cli` and `antigravity`. Match
 
 The absence of a transcript does not imply an empty conversation. Model information may be unknown and missing usage can appear as zero.
 
+## Running WSL distributions
+
+**Show WSL sessions** (`wsl_sessions`) defaults to off, including for older settings files. When enabled, the session worker runs only `wsl.exe -l --running -q` at most once per 30 seconds. A failed or timed-out listing (5 seconds) counts as empty. Only names from that pass are scanned, excluding Docker Desktop and its data distribution. Each share is read on a separate thread. The previous result stays visible during a slow scan and is dropped when the distribution disappears from the list.
+
+The readers use only `.codex`, `.claude` and `.gemini` under `/home/*` and `/root` via `\\wsl.localhost\<distro>`. Inaccessible files are skipped. Windows locks, process scans, Claude PID matches, Remote runs and account switch history do not apply. Liveness is always Unknown; turn signals and log age still determine status. Remote returns `origin` (distribution name, `null` on Windows) and a distribution-scoped ID.
+
+Viewing and Markdown export use the redacted in-memory transcript from that scan, never a new share access. Large logs normally show the last 128 KiB of complete records, not the full history. Resume, copy-resume, opening the project, sending and terminals are unavailable. Statistics does not index WSL logs.
+
 ## Sessions workspace and isolated launches
 
 The five tabs use the same counts throughout AI Center. **Working** (default) includes running and unclear turns, except explicit requests. **Needs you** holds open approval and input requests. **Open** holds other idle sessions, including completed turns. **Done** holds finished sessions, including those stopped mid-turn. **All sessions** includes all four groups. Errors still flag attention without changing tabs. Projects, History, Favorites and Archive remain available.
@@ -53,7 +61,7 @@ Sessions also reads Codex `archived_sessions` and the CLI homes under `%APPDATA%
 
 Pins, favorites, custom labels, tags and the local archive are stored in `%APPDATA%\AISwitching\session_workspace.json` as local, unencrypted metadata. These actions do not rename, move or delete CLI files. Statistics can still include archived sessions. Historical account labels in Sessions use the switch at session start; Statistics can assign individual events to different accounts. The two views may differ.
 
-The worker caches parsed metadata, not conversations, by file size and modification time. The selected conversation normally reads a 2 MiB tail, in pages of 50 events. Search and error filtering apply to loaded events only. The export preview lists the sessions to include, not the full text. Exports are limited to 64 MiB and retain paths and potentially sensitive conversation content. Notifications can hide titles, filter event types and apply local quiet hours. Waiting, approval and failure labels require explicit log/registry signals; a tool request is not proof a command is still running.
+For Windows sessions the worker caches parsed metadata, not conversations, by file size and modification time. The selected conversation normally reads a 2 MiB tail, in pages of 50 events. Search and error filtering apply to loaded events only. The export preview lists the sessions to include, not the full text. Exports are limited to 64 MiB and retain paths and potentially sensitive conversation content. Notifications can hide titles, filter event types and apply local quiet hours. Waiting, approval and failure labels require explicit log/registry signals; a tool request is not proof a command is still running.
 
 ## Reading and interpreting results
 

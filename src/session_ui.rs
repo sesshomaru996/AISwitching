@@ -706,6 +706,10 @@ impl App {
                                     s.activity.label(s.status),
                                     info
                                 );
+                                let heading = match &s.origin {
+                                    Some(name) => format!("WSL · {name} · {heading}"),
+                                    None => heading,
+                                };
                                 let title = format!("{prefix}{}", label.replace(['\r', '\n'], " "));
                                 let (card, response) = ui.allocate_exact_size(
                                     egui::vec2(ui.available_width(), row_height - 2.),
@@ -781,6 +785,7 @@ impl App {
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(s.tool.display_name());
+                        if let Some(name) = &s.origin { ui.small(format!("WSL · {name}")); }
                         status(ui, s);
                         if !private && let Some(model) = &s.model {
                             ui.small(model);
@@ -821,7 +826,7 @@ impl App {
                         {
                             ui.selectable_value(&mut self.session_workspace.tab, idx, name);
                         }
-                        if let Some(p) = s.log_path.as_deref() {
+                        if s.origin.is_none() && let Some(p) = s.log_path.as_deref() {
                             if ui.button(t("main.stats")).clicked() {
                                 self.stats.filter_session(p);
                                 self.go(ActivePage::Stats);
@@ -1011,22 +1016,22 @@ impl App {
             }
             ui.label(&s.id);
         });
-        let resumable = if s.instance.is_none() {
-            sessions::resume_command(s.tool, &s.id)
-        } else {
+        let resumable = s.resume_command();
+        if s.origin.is_some() {
+            ui.small(t("sx.wsl_readonly"));
+        } else if s.instance.is_some() {
             ui.small(t("sx.isolated"));
-            None
-        };
+        }
         if let Some(cmd) = &resumable {
             if ui.button(t("ui.copy_resume")).clicked() {
                 ui.ctx().copy_text(cmd.clone());
             }
-        } else if s.tool == ProviderId::Agy {
+        } else if s.origin.is_none() && s.tool == ProviderId::Agy {
             ui.small(t("ui.no_resume"));
         }
         if let Some(dir) = s.project_dir.as_deref() {
             ui.add(egui::Label::new(dir).wrap());
-            let local = matches!(Path::new(dir).components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+            let local = s.origin.is_none() && matches!(Path::new(dir).components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
                 && Path::new(dir).is_absolute();
             ui.horizontal_wrapped(|ui| {
                 if ui.button(t("sx.copy_path")).clicked() {
@@ -1047,7 +1052,7 @@ impl App {
                     self.session_workspace.resume = Some(key.clone());
                 }
             });
-            if self.session_workspace.resume.as_ref() == Some(&key) {
+            if local && resumable.is_some() && self.session_workspace.resume.as_ref() == Some(&key) {
                 self.affinity_ui(ui, s);
                 ui.label(t("sx.confirm_resume"));
                 ui.horizontal_wrapped(|ui| {
@@ -1187,6 +1192,10 @@ impl App {
 
     fn session_composer(&mut self, ui: &mut egui::Ui, s: &SessionSummary) {
         use remote::runner::RunStatus;
+        if s.origin.is_some() {
+            ui.small(t("sx.wsl_readonly"));
+            return;
+        }
         self.affinity_ui(ui, s);
         let ws = &mut self.session_workspace;
         if ws.composer_key.as_ref() != Some(&s.key()) {
@@ -1274,7 +1283,7 @@ impl App {
                 for p in ALL_PROVIDERS { ui.selectable_value(tool, p, p.display_name()); }
             });
             let mut dirs = Vec::new();
-            for session in all { if let Some(dir) = &session.project_dir { if !dirs.contains(dir) { dirs.push(dir.clone()); } } }
+            for session in all { if session.origin.is_none() && let Some(dir) = &session.project_dir { if !dirs.contains(dir) { dirs.push(dir.clone()); } } }
             egui::ComboBox::from_id_salt("desktop.new.dir").selected_text(if ws.new_dir.is_empty() { t("desktop.folder") } else { &ws.new_dir }).show_ui(ui, |ui| {
                 for dir in dirs { ui.selectable_value(&mut ws.new_dir, dir.clone(), dir); }
             });
@@ -1513,7 +1522,7 @@ fn open_project(dir: &str) -> anyhow::Result<()> {
 
 fn resume(s: &SessionSummary, dir: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        s.instance.is_none() && sessions::resume_command(s.tool, &s.id).is_some() && Path::new(dir).is_dir(),
+        s.resume_command().is_some() && Path::new(dir).is_dir(),
         t("sx.resume_unavailable")
     );
     let env = login::CliSearchEnv::from_system();

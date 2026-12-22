@@ -45,6 +45,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 - **Ctrl+K** tìm trang, phiên, lệnh và tài khoản. Nhấp trái biểu tượng khay để xem nhanh số phiên, quota và chọn tài khoản; nhấp đúp mở cửa sổ, nhấp phải mở menu đầy đủ. Chế độ riêng tư che thông tin trên giao diện, không mã hóa dữ liệu đã ghi.
 - **Phiên**: xem trực tiếp, theo dự án hoặc lịch sử. Chọn phiên để đọc hội thoại, dòng thời gian, mức sử dụng, lỗi và chi tiết. Tên riêng, thẻ và mục đã lưu trữ không sửa log CLI. Tùy chỉnh thông báo, giờ yên lặng và thời gian tối thiểu trong Cài đặt.
 - **Thống kê**: chọn cột thời gian, ô lịch hoặc liên kết phiên để mở các phiên liên quan. Bảng xếp hạng thay đổi theo chỉ số; so sánh kỳ trước và nhận xét được tính tại máy. Xem [cách tính và giới hạn](docs/STATISTICS.md).
+- **Hiện phiên WSL** trong Cài đặt mặc định tắt. Bật để xem và xuất các đoạn hội thoại gần đây từ những bản phân phối WSL đang chạy. Remote cũng hiển thị các phiên này. Phiên WSL chỉ cho phép đọc, không hỗ trợ tiếp tục phiên, mở thư mục dự án, gửi tin hoặc mở terminal. Thống kê không lập chỉ mục nhật ký WSL.
 - **Phiên → Chi tiết → Mở bằng hồ sơ**: chọn hồ sơ Codex/Claude, lưu mặc định cho dự án nếu muốn rồi mở terminal mới. Mỗi lần mở có thư mục cấu hình riêng trong instances; không phải sandbox. Chỉ dùng với dự án tin cậy. Không mở đồng thời hai terminal độc lập từ cùng hồ sơ. Đóng terminal trước khi thoát app để dọn tệp đăng nhập. Log, bản sao do CLI tạo hoặc dữ liệu khi ứng dụng gặp sự cố có thể còn trên máy. Không hỗ trợ Antigravity ở chế độ này.
 
 ## Lưu và chuyển tài khoản

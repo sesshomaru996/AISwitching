@@ -170,6 +170,7 @@ impl Terminal {
     }
 
     pub(super) fn holds(&self, summary: &SessionSummary, key: &str) -> bool {
+        if summary.origin.is_some() { return false; }
         if !self.is_live() { return false; }
         if let Some(resumed) = &self.key { return resumed == key; }
         // A new session has no CLI id until its transcript exists.

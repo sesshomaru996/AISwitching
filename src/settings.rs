@@ -56,6 +56,7 @@ pub struct AppSettings {
     pub start_minimized_to_tray: bool,
     pub launch_on_startup: bool,
     pub session_notifications_enabled: bool,
+    pub wsl_sessions: bool,
     pub session_alerts: crate::sessions::AlertPreferences,
 }
 
@@ -132,6 +133,7 @@ impl Default for AppSettings {
             start_minimized_to_tray: false,
             launch_on_startup: false,
             session_notifications_enabled: true,
+            wsl_sessions: false,
             session_alerts: Default::default(),
             auto_refresh_prices: false,
             prices: crate::stats::defaults(),
@@ -204,6 +206,7 @@ mod tests {
     #[test]
     fn old_settings_default_remote_to_disabled() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.wsl_sessions);
         assert_eq!(settings.remote, RemoteSettings::default());
     }
 
@@ -224,6 +227,7 @@ mod tests {
             start_minimized_to_tray: true,
             launch_on_startup: true,
             session_notifications_enabled: false,
+            wsl_sessions: true,
             session_alerts: Default::default(),
             prices: crate::stats::defaults(),
             ..Default::default()
@@ -243,6 +247,7 @@ mod tests {
         assert!(loaded.start_minimized_to_tray);
         assert!(loaded.launch_on_startup);
         assert!(!loaded.session_notifications_enabled);
+        assert!(loaded.wsl_sessions);
     }
 
     #[test]

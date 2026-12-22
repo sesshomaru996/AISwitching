@@ -46,6 +46,7 @@ impl Turn {
             return None;
         }
         Some(SessionSummary {
+            origin: None, snapshot: None,
             tool: self.tool,
             instance: self.instance,
             id: self.session.clone()?,

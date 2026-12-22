@@ -6,6 +6,7 @@ pub mod process;
 pub mod timeline;
 pub mod presentation;
 mod monitor;
+mod wsl;
 pub use monitor::{Activity, AlertPreferences, SessionMonitor, format_session_alert};
 #[cfg(test)]
 use monitor::SessionAlert;
@@ -153,6 +154,10 @@ impl TokenUsage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(skip)]
+    pub(crate) snapshot: Option<TranscriptSnapshot>,
+    #[serde(default)]
     pub pid: Option<u32>,
     pub tool: ProviderId,
     pub id: String,
@@ -273,7 +278,15 @@ impl SessionSummary {
         }
     }
 
+    pub fn resume_command(&self) -> Option<String> {
+        if self.origin.is_some() || self.instance.is_some() { return None; }
+        resume_command(self.tool, &self.id)
+    }
+
     pub fn scoped_id(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(origin) = &self.origin {
+            return format!("@wsl:{origin}:{}", self.id).into();
+        }
         match self.instance {
             Some(id) => format!("@{id}:{}", self.id).into(),
             None => self.id.as_str().into(),
@@ -455,6 +468,7 @@ pub type RunningSessions = HashSet<(ProviderId, Option<uuid::Uuid>, String)>;
 
 #[derive(Default)]
 pub struct ScanInputs<'a> {
+    pub wsl: bool,
     pub processes: Option<&'a process::ProcessSnapshot>,
     pub running: RunningSessions,
     pub history: &'a [SwitchHistoryEntry],
@@ -463,7 +477,9 @@ pub struct ScanInputs<'a> {
 }
 
 impl ScanInputs<'_> {
-    fn liveness(&self, tool: ProviderId, id: &str, own: Liveness) -> Liveness {
+    fn liveness(&self, tool: ProviderId, id: &str, evidence: impl FnOnce() -> Liveness) -> Liveness {
+        if self.wsl { return Liveness::Unknown; }
+        let own = evidence();
         if own == Liveness::Alive || (!self.running.is_empty() && self.running.contains(&(tool, self.instance, id.to_owned()))) {
             Liveness::Alive
         } else if own == Liveness::Dead || self.processes.is_some_and(|p| !p.has_tool(tool)) {
@@ -616,22 +632,31 @@ pub fn export_session_markdown(summary: &SessionSummary, events: &[SessionEvent]
     out
 }
 
+type TranscriptSnapshot = std::sync::Arc<(Vec<SessionEvent>, bool)>;
+
 #[derive(Default)]
-pub struct SummaryCache(HashMap<PathBuf, CachedSummary>);
+pub struct SummaryCache {
+    entries: HashMap<PathBuf, CachedSummary>,
+    wsl: Option<std::sync::Weak<()>>,
+}
 
 struct CachedSummary {
     seen: bool,
     modified: Option<std::time::SystemTime>,
     bytes: u64,
     parsed: ParsedSession,
+    snapshot: Option<TranscriptSnapshot>,
 }
 
 impl SummaryCache {
-    // Only retain parsed metadata. Recompute locks, account attribution and status every poll.
+    // Windows keeps metadata only; WSL must serve transcripts without reopening the share.
     fn read(&mut self, path: &Path, now: DateTime<Utc>, parse: fn(&[u8]) -> ParsedSession) -> io::Result<(ParsedSession, u64)> {
+        if self.wsl.as_ref().is_some_and(|active| active.strong_count() == 0) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let meta = path.metadata()?;
         let modified = meta.modified().ok();
-        if let Some(entry) = self.0.get_mut(path) {
+        if let Some(entry) = self.entries.get_mut(path) {
             if modified.is_some() && entry.modified == modified && entry.bytes == meta.len() {
                 entry.seen = true;
                 return Ok((entry.parsed.clone(), entry.bytes));
@@ -660,8 +685,9 @@ impl SummaryCache {
         if parsed.activity != Activity::Completed && (parsed.turn_active || recent) {
             parsed.execution = monitor::Execution::latest(&parsed.events);
         }
-        parsed.events = Vec::new();
-        self.0.insert(path.to_owned(), CachedSummary { seen: true, modified, bytes, parsed: parsed.clone() });
+        let events = std::mem::take(&mut parsed.events);
+        let snapshot = self.wsl.is_some().then(|| std::sync::Arc::new(redacted_events(events, sampled)));
+        self.entries.insert(path.to_owned(), CachedSummary { seen: true, modified, bytes, parsed: parsed.clone(), snapshot });
         Ok((parsed, bytes))
     }
 }
@@ -696,7 +722,7 @@ pub fn scan_all_sessions(
         }
         all.append(&mut scoped);
     }
-    cache.0.retain(|_, entry| std::mem::take(&mut entry.seen));
+    cache.entries.retain(|_, entry| std::mem::take(&mut entry.seen));
     for s in &mut all {
         if s.instance.is_none() {
             let ref_time = s.started.or(s.last_activity);
@@ -709,6 +735,11 @@ pub fn scan_all_sessions(
     }
 
     monitor::link_agents(&mut all, cache, now);
+    sort_sessions(&mut all);
+    all
+}
+
+fn sort_sessions(all: &mut [SessionSummary]) {
     all.sort_by(|a, b| {
         a.status
             .sort_rank()
@@ -716,8 +747,6 @@ pub fn scan_all_sessions(
             .then_with(|| Reverse(a.last_activity).cmp(&Reverse(b.last_activity)))
             .then_with(|| a.id.cmp(&b.id))
     });
-
-    all
 }
 
 pub fn load_session_events(summary: &SessionSummary) -> Result<(Vec<SessionEvent>, bool)> {
@@ -751,25 +780,33 @@ pub fn load_session_events(summary: &SessionSummary) -> Result<(Vec<SessionEvent
         return Ok((fallback, false));
     };
 
+    // Never reopen a WSL share on selection, Remote access or export.
+    if summary.origin.is_some() {
+        return summary.snapshot.as_deref().cloned().context(t("sx.wsl_readonly"));
+    }
     let (bytes, _size, truncated) =
         read_tail_bytes(path, DEFAULT_TAIL_BYTES).with_context(|| {
             tr!("sessions.read_log", path = path.display())
         })?;
 
-    let mut parsed = match summary.tool {
+    let parsed = match summary.tool {
         ProviderId::Codex => codex::parse_bytes(&bytes),
         ProviderId::Claude => claude::parse_bytes(&bytes),
         ProviderId::Agy => agy::parse_transcript_bytes(&bytes),
     };
 
-    for ev in &mut parsed.events {
+    Ok(redacted_events(parsed.events, truncated))
+}
+
+fn redacted_events(mut events: Vec<SessionEvent>, truncated: bool) -> (Vec<SessionEvent>, bool) {
+    for ev in &mut events {
         ev.text = redact(&ev.text);
         if let Some(name) = &mut ev.tool_name {
             *name = redact(name);
         }
     }
 
-    Ok((parsed.events, truncated))
+    (events, truncated)
 }
 
 pub fn filter_sessions<'a>(
@@ -1078,6 +1115,7 @@ mod tests {
 
     fn make_summary(id: &str, status: SessionStatus, last: DateTime<Utc>) -> SessionSummary {
         SessionSummary {
+            origin: None, snapshot: None,
             pid: None,
             tool: ProviderId::Codex,
             id: id.into(),
@@ -1445,6 +1483,7 @@ mod tests {
 
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let s1 = SessionSummary {
+            origin: None, snapshot: None,
             log_mtime: None, liveness: Liveness::Unknown, tool_present: false,
             pid: None,
             tool: ProviderId::Codex,
@@ -1474,6 +1513,7 @@ mod tests {
             note: None,
         };
         let s2 = SessionSummary {
+            origin: None, snapshot: None,
             log_mtime: None, liveness: Liveness::Unknown, tool_present: false,
             pid: None,
             tool: ProviderId::Claude,

@@ -347,7 +347,7 @@ pub fn scan_sessions(
                     .min();
 
                 let lock_path = root.join("presence").join(format!("{id}.lock"));
-                let liveness = inputs.liveness(ProviderId::Agy, &id, lock_liveness(&lock_path, false));
+                let liveness = inputs.liveness(ProviderId::Agy, &id, || lock_liveness(&lock_path, false));
                 let (status, activity) = resolve_state(parsed.turn_active, parsed.activity, liveness, mtime, now);
 
                 let title = hist
@@ -357,6 +357,7 @@ pub fn scan_sessions(
                 let project_dir = hist.and_then(|h| h.workspace.clone());
 
                 summaries.push(SessionSummary {
+                    origin: None, snapshot: None,
                     pid: None,
                     tool: ProviderId::Agy,
                     id,
@@ -419,13 +420,14 @@ pub fn scan_sessions(
                 .flatten()
                 .max();
             let lock_path = root.join("presence").join(format!("{id}.lock"));
-            let liveness = inputs.liveness(ProviderId::Agy, &id, lock_liveness(&lock_path, false));
+            let liveness = inputs.liveness(ProviderId::Agy, &id, || lock_liveness(&lock_path, false));
             let (status, activity) = resolve_state(false, Activity::Unknown, liveness, db_mtime, now);
             let title = hist
                 .and_then(|h| h.display.clone())
                 .unwrap_or_else(|| tr!("sessions.fallback", tool = crate::providers::ProviderId::Agy.display_name(), id = truncate_text(&id, 12)));
 
             summaries.push(SessionSummary {
+                origin: None, snapshot: None,
                 pid: None,
                 tool: ProviderId::Agy,
                 id,

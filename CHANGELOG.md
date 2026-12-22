@@ -4,6 +4,8 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Add opt-in, read-only sessions from running WSL distributions on desktop and Remote. View recent transcripts and export Markdown without starting stopped distributions. Statistics excludes WSL logs.
+
 - Track session liveness per instance and thread, including Remote runs. Separate Working, Needs you, Open, Done and All sessions across desktop and Remote counts. Show unclear and interrupted turns, retain live requests and avoid stall alerts during long tool calls.
 - Correct Claude registry and interruption handling, recover oversized log tails and keep the last successful process scan on failure.
 

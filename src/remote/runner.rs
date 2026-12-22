@@ -189,6 +189,7 @@ impl SessionControl {
         self.submit_with_options(session, text, force, settings, &Value::Null)
     }
     pub fn submit_with_options(&self, session: &sessions::SessionSummary, text: &str, force: bool, settings: &RemoteSettings, options: &Value) -> Result<Uuid, String> {
+        if session.origin.is_some() { return Err(crate::i18n::t("sx.wsl_readonly").into()); }
         let cwd = session.project_dir.as_deref().ok_or("session has no project directory")?;
         let cwd = validate_cwd(Path::new(cwd), &[]).map_err(|e| format!("invalid session directory: {e}"))?;
         if session.instance.is_some() && session.tool == ProviderId::Agy { return Err("agy does not support scoped instances".into()); }
@@ -204,6 +205,7 @@ impl SessionControl {
         self.enqueue(&mut state, Pending { id: Uuid::new_v4(), key, tool: session.tool, instance: session.instance, cwd, invocation, timeout: Duration::from_secs(u64::from(settings.turn_timeout_minutes) * 60), is_new: false, #[cfg(test)] command: None }, Some(session.id.clone()))
     }
     pub fn open_terminal(&self, tool: ProviderId, cwd: &Path, session: Option<&sessions::SessionSummary>) -> Result<Uuid, String> {
+        if session.is_some_and(|s| s.origin.is_some()) { return Err(crate::i18n::t("sx.wsl_readonly").into()); }
         let roots = if session.is_some() { Vec::new() } else { self.settings.read().unwrap().allowed_roots.clone() };
         let mut state = self.state.lock().unwrap();
         if let Some(session) = session {
@@ -348,6 +350,7 @@ impl SessionControl {
     }
     pub fn get_run(&self, id: Uuid) -> Option<Run> { self.state.lock().unwrap().entries.get(&id).map(Self::snapshot) }
     pub(super) fn session_run(&self, session: &sessions::SessionSummary) -> Option<Run> {
+        if session.origin.is_some() { return None; }
         self.state.lock().unwrap().entries.values().filter(|e| e.run.tool == session.tool
             && e.run.instance == session.instance && e.run.session_id.as_deref() == Some(session.id.as_str()))
             .min_by_key(|e| Self::priority(e)).map(Self::snapshot)
@@ -369,7 +372,7 @@ impl SessionControl {
         for entry in state.entries.values().filter(|e| e.run.status == RunStatus::Running) {
             let run = &entry.run;
             let Some(id) = &run.session_id else { continue };
-            let row = sessions.iter_mut().find(|s| s.tool == run.tool && s.instance == run.instance && s.id == *id);
+            let row = sessions.iter_mut().find(|s| s.origin.is_none() && s.tool == run.tool && s.instance == run.instance && s.id == *id);
             let session = if let Some(row) = row {
                 row
             } else {

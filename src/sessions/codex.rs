@@ -338,7 +338,7 @@ pub fn scan_sessions(
     }
 
     let locks = codex_home.join("thread-writer-locks");
-    let tracks_writers = locks.is_dir();
+    let tracks_writers = !inputs.wsl && locks.is_dir();
     let index = read_index(codex_home);
     let mut rollout_files = Vec::new();
     let sessions_root = codex_home.join("sessions");
@@ -371,8 +371,9 @@ pub fn scan_sessions(
         .max();
 
         let lock_path = locks.join(format!("{id}.lock"));
-        let own = lock_liveness(&lock_path, tracks_writers && super::quiet_log(mtime, now));
-        let liveness = inputs.liveness(ProviderId::Codex, &id, own);
+        let liveness = inputs.liveness(ProviderId::Codex, &id, || {
+            lock_liveness(&lock_path, tracks_writers && super::quiet_log(mtime, now))
+        });
         let (status, activity) = resolve_state(parsed.turn_active, parsed.activity, liveness, mtime, now);
 
         let title = idx_entry
@@ -381,6 +382,7 @@ pub fn scan_sessions(
             .unwrap_or_else(|| tr!("sessions.fallback", tool = "Codex", id = truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
+            origin: None, snapshot: None,
             pid: None,
             tool: ProviderId::Codex,
             id,

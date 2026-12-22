@@ -744,7 +744,7 @@
 
       const badge = document.createElement('span');
       badge.className = 'tool-badge tool-' + key.tool;
-      badge.textContent = toolLabel(s.tool);
+      badge.textContent = toolLabel(s.tool) + (s.origin ? " · WSL · " + s.origin : "");
 
       const title = document.createElement('span');
       title.className = 'session-card-title';
@@ -903,7 +903,15 @@
 
     const badge = document.createElement('span');
     badge.className = 'tool-badge tool-' + key.tool;
-    badge.textContent = toolLabel(key.tool);
+    badge.textContent = toolLabel(key.tool) + (s?.origin ? " · WSL · " + s.origin : "");
+    $('btn-session-terminal').disabled = Boolean(s?.origin);
+    dom.composerForm.hidden = Boolean(s?.origin);
+    $('chat-options').hidden = Boolean(s?.origin);
+    if (s?.origin) {
+      const reason = document.createElement('small');
+      reason.textContent = s.send_block_reason;
+      dom.sessionMeta.appendChild(reason);
+    }
     dom.sessionMeta.appendChild(badge);
 
     if (s && s.status) {
@@ -2212,7 +2220,7 @@
   }
 
   async function sendPrompt(text, force) {
-    if (!state.selectedKey || !text.trim() || state.authExpired || dom.btnSend.disabled) return;
+    if (state.selectedSession?.origin || !state.selectedKey || !text.trim() || state.authExpired || dom.btnSend.disabled) return;
     const key = state.selectedKey;
     if (!force && state.selectedSession?.affinity?.mismatch &&
         !window.confirm(affinityText(state.selectedSession) + '\n' + tr('Tiếp tục với CLI hiện tại?', 'Continue using the current CLI?'))) return;
@@ -2349,7 +2357,7 @@
     dom.btnNewStop.hidden = true;
     dom.btnNewStart.disabled = false;
 
-    if (!dom.newCwd.value && state.selectedSession && state.selectedSession.project_dir) {
+    if (!dom.newCwd.value && !state.selectedSession?.origin && state.selectedSession?.project_dir) {
       dom.newCwd.value = state.selectedSession.project_dir;
     }
 

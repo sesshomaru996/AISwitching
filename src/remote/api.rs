@@ -386,7 +386,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             }
             let settings = control.settings.read().unwrap();
             let requested = param(query, "path").and_then(decode).unwrap_or_default();
-            let recent: Vec<_> = control.sessions.read().unwrap().iter().filter_map(|s| s.project_dir.clone()).filter(|p| super::runner::validate_cwd(std::path::Path::new(p), &settings.allowed_roots).is_ok()).take(10).collect();
+            let recent: Vec<_> = control.sessions.read().unwrap().iter().filter(|s| s.origin.is_none()).filter_map(|s| s.project_dir.clone()).filter(|p| super::runner::validate_cwd(std::path::Path::new(p), &settings.allowed_roots).is_ok()).take(10).collect();
             let requested = if requested.is_empty() { settings.allowed_roots.first().cloned().or_else(|| recent.first().cloned()).unwrap_or_default() } else { requested };
             if requested.is_empty() { json(request, 200, serde_json::json!({"current":"", "folders":[], "recent":recent, "allowed_roots":settings.allowed_roots})); return; }
             match super::runner::validate_cwd(std::path::Path::new(&requested), &settings.allowed_roots) {
@@ -432,7 +432,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             let data: Vec<_> = pending.iter().chain(sessions.iter()).filter(|s| {
                 (tool.is_empty() || s.tool.slug() == tool)
                     && (project.is_empty() || !private && s.project_dir.as_deref() == Some(&project))
-                    && (pinned.is_empty() || pinned.contains(super::runner::session_key(s.tool, s.instance, &s.id).as_str()))
+                    && (pinned.is_empty() || pinned.contains(super::runner::session_key(s.tool, None, &s.scoped_id()).as_str()))
                     && (status.is_empty() || status.split(',').any(|key| match key.trim() {
                         "working" => s.in_tab(crate::sessions::SessionTab::Working),
                         "uncertain" => s.status == crate::sessions::SessionStatus::Uncertain,
@@ -447,7 +447,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                 let owned = control.session_run(s).filter(|r| matches!(r.status, super::runner::RunStatus::Running | super::runner::RunStatus::Queued));
                 let pty = terminals.iter().find(|pty| pty.holds(s, &super::runner::session_key(s.tool, s.instance, &s.id)));
                 let external = owned.is_none() && pty.is_none() && s.external();
-                let affinity = if private || s.instance.is_some() { Value::Null } else {
+                let affinity = if private || s.origin.is_some() || s.instance.is_some() { Value::Null } else {
                     let preferred = s.project_dir.as_ref().and_then(|dir|
                         control.desktop.affinity.read().unwrap().get(&crate::launch::project_key(s.tool, dir)).copied());
                     let dashboard = control.desktop.snapshot.read().unwrap();
@@ -461,16 +461,16 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
                         .map(|p| json!({"label":p["label"], "id":p["id"]})).collect();
                     json!({"current":active.map(|a| &a["label"]), "preferred":project.map(|a| &a["label"]), "mismatch":mismatch, "options":options})
                 };
-                let missing_dir = !s.project_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_dir());
+                let missing_dir = s.origin.is_some() || !s.project_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_dir());
                 serde_json::json!({
-                "tool": s.tool, "id": s.id, "scoped_id": s.scoped_id(), "title": if private { "" } else { &s.title },
+                "tool": s.tool, "id": s.id, "origin": s.origin, "scoped_id": s.scoped_id(), "title": if private { "" } else { &s.title },
                 "project_dir": if private { None } else { s.project_dir.as_ref() }, "status": s.status, "activity": s.activity, "tab": s.tab(), "filter_status": s.filter_status(), "last_activity": s.last_activity,
                 "model": s.model, "affinity":affinity, "account_label": if private { None } else { s.account_label.as_ref() }, "tokens": {"total": s.tokens.effective_total()},
                 "execution": s.execution_label(private, chrono::Utc::now()),
                 "agents": if private { &[][..] } else { s.agents.as_slice() },
                 "owned_run": owned.as_ref().map(run_json), "syncing":s.log_path.is_none() && s.partial_only,
                 "pty_id": pty.map(|pty| pty.id),
-                "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some(crate::i18n::t("desktop.external")) } else if missing_dir { Some("Session directory is unavailable") } else { None }
+                "can_send": pty.is_none() && !external && !missing_dir, "send_block_reason": if s.origin.is_some() { Some(crate::i18n::t("sx.wsl_readonly")) } else if pty.is_some() { Some(crate::i18n::t("terminal.in_use")) } else if external { Some(crate::i18n::t("desktop.external")) } else if missing_dir { Some("Session directory is unavailable") } else { None }
             }) }).collect();
             respond(request, 200, "application/json", serde_json::to_string(&data).unwrap(), &[]);
             return;
@@ -600,6 +600,7 @@ fn start_pty(control: &SessionControl, body: &Value, terminal_link: &Mutex<Optio
         }
         None => None,
     };
+    if session.as_ref().is_some_and(|s| s.origin.is_some()) { return Err((409, crate::i18n::t("sx.wsl_readonly").into())); }
     let cwd = match &session {
         Some(session) => session.project_dir.as_deref().ok_or((409, "session has no project directory".into()))?,
         None => body.get("cwd").and_then(Value::as_str).filter(|cwd| !cwd.is_empty()).ok_or((400, "missing terminal directory".into()))?,
@@ -747,13 +748,13 @@ fn transcript(control: &SessionControl, session: &SessionSummary) -> anyhow::Res
     let mut blocks = Vec::new();
     let mut truncated = false;
     if session.log_path.is_some() && let Ok((events, partial)) = &events && !events.is_empty() {
-        control.registry.indexed(session, events);
+        if session.origin.is_none() { control.registry.indexed(session, events); }
         blocks = super::transcript::blocks(events, session.timeline_live());
         truncated = *partial;
     }
     let mut syncing = false;
     if blocks.is_empty() {
-        blocks = control.registry.fallback(session);
+        if session.origin.is_none() { blocks = control.registry.fallback(session); }
         syncing = !blocks.is_empty();
         if !syncing {
             let (events, partial) = events?;
@@ -1059,6 +1060,20 @@ pub(super) mod tests {
         let data: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(data[0]["affinity"]["mismatch"], true);
         assert_eq!(data[0]["affinity"]["options"][0]["id"], preferred.to_string());
+
+        let mut wsl = control.sessions.read().unwrap()[0].clone();
+        wsl.origin = Some("Debian".into());
+        *control.sessions.write().unwrap() = Arc::new(vec![wsl.clone()]);
+        let response = fetch("status=completed");
+        let data: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(data[0]["origin"], "Debian");
+        assert_eq!(data[0]["scoped_id"], "@wsl:Debian:session-a");
+        assert!(data[0]["affinity"].is_null());
+        assert_eq!(data[0]["can_send"], false);
+        let reason = crate::i18n::t("sx.wsl_readonly");
+        assert_eq!(data[0]["send_block_reason"], reason);
+        assert_eq!(control.submit(&wsl, "test", true, &Default::default()).unwrap_err(), reason);
+        assert_eq!(control.open_terminal(wsl.tool, &dir.0, Some(&wsl)).unwrap_err(), reason);
     }
 
     #[test]

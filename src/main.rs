@@ -887,7 +887,7 @@ impl App {
         std::thread::spawn(move || {
             let scan = process::targets(pid);
             let sessions = state.lock().unwrap().sessions.iter()
-                .filter(|s| s.tool == pid && (s.status.busy() || s.pid.is_some()))
+                .filter(|s| s.origin.is_none() && s.tool == pid && (s.status.busy() || s.pid.is_some()))
                 .cloned().collect();
             let _ = tx.send(SwitchEvent::Checked(SwitchRequest {
                 provider: pid, profile_id: id, profile_name, sessions,
@@ -958,7 +958,7 @@ impl App {
                         let mut c=self.core.lock().unwrap();
                         c.refresh_provider_status(request.provider);
                         let protected = self.session_control.sessions.read().unwrap().iter().any(|s|
-                            s.tool == request.provider && s.instance.is_none() && s.status != SessionStatus::Finished
+                            s.origin.is_none() && s.tool == request.provider && s.instance.is_none() && s.status != SessionStatus::Finished
                             && s.project_dir.as_deref().is_some_and(|path| c.settings.protected_projects.contains(&launch::project_key(s.tool, path))));
                         if protected || active || !request.sessions.is_empty() || c.vault.active(request.provider)!=Some(from)
                             || c.settings.switch_mode(from)!=scheduler::SwitchMode::Automatic
@@ -1858,6 +1858,7 @@ impl App {
                         Some(t("settings.notifications_sub")),
                         |_| {},
                         |ui| {
+                            ui_theme::toggle_row(ui, &mut settings.wsl_sessions, t("sx.wsl"), Some(t("sx.wsl_hint")));
                             ui_theme::toggle_row(ui, &mut settings.session_notifications_enabled, t("ui.notify"), None);
                             ui.add_space(6.0);
                             self.render_notification_options(ui, &mut settings);
@@ -2909,7 +2910,7 @@ fn refresh_session_worker_once(
     let now = Utc::now();
     monitor.record_scan(sessions::process::scan(true));
 
-    let (history, profiles) = {
+    let (history, profiles, wsl_sessions) = {
         let mut guard = core.lock().unwrap();
         *control.status.write().unwrap() = serde_json::Value::Object(ALL_PROVIDERS.into_iter().map(|provider| {
             let label = guard.vault.active(provider).and_then(|id| guard.vault.profiles().iter().find(|profile| profile.id == id)).map(|profile| profile.name.clone());
@@ -2923,6 +2924,7 @@ fn refresh_session_worker_once(
         (
             guard.vault.switch_history().to_vec(),
             guard.vault.profiles().to_vec(),
+            guard.settings.wsl_sessions,
         )
     };
 
@@ -2931,10 +2933,11 @@ fn refresh_session_worker_once(
         running: control.running_sessions(),
         history: &history,
         profiles: &profiles,
-        instance: None,
+        ..Default::default()
     };
     let mut scanned = sessions::scan_all_sessions(&mut monitor.cache, scan_paths, inputs, now);
     control.apply_running_sessions(&mut scanned);
+    monitor.wsl.refresh(wsl_sessions, &mut scanned);
     let stats = sessions::compute_stats(&scanned);
     let changed={
         let mut c=core.lock().unwrap();

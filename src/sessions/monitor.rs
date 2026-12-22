@@ -9,7 +9,7 @@ pub struct AgentSummary {
 pub(super) fn link_agents(all: &mut [SessionSummary], cache: &SummaryCache, now: DateTime<Utc>) {
     let mut children = HashMap::new();
     for child in all.iter().filter(|s| s.tool == ProviderId::Codex) {
-        let Some((parent, name)) = child.log_path.as_ref().and_then(|p| cache.0.get(p))
+        let Some((parent, name)) = child.log_path.as_ref().and_then(|p| cache.entries.get(p))
             .and_then(|entry| entry.parsed.parent_thread.as_ref()) else { continue };
         if parent == &child.id { continue; }
         let name = if name.is_empty() { truncate_text(&child.id, 12) } else { truncate_text(&redact(name), 32) };
@@ -186,6 +186,7 @@ pub enum SessionAlert<'a> {
 #[derive(Default)]
 pub struct SessionMonitor {
     pub cache: SummaryCache,
+    pub(crate) wsl: wsl::Worker,
     pub processes: Option<process::ProcessSnapshot>,
     initialized: bool,
     previous: HashMap<(ProviderId, String), (SessionStatus, Activity, Option<DateTime<Utc>>)>,

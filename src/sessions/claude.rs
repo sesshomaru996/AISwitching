@@ -318,7 +318,7 @@ pub fn scan_sessions(
         return Vec::new();
     }
 
-    let registry = read_registry(claude_dir, inputs.processes);
+    let registry = if inputs.wsl { None } else { read_registry(claude_dir, inputs.processes) };
     let jsonl_files = collect_project_jsonl_files(claude_dir);
 
     let mut summaries = Vec::with_capacity(jsonl_files.len());
@@ -339,7 +339,7 @@ pub fn scan_sessions(
             None if registry.is_some() && !parsed.turn_active && super::quiet_log(mtime, now) => Liveness::Dead,
             None => Liveness::Unknown,
         };
-        let liveness = inputs.liveness(ProviderId::Claude, &id, own);
+        let liveness = inputs.liveness(ProviderId::Claude, &id, || own);
         let reg = entry.filter(|_| own != Liveness::Dead);
         let last_activity = [parsed.last_activity, mtime, reg.and_then(|r| r.updated_at)]
             .into_iter()
@@ -370,6 +370,7 @@ pub fn scan_sessions(
             .unwrap_or_else(|| tr!("sessions.fallback", tool = "Claude", id = truncate_text(&id, 12)));
 
         summaries.push(SessionSummary {
+            origin: None, snapshot: None,
             pid: reg.filter(|_| own == Liveness::Alive).map(|r| r.pid),
             tool: ProviderId::Claude,
             id,
