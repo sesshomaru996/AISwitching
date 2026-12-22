@@ -11,8 +11,18 @@ use std::{
 
 pub mod isolated;
 
-// Enable only after proving the installed agy leaves Windows Credential Manager unchanged.
-pub const AGY_INACTIVE_QUOTA_VERIFIED: bool = false;
+// Proven once with `--verify-agy-isolation` on 2026-12-22: Credential Manager and the live files stayed unchanged.
+// That run did not renew a token, so `leaked` keeps watching every later check.
+const AGY_INACTIVE_QUOTA_VERIFIED: bool = true;
+static LEAKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn inactive_enabled() -> bool {
+    AGY_INACTIVE_QUOTA_VERIFIED && !LEAKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn disable_inactive() {
+    LEAKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

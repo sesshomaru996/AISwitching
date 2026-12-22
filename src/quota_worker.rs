@@ -275,7 +275,7 @@ fn check_one(
             return false;
         }
         let live = pid == ProviderId::Agy && guard.is_live_agy_profile(id);
-        if scheduled && pid == ProviderId::Agy && !live && !quota::agy::AGY_INACTIVE_QUOTA_VERIFIED {
+        if scheduled && pid == ProviderId::Agy && !live && !quota::agy::inactive_enabled() {
             return false;
         }
         (profile.clone(), guard.vault.snapshot(id), live)
@@ -291,9 +291,17 @@ fn check_one(
         Ok(snap @ Snapshot::Claude { .. }) => fetch_claude(core, id, snap, &claude_refresh::Http, |current| {
             quota::fetch_for_snapshot(current, false, quota::agy::fetch_live)
         }),
-        Ok(snap @ Snapshot::Agy { .. }) if !is_live_agy && quota::agy::AGY_INACTIVE_QUOTA_VERIFIED => {
+        Ok(snap @ Snapshot::Agy { .. }) if !is_live_agy && quota::agy::inactive_enabled() => {
             let root = core.lock().unwrap().vault_root.clone();
             let mut result = quota::agy::isolated::fetch(&root, snap);
+            {
+                let mut guard = core.lock().unwrap();
+                let live = guard.provider(pid).capture_optional().ok().flatten();
+                if leaked(live.as_ref(), snap, guard.vault.active(pid) == Some(id)) {
+                    quota::agy::disable_inactive();
+                    guard.set_notice(NoticeKind::Error, t("quota.agy.leaked"));
+                }
+            }
             if let Some(next) = result.renewed {
                 let mut guard = core.lock().unwrap();
                 let AppCore { vault, agy, .. } = &mut *guard;
@@ -409,6 +417,11 @@ pub(super) fn renewed_claude_login(core: &AppCore, id: Uuid, previous: &Snapshot
         && !quota::is_snapshot_token_expired(&live, Utc::now())).then_some(live)
 }
 
+/// The isolated check must never sign the live agy in to the account it was checking.
+fn leaked(live: Option<&Snapshot>, checked: &Snapshot, switched: bool) -> bool {
+    !switched && live.is_some_and(|live| providers::agy::same_refresh_credential(live, checked))
+}
+
 pub(crate) fn fetch_claude(
     core: &Mutex<AppCore>,
     id: Uuid,
@@ -499,4 +512,22 @@ fn claude_for_quota(
     let mut guard = core.lock().unwrap();
     let AppCore { vault, claude, logs, .. } = &mut *guard;
     claude_refresh::finish(&mut LiveStore { vault, claude, logs, id }, pending, response)
+}
+
+#[cfg(test)]
+mod leak_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_checked_login_appearing_live_counts_as_a_leak() {
+        let snap = |refresh: &str| Snapshot::Agy {
+            primary: serde_json::to_vec(&serde_json::json!({"token":{"refresh_token":refresh}})).unwrap(),
+            unified: None, source: providers::AgySource::Legacy, possibly_stale: false,
+        };
+        let checked = snap("spare");
+        assert!(!leaked(None, &checked, false));
+        assert!(!leaked(Some(&snap("live")), &checked, false));
+        assert!(leaked(Some(&checked), &checked, false));
+        assert!(!leaked(Some(&checked), &checked, true));
+    }
 }

@@ -45,7 +45,6 @@ pub fn severity(state: &QuotaState, active: bool) -> Severity {
 
 pub fn message(state: &QuotaState, pid: ProviderId, active: bool) -> String {
     match state {
-        QuotaState::Message(s) if crate::i18n::matches("quota.mod.inactive", s) => crate::i18n::t("route.active_only").into(),
         QuotaState::Message(_) if failed(state) => crate::i18n::t(match (active, pid) {
             (false, _) => "quota.switch",
             (true, ProviderId::Claude) => "quota.open_claude",

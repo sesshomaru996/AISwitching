@@ -178,7 +178,7 @@ impl SchedulerState {
         if matches!(&latest.state, QuotaState::Message(s) if crate::i18n::matches("quota.mod.expired", s))
             && !(profile.provider == ProviderId::Claude && !active
                 && settings.claude_refresh_mode == crate::settings::ClaudeRefreshMode::OfficialThenApp)
-            && !(profile.provider == ProviderId::Agy && crate::quota::agy::AGY_INACTIVE_QUOTA_VERIFIED)
+            && !(profile.provider == ProviderId::Agy && crate::quota::agy::inactive_enabled())
         {
             return profile.updated_at > last;
         }
@@ -290,7 +290,7 @@ pub fn select_profiles_for_scheduled_check(
     let is_eligible_oauth = |p: &Profile| {
         p.provider == provider
             && p.info.auth_kind == "oauth"
-            && (provider != ProviderId::Agy || live_agy_id == Some(p.id) || crate::quota::agy::AGY_INACTIVE_QUOTA_VERIFIED)
+            && (provider != ProviderId::Agy || live_agy_id == Some(p.id) || crate::quota::agy::inactive_enabled())
     };
 
     match scope {
@@ -586,7 +586,7 @@ mod tests {
                 QuotaCheckScope::AllOAuth,
                 Some(agy_1.id)
             ),
-            vec![agy_1.id]
+            vec![agy_1.id, agy_2.id]
         );
     }
 

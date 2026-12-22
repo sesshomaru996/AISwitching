@@ -214,7 +214,6 @@ mod tests {
             primary: fixture(a, "old"), unified: None, source: AgySource::Legacy, possibly_stale: false,
         };
         let id = vault.save_with_active(&provider, None, "fixture", saved.clone(), false).unwrap();
-        assert!(!super::super::AGY_INACTIVE_QUOTA_VERIFIED);
         let inactive = crate::quota::fetch_for_snapshot(&saved, false, || unreachable!());
         assert!(matches!(inactive.state, QuotaState::Message(s) if s == t("quota.mod.inactive")));
         for case in ["start", "timeout", "mismatch", "success"] {
