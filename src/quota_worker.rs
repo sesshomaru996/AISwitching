@@ -156,7 +156,7 @@ fn enqueue_checks(
                 profiles,
                 &active,
                 pid,
-                guard.settings.quota_check_scope,
+                if scheduled { guard.settings.quota_check_scope } else { QuotaCheckScope::AllOAuth },
                 active.get(&ProviderId::Agy).copied(),
             );
             for id in ids {
@@ -275,7 +275,7 @@ fn check_one(
             return false;
         }
         let live = pid == ProviderId::Agy && guard.is_live_agy_profile(id);
-        if scheduled && pid == ProviderId::Agy && !live {
+        if scheduled && pid == ProviderId::Agy && !live && !quota::agy::AGY_INACTIVE_QUOTA_VERIFIED {
             return false;
         }
         (profile.clone(), guard.vault.snapshot(id), live)
@@ -283,19 +283,29 @@ fn check_one(
     let mut report = match &snapshot {
         Err(_) => QuotaReport::now(QuotaState::Error(t("main.snapshot").into())),
         Ok(snap) if scheduled && !quota::is_snapshot_oauth(snap) => return false,
-        Ok(snap @ Snapshot::Claude { .. }) => {
-            let prepared = claude_for_quota(core, id, snap.clone());
-            let report = match &prepared {
-                Ok(current) => quota::fetch_for_snapshot(current, false, quota::agy::fetch_live),
-                Err(reason) => QuotaReport::now(QuotaState::Warning(t(reason.key()).into())),
-            };
-            // Claude Code may have renewed the login while the quota request was in flight.
-            if prepared.is_err() || matches!(&report.state, QuotaState::Message(s) if s == quota::expired_message()) {
-                let newer = renewed_claude_login(&core.lock().unwrap(), id, prepared.as_ref().unwrap_or(snap));
-                if let Some(newer) = newer {
-                    quota::fetch_for_snapshot(&newer, false, quota::agy::fetch_live)
-                } else { report }
-            } else { report }
+        Ok(snap @ Snapshot::Claude { .. }) if scheduled && {
+            let guard = core.lock().unwrap();
+            guard.vault.active(pid) != Some(id)
+                && claude_refresh::rejected(&guard.vault, id, snap) == Ok(true)
+        } => return false,
+        Ok(snap @ Snapshot::Claude { .. }) => fetch_claude(core, id, snap, &claude_refresh::Http, |current| {
+            quota::fetch_for_snapshot(current, false, quota::agy::fetch_live)
+        }),
+        Ok(snap @ Snapshot::Agy { .. }) if !is_live_agy && quota::agy::AGY_INACTIVE_QUOTA_VERIFIED => {
+            let root = core.lock().unwrap().vault_root.clone();
+            let mut result = quota::agy::isolated::fetch(&root, snap);
+            if let Some(next) = result.renewed {
+                let mut guard = core.lock().unwrap();
+                let AppCore { vault, agy, .. } = &mut *guard;
+                if quota::agy::isolated::save(vault, agy, id, snap, next).is_err() {
+                    if matches!(result.state, QuotaState::Ok { .. }) {
+                        result.state = QuotaState::Warning(t("quota.sync_failed").into());
+                    } else {
+                        guard.log(LogLevel::Warn, t("quota.sync_failed"));
+                    }
+                }
+            }
+            QuotaReport::now(result.state)
         }
         Ok(snap) => quota::fetch_for_snapshot(snap, is_live_agy, quota::agy::fetch_live),
     };
@@ -399,20 +409,57 @@ pub(super) fn renewed_claude_login(core: &AppCore, id: Uuid, previous: &Snapshot
         && !quota::is_snapshot_token_expired(&live, Utc::now())).then_some(live)
 }
 
+pub(crate) fn fetch_claude(
+    core: &Mutex<AppCore>,
+    id: Uuid,
+    snap: &Snapshot,
+    exchange: &impl claude_refresh::Exchange,
+    fetch: impl Fn(&Snapshot) -> QuotaReport,
+) -> QuotaReport {
+    let prepared = claude_for_quota(core, id, snap.clone(), exchange);
+    let report = match &prepared {
+        Ok(current) => fetch(current),
+        Err(reason) => QuotaReport::now(QuotaState::Warning(t(reason.key()).into())),
+    };
+    // Claude Code may have renewed the login while the quota request was in flight.
+    if prepared.is_err() || matches!(&report.state, QuotaState::Message(s) if s == quota::expired_message()) {
+        let newer = renewed_claude_login(&core.lock().unwrap(), id, prepared.as_ref().unwrap_or(snap));
+        if let Some(newer) = newer {
+            fetch(&newer)
+        } else { report }
+    } else { report }
+}
+
 fn claude_for_quota(
     core: &Mutex<AppCore>,
     id: Uuid,
     snapshot: Snapshot,
+    exchange: &impl claude_refresh::Exchange,
 ) -> Result<Snapshot, claude_refresh::Failure> {
     use claude_refresh::{Failure, LiveStore};
 
     let (_refresh_lock, pending) = {
         let mut guard = core.lock().unwrap();
         let mode = guard.settings.claude_refresh_mode;
-        if guard.vault.active(ProviderId::Claude) != Some(id) || mode == ClaudeRefreshMode::Off {
+        if mode == ClaudeRefreshMode::Off {
             return Ok(snapshot);
         }
         let AppCore { vault, claude, logs, claude_refresh_attempt, .. } = &mut *guard;
+        if vault.active(ProviderId::Claude) != Some(id) {
+            if !claude_refresh::inactive_candidate(mode, &snapshot, Utc::now()) {
+                return Ok(snapshot);
+            }
+            let store = LiveStore { vault, claude, logs, id };
+            let _lock = instance::SingleInstance::acquire(claude_refresh::MUTEX_NAME)
+                .map_err(|_| Failure::Local)?
+                .ok_or(Failure::Busy)?;
+            let request = store.begin_inactive(&snapshot, Utc::now())?;
+            drop(guard);
+            let response = exchange.refresh(&request);
+            let mut guard = core.lock().unwrap();
+            let AppCore { vault, claude, logs, .. } = &mut *guard;
+            return LiveStore { vault, claude, logs, id }.finish_inactive(&snapshot, response);
+        }
         // Claude documents auth status as a query, not a refresh command.
         // Prefer a Claude-renewed login, without writing the vault before an app exchange.
         let snapshot = vault.snapshot(id).map_err(|_| Failure::Local)?;
@@ -440,7 +487,7 @@ fn claude_for_quota(
             snapshot.clone(),
             now,
             Instant::now(),
-            claude_refresh_attempt,
+            claude_refresh_attempt.entry(id).or_default(),
         )?
         else {
             return Ok(snapshot);
@@ -448,7 +495,7 @@ fn claude_for_quota(
         store.logs.push(LogLevel::Info, t("quota.claude_refresh.sending"));
         (refresh_lock, pending)
     };
-    let response = claude_refresh::send(&claude_refresh::Http, &pending)?;
+    let response = claude_refresh::send(exchange, &pending)?;
     let mut guard = core.lock().unwrap();
     let AppCore { vault, claude, logs, .. } = &mut *guard;
     claude_refresh::finish(&mut LiveStore { vault, claude, logs, id }, pending, response)

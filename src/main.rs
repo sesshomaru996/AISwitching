@@ -112,6 +112,12 @@ fn show_pairing(ui: &mut egui::Ui, pairing: &remote::auth::Pairing, remaining: u
 }
 
 fn main() -> eframe::Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-agy-isolation")) {
+        diagnose::attach_console();
+        let id = env::args_os().nth(2).and_then(|s| Uuid::parse_str(s.to_str()?).ok());
+        quota::agy::isolated::verify(&AppPaths::from_env(), id);
+        return Ok(());
+    }
     if env::args_os().skip(1).any(|arg| arg == "--diagnose") {
         i18n::activate(Language::Auto);
         diagnose::run(&AppPaths::from_env());
@@ -128,6 +134,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let paths = AppPaths::from_env();
+    quota::agy::isolated::cleanup(&paths.vault_root);
     let recovered = recovery::startup(&paths.vault_root);
     let settings = settings::load_settings(&paths.vault_root);
     if let Ok(settings) = &settings { i18n::activate(settings.language); }
@@ -362,7 +369,7 @@ struct AppCore {
     quotas: QuotaCache,
     quota_loading: HashSet<Uuid>,
     agy_tier: Option<(Uuid, Instant, String)>,
-    claude_refresh_attempt: Option<Instant>,
+    claude_refresh_attempt: HashMap<Uuid, Option<Instant>>,
     settings: AppSettings,
     scheduler: SchedulerState,
     logs: LogBuffer,
@@ -442,7 +449,7 @@ impl AppCore {
             quotas,
             quota_loading: HashSet::new(),
             agy_tier: None,
-            claude_refresh_attempt: None,
+            claude_refresh_attempt: HashMap::new(),
             settings,
             scheduler: SchedulerState::default(),
             logs,

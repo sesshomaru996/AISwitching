@@ -1,4 +1,4 @@
-//! Guarded fallback for the active Claude Code OAuth login, used only by quota checks.
+//! Guarded fallback for Claude Code OAuth profiles, used only by quota checks.
 use crate::{
     fsutil::{self, Transaction},
     i18n::t,
@@ -20,6 +20,9 @@ const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
+    SignIn,
+    InUse,
+    Recovered,
     InvalidGrant,
     Exchange,
     Local,
@@ -31,6 +34,9 @@ pub enum Failure {
 impl Failure {
     pub fn key(self) -> &'static str {
         match self {
+            Self::SignIn => "quota.claude_refresh.sign_in",
+            Self::InUse => "quota.claude_refresh.in_use",
+            Self::Recovered => "quota.claude_refresh.recovered",
             Self::InvalidGrant => "quota.claude_refresh.invalid_grant",
             Self::Exchange => "quota.claude_refresh.exchange_failed",
             Self::Local => "quota.claude_refresh.local_failed",
@@ -105,21 +111,22 @@ pub fn begin(
     {
         return Err(Failure::Cooldown);
     }
-    let scope = oauth["scopes"].as_array()
-        .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
-        .or_else(|| oauth["scopes"].as_str().or_else(|| oauth["scope"].as_str()).map(str::to_owned))
-        .filter(|s| !s.trim().is_empty());
+    let request = request(oauth, refresh);
     store.backup(&live).map_err(|_| Failure::Local)?;
     store.log(LogLevel::Info, "quota.claude_refresh.backed_up");
     if store.read_active().map_err(|_| Failure::Local)?.as_ref() != Some(&live) {
         return Err(Failure::Changed);
     }
     *last_attempt = Some(attempt_at);
-    Ok(Some(Pending {
-        saved,
-        live,
-        request: Request { grant_type: "refresh_token", client_id: CLIENT_ID, refresh_token: refresh.into(), scope },
-    }))
+    Ok(Some(Pending { saved, live, request }))
+}
+
+fn request(oauth: &Value, refresh: &str) -> Request {
+    let scope = oauth["scopes"].as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+        .or_else(|| oauth["scopes"].as_str().or_else(|| oauth["scope"].as_str()).map(str::to_owned))
+        .filter(|s| !s.trim().is_empty());
+    Request { grant_type: "refresh_token", client_id: CLIENT_ID, refresh_token: refresh.into(), scope }
 }
 
 pub fn send(exchange: &impl Exchange, pending: &Pending) -> Result<Fields, Failure> {
@@ -310,7 +317,7 @@ impl Store for LiveStore<'_> {
     }
 
     fn last_backup(&self) -> anyhow::Result<Option<DateTime<Utc>>> {
-        let path = self.vault.backup_root().join(BACKUP_GROUP);
+        let path = self.vault.backup_root().join(self.group());
         let entries = match std::fs::read_dir(path) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -318,7 +325,9 @@ impl Store for LiveStore<'_> {
         };
         let mut latest = None;
         for entry in entries {
-            match std::fs::metadata(entry?.path().join("backup.dpapi")) {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            match std::fs::metadata(entry.path().join("backup.dpapi")) {
                 Ok(file) => latest = latest.max(Some(DateTime::from(file.modified()?))),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
@@ -332,7 +341,7 @@ impl Store for LiveStore<'_> {
         let mut tx = Transaction::default();
         tx.original("file", self.claude.config.join(".credentials.json").to_string_lossy().into_owned(), Some(credentials.clone()));
         tx.original("json-field", format!("{}#oauthAccount", self.claude.global()?.display()), account.as_ref().map(serde_json::to_vec).transpose()?);
-        self.vault.backup_transaction(BACKUP_GROUP, &tx)
+        self.vault.backup_transaction(&self.group(), &tx)
     }
 
     fn save(&mut self, expected: &Snapshot, next: &Snapshot) -> anyhow::Result<()> {
@@ -354,6 +363,9 @@ impl Store for LiveStore<'_> {
         self.logs.push(level, t(key));
     }
 }
+
+mod inactive;
+pub use inactive::{inactive_candidate, rejected};
 
 #[cfg(test)]
 mod tests;

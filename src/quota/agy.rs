@@ -9,10 +9,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod isolated;
+
+// Enable only after proving the installed agy leaves Windows Credential Manager unchanged.
+pub const AGY_INACTIVE_QUOTA_VERIFIED: bool = false;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn agy_command() -> Option<Command> {
-    let mut command = Command::new(executable("agy")?);
+    Some(base_command(executable("agy")?))
+}
+
+fn base_command(exe: std::path::PathBuf) -> Command {
+    let mut command = Command::new(exe);
     command
         .env("AGY_CLI_NONINTERACTIVE_HEADLESS", "1")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -24,21 +33,50 @@ fn agy_command() -> Option<Command> {
         .env_remove("GOOGLE_GEMINI_BASE_URL")
         .env_remove("CLOUD_CODE_URL")
         .creation_flags(CREATE_NO_WINDOW);
-    Some(command)
+    command
 }
 
 pub fn fetch_live() -> QuotaState {
     let Some(mut command) = agy_command() else {
         return QuotaState::Error(crate::i18n::t("quota.agy.missing").into());
     };
-    let Ok(mut child) = command.args(["usage", "--json"])
+    command.args(["usage", "--json"]);
+    match run(&mut command, false) {
+        Ok((success, stdout, stderr)) => classify_output(success, &stdout, &stderr),
+        Err(state) => state,
+    }
+}
+
+fn run(command: &mut Command, isolated: bool) -> Result<(bool, String, String), QuotaState> {
+    use crate::remote::runner::Job;
+    use std::os::windows::io::AsRawHandle;
+
+    let failed = || QuotaState::Error(crate::i18n::t("quota.agy.start").into());
+    let job = if isolated {
+        // Start suspended so even immediate descendants are inside the kill-on-close job.
+        command.creation_flags(CREATE_NO_WINDOW | 0x0000_0004);
+        Some(Job::new().map_err(|_| failed())?)
+    } else { None };
+    let Ok(mut child) = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
     else {
-        return QuotaState::Error(crate::i18n::t("quota.agy.start").into());
+        return Err(failed());
     };
+    if let Some(job) = &job {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
+        }
+        let handle = child.as_raw_handle();
+        if job.assign(handle).is_err() || unsafe { NtResumeProcess(handle) } < 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failed());
+        }
+    }
 
     let stdout_handle = child.stdout.take().map(|mut out| {
         std::thread::spawn(move || {
@@ -63,6 +101,7 @@ pub fn fetch_live() -> QuotaState {
                 std::thread::sleep(Duration::from_millis(50));
             }
             _ => {
+                if let Some(job) = &job { job.kill(); }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -71,22 +110,23 @@ pub fn fetch_live() -> QuotaState {
     };
 
     let Some(status) = status else {
-        return QuotaState::Error(crate::i18n::t("quota.agy.timeout").into());
+        return Err(QuotaState::Error(crate::i18n::t("quota.agy.timeout").into()));
     };
 
+    drop(job);
     // Descendants can keep inherited pipes open even after agy exits.
     while stdout_handle.as_ref().is_some_and(|h| !h.is_finished())
         || stderr_handle.as_ref().is_some_and(|h| !h.is_finished())
     {
         if Instant::now() >= deadline {
-            return QuotaState::Error(crate::i18n::t("quota.agy.timeout").into());
+            return Err(QuotaState::Error(crate::i18n::t("quota.agy.timeout").into()));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
-    classify_output(status.success(), &stdout, &stderr)
+    Ok((status.success(), stdout, stderr))
 }
 
 fn classify_output(success: bool, stdout: &str, stderr: &str) -> QuotaState {

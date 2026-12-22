@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{fs, io::{self, Write}, path::Path};
 
-pub fn run(paths: &AppPaths) {
+pub(crate) fn attach_console() {
     // Release builds use the Windows GUI subsystem. Preserve redirected stdout.
     use std::os::windows::io::AsRawHandle;
     if io::stdout().as_raw_handle().is_null() {
@@ -17,6 +17,10 @@ pub fn run(paths: &AppPaths) {
         }
         unsafe { AttachConsole(u32::MAX); }
     }
+}
+
+pub fn run(paths: &AppPaths) {
+    attach_console();
     let _ = report_with(paths, &WindowsCredentials, &mut io::stdout().lock());
 }
 

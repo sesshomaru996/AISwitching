@@ -84,9 +84,9 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
     fn TerminateJobObject(job: *mut std::ffi::c_void, code: u32) -> i32;
 }
-pub(super) struct Job(OwnedHandle);
+pub(crate) struct Job(OwnedHandle);
 impl Job {
-    pub(super) fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() { return Err(std::io::Error::last_os_error()); }
         let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
@@ -95,10 +95,10 @@ impl Job {
         if unsafe { SetInformationJobObject(handle, 9, &limits as *const _ as _, std::mem::size_of_val(&limits) as u32) } == 0 { return Err(std::io::Error::last_os_error()); }
         Ok(job)
     }
-    pub(super) fn assign(&self, child: RawHandle) -> std::io::Result<()> {
+    pub(crate) fn assign(&self, child: RawHandle) -> std::io::Result<()> {
         if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     }
-    pub(super) fn kill(&self) { unsafe { TerminateJobObject(self.0.as_raw_handle(), 1); } }
+    pub(crate) fn kill(&self) { unsafe { TerminateJobObject(self.0.as_raw_handle(), 1); } }
 }
 
 pub(super) fn resolve_cli(tool: ProviderId) -> Option<PathBuf> {

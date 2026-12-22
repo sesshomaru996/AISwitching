@@ -175,7 +175,11 @@ impl SchedulerState {
         if last > now {
             return true;
         }
-        if matches!(&latest.state, QuotaState::Message(s) if crate::i18n::matches("quota.mod.expired", s)) {
+        if matches!(&latest.state, QuotaState::Message(s) if crate::i18n::matches("quota.mod.expired", s))
+            && !(profile.provider == ProviderId::Claude && !active
+                && settings.claude_refresh_mode == crate::settings::ClaudeRefreshMode::OfficialThenApp)
+            && !(profile.provider == ProviderId::Agy && crate::quota::agy::AGY_INACTIVE_QUOTA_VERIFIED)
+        {
             return profile.updated_at > last;
         }
         let mut minutes = i64::from(settings.quota_interval_minutes);
@@ -286,7 +290,7 @@ pub fn select_profiles_for_scheduled_check(
     let is_eligible_oauth = |p: &Profile| {
         p.provider == provider
             && p.info.auth_kind == "oauth"
-            && (provider != ProviderId::Agy || live_agy_id == Some(p.id))
+            && (provider != ProviderId::Agy || live_agy_id == Some(p.id) || crate::quota::agy::AGY_INACTIVE_QUOTA_VERIFIED)
     };
 
     match scope {
@@ -535,6 +539,7 @@ mod tests {
         let codex_apikey = make_profile(ProviderId::Codex, "ak", "apikey");
         let agy_1 = make_profile(ProviderId::Agy, "a1", "oauth");
         let agy_2 = make_profile(ProviderId::Agy, "a2", "oauth");
+        let claude = make_profile(ProviderId::Claude, "inactive", "oauth");
 
         let profiles = vec![
             codex_oauth_1.clone(),
@@ -543,10 +548,15 @@ mod tests {
             codex_apikey,
             agy_1.clone(),
             agy_2.clone(),
+            claude.clone(),
         ];
         let mut active = HashMap::new();
         active.insert(ProviderId::Codex, codex_oauth_1.id);
         active.insert(ProviderId::Agy, agy_1.id);
+        assert_eq!(
+            select_profiles_for_scheduled_check(&profiles, &active, ProviderId::Claude, QuotaCheckScope::AllOAuth, None),
+            vec![claude.id]
+        );
 
         assert_eq!(
             select_profiles_for_scheduled_check(

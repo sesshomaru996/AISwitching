@@ -284,7 +284,7 @@ fn live_adapter_backs_up_and_verifies_fixture_files() {
     let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
     let pending = begin(&mut store, saved.clone(), now(), Instant::now(), &mut None).unwrap().unwrap();
     assert!(store.last_backup().unwrap().is_some());
-    let backup = fs::read_dir(store.vault.backup_root().join(BACKUP_GROUP)).unwrap()
+    let backup = fs::read_dir(store.vault.backup_root().join(store.group())).unwrap()
         .next().unwrap().unwrap().path().join("backup.dpapi");
     let originals: Value = serde_json::from_slice(&dpapi::open(&fs::read(backup).unwrap()).unwrap()).unwrap();
     assert_eq!(originals[0]["bytes"], json!(credentials));
@@ -296,4 +296,134 @@ fn live_adapter_backs_up_and_verifies_fixture_files() {
     assert_eq!(claude.capture().unwrap(), updated);
     assert!(!store.compare_write(&saved, &updated).unwrap());
     assert!(fs::read_to_string(claude.global().unwrap()).unwrap().contains("\"keep\":true"));
+}
+
+#[test]
+fn inactive_refuses_shared_credentials_and_unreadable_instances() {
+    use crate::fsutil::TestDir;
+    use std::fs;
+    for case in ["live token", "live account", "instance token", "instance account", "malformed", "unreadable", "saved"] {
+        let dir = TestDir::new();
+        let claude = Claude { config: dir.0.join("live"), home: dir.0.clone() };
+        let mut vault = Vault::empty(dir.0.join("vault"));
+        let saved = snapshot("a", OLD, 1);
+        let id = vault.save_with_active(&claude, None, "a", saved.clone(), false).unwrap();
+        let other = if case.ends_with("account") { snapshot("a", NEW, 1) } else { snapshot("b", OLD, 1) };
+        if case == "saved" {
+            vault.save_with_active(&claude, None, "b", other, false).unwrap();
+        } else {
+            let home = if case.starts_with("live") { claude.config.clone() } else { vault.root().join("instances/test") };
+            fs::create_dir_all(&home).unwrap();
+            let file = home.join(".credentials.json");
+            let Snapshot::Claude { credentials, account } = other else { unreachable!() };
+            match case {
+                "malformed" => fs::write(file, b"{").unwrap(),
+                "unreadable" => fs::create_dir(file).unwrap(),
+                _ => {
+                    fs::write(file, credentials).unwrap();
+                    fs::write(home.join(".claude.json"), json!({"oauthAccount":account}).to_string()).unwrap();
+                }
+            }
+        }
+        let mut logs = LogBuffer::default();
+        let store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+        let http = success();
+        let result = store.begin_inactive(&saved, Utc::now()).and_then(|r| http.refresh(&r));
+        assert!(matches!(result, Err(Failure::InUse)), "{case}");
+        assert_eq!(http.calls.get(), 0);
+        assert!(store.last_backup().unwrap().is_none());
+    }
+}
+
+#[test]
+fn inactive_cooldown_per_profile_and_invalid_grant_survive_restart() {
+    use crate::fsutil::TestDir;
+    let dir = TestDir::new();
+    let claude = Claude { config: dir.0.join("live"), home: dir.0.clone() };
+    let root = dir.0.join("vault");
+    let mut vault = Vault::empty(root.clone());
+    let saved = snapshot("a", OLD, 1);
+    let other = snapshot("b", EXTERNAL, 1);
+    let id = vault.save_with_active(&claude, None, "a", saved.clone(), false).unwrap();
+    let sibling = vault.save_with_active(&claude, None, "b", other.clone(), false).unwrap();
+    let mut logs = LogBuffer::default();
+    for failure in [Failure::Exchange, Failure::InvalidGrant] {
+        let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+        let later = Utc::now() + chrono::Duration::minutes(11);
+        let request = store.begin_inactive(&saved, later).unwrap();
+        let http = FakeHttp { calls: Cell::new(0), reply: Err(failure) };
+        let result = store.finish_inactive(&saved, http.refresh(&request));
+        let invalid = failure == Failure::InvalidGrant;
+        assert_eq!(result.err(), Some(if invalid { Failure::SignIn } else { failure }));
+        vault = Vault::load(root.clone()).unwrap();
+        let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+        let retry = store.begin_inactive(&saved, if invalid { later } else { Utc::now() }).and_then(|r| http.refresh(&r));
+        assert_eq!(retry.err(), Some(if invalid { Failure::SignIn } else { Failure::Cooldown }));
+        assert_eq!(http.calls.get(), 1);
+        if invalid {
+            let changed = snapshot("a", NEW, 2);
+            store.save(&saved, &changed).unwrap();
+            assert!(store.begin_inactive(&changed, later).is_ok());
+        } else {
+            store.id = sibling;
+            assert!(store.last_backup().unwrap().is_none());
+            assert!(store.begin_inactive(&other, Utc::now()).is_ok());
+        }
+    }
+}
+
+#[test]
+fn inactive_cas_failure_seals_rotated_credentials() {
+    use crate::{dpapi, fsutil::TestDir};
+    use std::fs;
+    let dir = TestDir::new();
+    let claude = Claude { config: dir.0.join("live"), home: dir.0.clone() };
+    let mut vault = Vault::empty(dir.0.join("vault"));
+    let saved = snapshot("a", OLD, 1);
+    let id = vault.save_with_active(&claude, None, "a", saved.clone(), false).unwrap();
+    let mut logs = LogBuffer::default();
+    let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+    let request = store.begin_inactive(&saved, Utc::now()).unwrap();
+    let response = success().refresh(&request);
+    let competing = snapshot("a", EXTERNAL, 2);
+    store.save(&saved, &competing).unwrap();
+    assert_eq!(store.finish_inactive(&saved, response).err(), Some(Failure::Recovered));
+    assert!(store.vault.snapshot(id).unwrap() == competing);
+    let mut backups = fs::read_dir(store.vault.backup_root().join(store.group())).unwrap();
+    assert!(backups.any(|entry| {
+        let sealed = fs::read(entry.unwrap().path().join("backup.dpapi")).unwrap();
+        let originals: Value = serde_json::from_slice(&dpapi::open(&sealed).unwrap()).unwrap();
+        let raw: Vec<u8> = serde_json::from_value(originals[0]["bytes"].clone()).unwrap();
+        let backup = serde_json::from_slice(&raw).unwrap();
+        refresh_token(&backup).as_deref() == Some(NEW)
+    }));
+    assert!(!claude.config.exists());
+}
+
+#[test]
+fn inactive_worker_obeys_modes_and_saves_before_fetching() {
+    use crate::{AppCore, AppPaths, fsutil::TestDir, quota::{QuotaReport, QuotaState}, quota_worker::fetch_claude, settings::ClaudeRefreshMode::*};
+    let dir = TestDir::new();
+    let paths = AppPaths {
+        vault_root: dir.0.join("vault"), user_home: dir.0.clone(),
+        claude_config: dir.0.join("live"), gemini_dir: dir.0.join("gemini"), codex_home: dir.0.join("codex"),
+    };
+    let mut core = AppCore::new(paths, Ok(Default::default()));
+    let saved = snapshot("a", OLD, Utc::now().timestamp_millis() + 90_000);
+    let id = core.vault.save_with_active(&core.claude, None, "a", saved.clone(), false).unwrap();
+    let core = std::sync::Mutex::new(core);
+    let http = success();
+    for mode in [Off, OfficialOnly, OfficialThenApp] {
+        core.lock().unwrap().settings.claude_refresh_mode = mode;
+        let expected = if mode == OfficialThenApp { NEW } else { OLD };
+        let report = fetch_claude(&core, id, &saved, &http, |snap| {
+            let guard = core.lock().unwrap();
+            assert!(guard.vault.snapshot(id).unwrap() == *snap);
+            assert!(refresh_token(snap).as_deref() == Some(expected));
+            assert!(!guard.claude.config.exists());
+            QuotaReport::now(QuotaState::Message("checked".into()))
+        });
+        assert!(matches!(report.state, QuotaState::Message(_)));
+        assert_eq!(http.calls.get(), u32::from(mode == OfficialThenApp));
+    }
 }

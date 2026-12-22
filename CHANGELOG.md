@@ -4,6 +4,9 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Check all eligible OAuth profiles manually, independently of scheduling scope. Inactive Claude renewal now checks for shared logins, saves only to the vault, and stops on rejected credentials. Renewal cooldowns persist per profile.
+- Add a human-only Antigravity isolation check. Inactive Antigravity quota remains disabled pending verification.
+
 - Import all three current local OAuth logins in one click with per-tool results and quota checks. New installations default to automatic detection. Ignored and deleted accounts stay skipped across restarts.
 - Switch immediately by default, with an unsaved-login prompt, open-session count and 60-second Undo. Existing Ask settings migrate once; Close and subsequent choices are preserved.
 

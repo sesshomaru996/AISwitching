@@ -70,8 +70,13 @@ fn write_if_unchanged(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Res
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        let from = wide(&temp);
-        let to = wide(path);
+        // MoveFileExW needs verbatim paths beyond MAX_PATH, unlike std::fs.
+        let (from, to) = if temp.as_os_str().len().max(path.as_os_str().len()) >= 260 {
+            let dir = parent.canonicalize()?;
+            (wide(&dir.join(temp.file_name().unwrap())), wide(&dir.join(path.file_name().unwrap())))
+        } else {
+            (wide(&temp), wide(path))
+        };
         if let Some(expected) = expected
             && read(path)?.as_deref() != Some(expected)
         {

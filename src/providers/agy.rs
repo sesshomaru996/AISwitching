@@ -104,7 +104,7 @@ fn log_email(log: &str, since: DateTime<Local>, until: DateTime<Local>) -> Optio
 pub(crate) const PRIMARY: (&str, &str) = ("gemini:antigravity", "antigravity");
 pub(crate) const UNIFIED: (&str, &str) = ("gemini:antigravity-unified", "antigravity-unified");
 const TOKEN_KEYS: [&str; 4] = ["access_token", "refresh_token", "token_type", "expiry"];
-const FALLBACK_FILES: [&str; 2] = [
+pub(crate) const FALLBACK_FILES: [&str; 2] = [
     "jetski-standalone-oauth-token",
     "antigravity-cli/antigravity-oauth-token",
 ];
@@ -369,7 +369,7 @@ fn merge_unified_payload(existing: &Value, source: &Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(obj)?)
 }
 
-fn decode_and_validate(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn decode_and_validate(bytes: &[u8]) -> Result<Vec<u8>> {
     let decoded = payload(bytes)?;
     validate(&parse(&decoded)?)?;
     Ok(decoded)

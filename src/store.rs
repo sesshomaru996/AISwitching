@@ -299,6 +299,8 @@ impl Vault {
         &self.index.switch_history
     }
 
+    pub(crate) fn root(&self) -> &Path { &self.root }
+
     pub fn backup_root(&self) -> PathBuf {
         self.root.join("backups")
     }
