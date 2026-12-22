@@ -22,13 +22,13 @@ pub(super) struct Desk {
     pub new_accounts: Vec<Uuid>,
     review: Option<Vec<(ProviderId, String, String, bool)>>,
 
-    back: Vec<ActivePage>,
+    pub(super) back: Vec<ActivePage>,
     pub detail: Option<Uuid>,
     pub archived: bool,
     pub group: String,
     pub settings_zone: SettingsZone,
     pub(super) palette: bool,
-    query: String,
+    pub(super) query: String,
     theme: Option<(Theme, bool)>,
     prompt: Option<(ProviderId, Uuid, Uuid)>,
     pub project: HashMap<String, Uuid>,
@@ -568,47 +568,23 @@ impl App {
         let mut index = PAGES.iter().position(|p| p.0 == self.page).unwrap();
         ui_theme::rail(root, &items, &mut index);
         self.go(PAGES[index].0);
+        if self.page == ActivePage::Quota {
+            self.quota_page(root);
+            return;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.inner_margin(ui_theme::LG as i8))
             .show_inside(root, |ui| {
-                let quota = self.page == ActivePage::Quota;
-                let title = t(if quota { "seven.title" } else { PAGES[index].2 });
-                let mut back = self.modal.is_none()
-                    && !self.desk.busy()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft));
-                ui_theme::page_header(ui, title, |ui| {
-                    if quota {
-                        self.quota_actions(ui);
-                    }
-                    if self.page == ActivePage::Sessions
-                        && ui_theme::icon_button(ui, Icon::Refresh, t("ui.refresh_now")).clicked()
-                    {
-                        let _ = self.sessions_tx.send(SessionWorkerCmd::RefreshNow);
-                    }
-                    if ui_theme::button(ui, &format!("{}  Ctrl+K", t("seven.search"))).clicked() {
-                        self.desk.palette = true;
-                        self.desk.query.clear();
-                    }
-                    if !self.desk.back.is_empty()
-                        && ui_theme::icon_button(ui, Icon::Back, t("desk.back")).clicked()
-                    {
-                        back = true;
-                    }
-                });
-                if back && let Some(page) = self.desk.back.pop() {
-                    self.page = page;
-                    ctx.request_repaint();
+                if self.page == ActivePage::Sessions {
+                    self.notices(ui);
+                    self.render_sessions_panel(ui, &ctx);
                     return;
                 }
-                self.notices(ui);
+                if self.shell_header(ui, t(PAGES[index].2)) {
+                    return;
+                }
                 match self.page {
-                    ActivePage::Quota => self.quota_page(ui),
-                    ActivePage::Sessions => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("sessions")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| self.render_sessions_panel(ui, &ctx));
-                    }
+                    ActivePage::Sessions | ActivePage::Quota => unreachable!(),
                     ActivePage::Stats => self.stats.show(ui, &self.core),
                     ActivePage::Remote => {
                         egui::ScrollArea::vertical()
@@ -620,6 +596,39 @@ impl App {
                 }
             });
     }
+    pub(super) fn shell_header(&mut self, ui: &mut egui::Ui, title: &str) -> bool {
+        let narrow = ui.available_width() < 800.;
+        let mut back = self.modal.is_none()
+            && !self.desk.busy()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft));
+        ui_theme::page_header(ui, title, |ui| {
+            if self.page == ActivePage::Quota {
+                self.quota_actions(ui);
+            }
+            let search = if narrow {
+                ui_theme::icon_button(ui, Icon::Search, t("seven.search"))
+            } else {
+                ui_theme::button(ui, &format!("{}  Ctrl+K", t("seven.search")))
+            };
+            if search.clicked() {
+                self.desk.palette = true;
+                self.desk.query.clear();
+            }
+            if !self.desk.back.is_empty()
+                && ui_theme::icon_button(ui, Icon::Back, t("desk.back")).clicked()
+            {
+                back = true;
+            }
+        });
+        if back && let Some(page) = self.desk.back.pop() {
+            self.page = page;
+            ui.ctx().request_repaint();
+            return true;
+        }
+        self.notices(ui);
+        false
+    }
+
     pub(super) fn import_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(ui_theme::semibold(t("import.pc")), |ui| {
             if ui_theme::button(ui, t("import.pc")).clicked() {

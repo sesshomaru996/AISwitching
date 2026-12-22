@@ -11,6 +11,7 @@ pub enum Icon {
     Settings,
     Back,
     Refresh,
+    Search,
     Close,
 }
 pub struct RailItem<'a> {
@@ -30,6 +31,10 @@ fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
         ))
     };
     match icon {
+        Icon::Search => {
+            paint.circle_stroke(pt(10., 10.), 6., stroke);
+            line(&[(15., 15.), (21., 21.)]);
+        }
         Icon::Quota => {
             for (y, end) in [(6., 13.), (12., 20.), (18., 10.)] {
                 line(&[(4., y), (end, y)]);
@@ -91,7 +96,8 @@ fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
 }
 fn icon_control(ui: &mut Ui, item: &RailItem<'_>, selected: bool) -> Response {
     let p = palette(ui);
-    let (r, response) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(Vec2::splat(ui.spacing().interact_size.y), Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, item.label)
     });
@@ -157,6 +163,7 @@ pub fn rail(ui: &mut Ui, items: &[RailItem<'_>], selected: &mut usize) {
             ui.painter()
                 .vline(r.right() - 0.5, r.y_range(), Stroke::new(1_f32, p.border));
             ui.vertical_centered(|ui| {
+                ui.spacing_mut().interact_size.y = PRIMARY_HEIGHT;
                 ui.add_space(LG);
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
                 let pt = |x: f32, y: f32| logo.center() + vec2(x - 128., y - 121.) * (24. / 256.);
@@ -214,7 +221,12 @@ pub fn page_header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) -> R
         if wrap {
             ui.label(heading.clone());
         }
+        ui.spacing_mut().interact_size.y = PRIMARY_HEIGHT;
         ui.horizontal(|ui| {
+            if width < 800. {
+                ui.spacing_mut().button_padding.x = 5.;
+                ui.spacing_mut().item_spacing.x = XS;
+            }
             if !wrap {
                 ui.label(heading);
             }
@@ -228,47 +240,99 @@ pub fn page_header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) -> R
     .rect
 }
 
-pub fn list_row(ui: &mut Ui, selected: bool, title: &str, meta: &str, second: &str) -> Response {
-    let p = palette(ui);
-    let bg = ui.painter().add(egui::Shape::Noop);
-    let pad = if ui.spacing().interact_size.y < CONTROL {
-        4
+pub fn cell(ui: &Ui, r: Rect, text: &str, font: FontId, color: Color32, align: egui::Align2) {
+    let painter = ui.painter_at(r);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
+    let g = painter.layout_job(job);
+    let pos = align.align_size_within_rect(g.size(), r).min;
+    painter.galley(pos, g, color);
+}
+
+pub fn row_height(ui: &Ui) -> f32 {
+    if ui.spacing().interact_size.y < CONTROL {
+        56.
     } else {
-        8
-    };
-    let r = egui::Frame::NONE
-        .inner_margin(Margin::symmetric(12, pad))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().interact_size.y = 20.;
-            ui.horizontal(|ui| {
-                let w = ui.available_width() * 0.35;
-                ui.add_sized(
-                    [ui.available_width() - w - SM, 20.],
-                    egui::Label::new(semibold(title))
-                        .halign(Align::Min)
-                        .truncate(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(egui::Label::new(mono(meta).size(SECONDARY)).truncate())
-                });
-            });
-            ui.add(
-                egui::Label::new(RichText::new(second).size(SECONDARY).color(p.text_muted))
-                    .truncate(),
-            );
-        })
-        .response
-        .interact(Sense::click());
+        64.
+    }
+}
+
+pub fn list_row(ui: &mut Ui, selected: bool, title: &str, meta: &str, second: &str) -> Response {
+    state_row(
+        ui,
+        selected,
+        title,
+        meta,
+        second,
+        "",
+        palette(ui).text_muted,
+    )
+}
+
+pub fn state_row(
+    ui: &mut Ui,
+    selected: bool,
+    title: &str,
+    meta: &str,
+    second: &str,
+    state: &str,
+    ink: Color32,
+) -> Response {
+    let p = palette(ui);
+    let height = row_height(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let area = rect.shrink2(vec2(MD, 0.));
+    for (dy, left, font, right, end_font, color) in [
+        (
+            -11.,
+            title,
+            FontId::new(BODY, named("semibold")),
+            meta,
+            FontId::monospace(SECONDARY),
+            p.text_muted,
+        ),
+        (
+            11.,
+            second,
+            FontId::proportional(SECONDARY),
+            state,
+            FontId::proportional(SECONDARY),
+            ink,
+        ),
+    ] {
+        let y = area.center().y + dy;
+        let mut line = area;
+        line.set_top(y - 11.);
+        line.set_bottom(y + 11.);
+        if !right.is_empty() {
+            let end = ui
+                .painter()
+                .layout_no_wrap(right.into(), end_font.clone(), color);
+            let width = end.size().x.min(area.width() * 0.55);
+            let mut tail = line;
+            tail.set_left(area.right() - width);
+            cell(ui, tail, right, end_font, color, egui::Align2::RIGHT_CENTER);
+            line.set_right(tail.left() - SM);
+        }
+        cell(
+            ui,
+            line,
+            left,
+            font,
+            if dy < 0. { p.text } else { p.text_muted },
+            egui::Align2::LEFT_CENTER,
+        );
+    }
     r.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::SelectableLabel,
             ui.is_enabled(),
             selected,
-            format!("{title} {meta} {second}"),
+            format!("{title} {meta} {second} {state}"),
         )
     });
-    if selected || r.hovered() {
+    if selected || r.hovered() || r.has_focus() {
         ui.painter().set(
             bg,
             egui::Shape::rect_filled(
@@ -381,16 +445,31 @@ pub fn select<T: PartialEq + Clone>(
             .labelled_by(caption.id);
     });
 }
+pub fn input<'a>(ui: &Ui, value: &'a mut dyn egui::TextBuffer) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(value)
+        .desired_width(f32::INFINITY)
+        .min_size(vec2(0., ui.spacing().interact_size.y))
+        .margin(Margin::symmetric(10, 2))
+        .vertical_align(Align::Center)
+}
+
+pub fn multiline<'a>(ui: &Ui, value: &'a mut dyn egui::TextBuffer) -> egui::TextEdit<'a> {
+    egui::TextEdit::multiline(value)
+        .desired_width(f32::INFINITY)
+        .min_size(vec2(0., ui.spacing().interact_size.y))
+        .margin(Margin::symmetric(10, 8))
+}
+
 pub fn text_input(ui: &mut Ui, label: &str, value: &mut String, error: Option<&str>) -> Response {
     let caption = ui.label(label);
-    let r = ui.text_edit_singleline(value).labelled_by(caption.id);
+    let r = ui.add(input(ui, value)).labelled_by(caption.id);
     if let Some(message) = error {
         ui.colored_label(palette(ui).tone(Tone::Danger).2, message);
     }
     r
 }
 pub fn search_input(ui: &mut Ui, value: &mut String, label: &str) -> Response {
-    let r = ui.add(egui::TextEdit::singleline(value).hint_text(label));
+    let r = ui.add(input(ui, value).hint_text(label));
     r.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, ui.is_enabled(), label));
     r
 }
@@ -532,11 +611,18 @@ pub fn dialog_frame<T>(
         ui.set_width((width.min(screen.width() - 16.) - 34.).max(1.));
         ui.set_max_height(screen.height() - 50.);
         let header = ui.horizontal(|ui| {
-            ui.add_sized(
-                [ui.available_width() - 52., 44.],
-                egui::Label::new(semibold(title).size(PANEL))
-                    .halign(Align::Min)
-                    .truncate(),
+            ui.spacing_mut().interact_size.y = PRIMARY_HEIGHT;
+            ui.allocate_ui_with_layout(
+                [ui.available_width() - 52., 44.].into(),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(semibold(title).size(PANEL))
+                            .halign(Align::Min)
+                            .truncate(),
+                    );
+                },
             );
             icon_button(ui, Icon::Close, t("ui.close")).clicked()
         });
@@ -551,6 +637,7 @@ pub fn dialog_frame<T>(
             .auto_shrink([false, true])
             .show(ui, body);
         let row = ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = PRIMARY_HEIGHT;
             ui.with_layout(
                 Layout::right_to_left(Align::Center).with_main_wrap(true),
                 actions,

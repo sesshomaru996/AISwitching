@@ -311,7 +311,25 @@ fn compact_rows_and_controls_preserve_hit_targets() {
                 assert_eq!(toggle.rect.size(), vec2(48., 44.));
                 let mut value = String::new();
                 text_input(ui, label, &mut value, Some(label));
-                search_input(ui, &mut value, label);
+                let search = search_input(ui, &mut value, label);
+                // TextEdit::rect excludes the margin in egui 0.31.
+                assert_eq!(
+                    search.interact_rect.height(),
+                    if compact { 32. } else { CONTROL }
+                );
+                assert!((search.interact_rect.width() - width).abs() < 1.);
+                ui.horizontal(|ui| {
+                    let combo = egui::ComboBox::from_id_salt("align")
+                        .selected_text(label)
+                        .show_ui(ui, |_| {})
+                        .response;
+                    let menu = ui.menu_button(label, |_| {}).response;
+                    let button = super::button(ui, label);
+                    for r in [combo, menu, button] {
+                        assert_eq!(r.rect.height(), search.interact_rect.height());
+                        assert_eq!(r.rect.center().y, ui.max_rect().center().y);
+                    }
+                });
                 segmented(ui, &mut 0, &[(0, label), (1, label)]);
                 select(ui, label, &mut 0, &[(0, label), (1, label)]);
                 tabs(ui, &mut 0, &[label, label]);

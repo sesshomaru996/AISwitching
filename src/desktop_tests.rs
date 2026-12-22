@@ -323,7 +323,14 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
                     })
                     .collect();
             }
-            assert!(texts.iter().any(|s| s.contains("Ctrl+K")));
+            // The compact header uses a named icon instead of the Ctrl+K label.
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::K, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL,
+                }], modifiers: egui::Modifiers::CTRL, ..Default::default()
+            }, |ctx| app.desktop_tick(ctx));
+            assert!(app.desk.palette);
+            app.desk.palette = false;
             assert!(!texts.iter().any(|s| s.contains("claude.exe")));
             if page == ActivePage::Quota {
                 assert!(texts.iter().any(|s| s == "65%"));
@@ -805,7 +812,6 @@ fn seven_day_shell_matrix() {
                     let shown = |key| labels.iter().any(|(text, _, _)| text.contains(t(key)));
                     for key in [
                         "seven.title",
-                        "seven.search",
                         "seven.filter",
                         "seven.check_all",
                         "import.pc",
@@ -816,11 +822,24 @@ fn seven_day_shell_matrix() {
                     ] {
                         assert!(shown(key), "{key}: {width} {labels:?}");
                     }
+                    assert_eq!(shown("seven.search"), width - 96. - if width >= 1100. { 300. } else { 0. } >= 800.);
+                    let title = labels.iter().find(|(s, _, _)| s == t("seven.title")).unwrap().1;
+                    for key in ["seven.filter", "seven.check_all", "import.pc", "ui.add_account"] {
+                        let r = labels.iter().find(|(s, _, _)| s == t(key)).unwrap().1;
+                        assert!((title.center().y - r.center().y).abs() < 3., "{width} {key} {r:?}");
+                    }
                     assert_eq!(shown("seven.switch"), width >= 1100., "{width} {labels:?}");
                     if width >= 1100. {
                         for key in ["seven.check", "seven.more", "seven.open", "seven.unknown"] {
                             assert!(shown(key), "{width} {key}");
                         }
+                    }
+                    if width == 820. || width == 1100. {
+                        app.desk.back.push(ActivePage::Settings);
+                        let with_back = render(&mut app);
+                        app.desk.back.pop();
+                        let filter = with_back.iter().find(|(s,_,_)| s == t("seven.filter")).unwrap().1;
+                        assert!((filter.center().y - title.center().y).abs() < 3.);
                     }
                     let mut visible = 0;
                     let edge = width - 16. - if width >= 1100. { 300. } else { 0. };

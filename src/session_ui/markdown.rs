@@ -16,12 +16,15 @@ struct Text {
 
 impl Text {
     fn push(&mut self, ui: &Ui, text: &str) {
-        let mut run = RichText::new(text).color(ui.visuals().text_color());
+        let p = crate::ui_theme::palette(ui);
+        let mut run = RichText::new(text)
+            .size(crate::ui_theme::BODY)
+            .color(p.text);
         if self.heading {
-            run = run.heading();
+            run = run.size(crate::ui_theme::SECTION);
         }
         if self.strong || self.heading {
-            run = crate::ui_theme::semibold(run).color(ui.visuals().strong_text_color());
+            run = crate::ui_theme::semibold(run).color(p.text_strong);
         }
         if self.emphasis {
             run = run.italics();
@@ -33,7 +36,7 @@ impl Text {
             run = run.code();
         }
         if self.link.is_some() {
-            run = run.color(ui.visuals().hyperlink_color);
+            run = run.color(p.active_dot);
         }
         run.append_to(
             &mut self.job,

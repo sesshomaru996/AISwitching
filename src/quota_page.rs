@@ -1,7 +1,7 @@
 use super::*;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use egui::{Align2, FontId, Rect, Ui, pos2, vec2};
-use ui_theme as ds;
+use ui_theme::{self as ds, cell};
 
 fn position(today: NaiveDate, at: NaiveDateTime) -> f32 {
     ((at.date() - today).num_days() as f32 + at.time().num_seconds_from_midnight() as f32 / 86400.)
@@ -299,14 +299,6 @@ impl Columns {
             axis: col(298., r.width()),
         }
     }
-}
-fn cell(ui: &Ui, r: Rect, text: &str, font: FontId, color: Color32, align: Align2) {
-    let painter = ui.painter_at(r);
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
-    let g = painter.layout_job(job);
-    let pos = align.align_size_within_rect(g.size(), r).min;
-    painter.galley(pos, g, color);
 }
 fn small() -> FontId {
     FontId::proportional(ds::SECONDARY)
@@ -639,7 +631,6 @@ impl App {
         );
     }
     pub(super) fn quota_page(&mut self, ui: &mut Ui) {
-        self.chips(ui);
         let now = Utc::now();
         let (lines, empty, compact) = {
             let c = self.core.lock().unwrap();
@@ -664,18 +655,20 @@ impl App {
         let Some(first) = accounts().min_by_key(|(_, r)| (!r.attention, !r.active && !r.attention))
         else {
             self.desk.schedule.overlay = false;
-            if empty {
-                ds::empty_state(ui, t("seven.empty"), t("seven.hint"), |ui| {
-                    self.import_menu(ui);
-                    self.add_account(ui);
-                });
-            } else {
-                ds::empty_state(ui, t("ui.no_matches"), "", |ui| {
-                    if ds::button(ui, t("ui.clear_filters")).clicked() {
-                        self.clear_filters();
-                    }
-                });
-            }
+            self.schedule_canvas(ui, |this, ui| {
+                if empty {
+                    ds::empty_state(ui, t("seven.empty"), t("seven.hint"), |ui| {
+                        this.import_menu(ui);
+                        this.add_account(ui);
+                    });
+                } else {
+                    ds::empty_state(ui, t("ui.no_matches"), "", |ui| {
+                        if ds::button(ui, t("ui.clear_filters")).clicked() {
+                            this.clear_filters();
+                        }
+                    });
+                }
+            });
             return;
         };
         let mut selected = accounts()
@@ -732,65 +725,84 @@ impl App {
             && self.page == ActivePage::Quota
             && self.modal.is_none()
             && self.pre_switch_rx.is_none();
-        let h = if compact { 40. } else { 48. };
-        axis_header(ui, now.with_timezone(&Local).date_naive());
-        let max = (ui.available_height() - 90.).max(h);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt("seven_days")
-                .max_height(max)
-                .auto_shrink([false, false]);
-            if moved {
-                scroll = scroll
-                    .vertical_scroll_offset((selected.0 as f32 * h - (max - h) * 0.5).max(0.));
-            }
-            scroll.show_rows(ui, h, lines.len(), |ui, range| {
-                for i in range {
-                    match &lines[i] {
-                        Line::Tool(pid) => {
-                            let (rect, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), h),
-                                egui::Sense::hover(),
-                            );
-                            self.tool_line(ui, rect, *pid);
-                        }
-                        Line::Account(row) => {
-                            let (rect, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), h),
-                                egui::Sense::click(),
-                            );
-                            let chosen = i == selected.0;
-                            let endpoint = row
-                                .endpoint()
-                                .then(|| self.live_status(&row.profile, ui.ctx(), false));
-                            let reset =
-                                paint_row(ui, rect, row, chosen, response.hovered(), now, endpoint);
-                            let label = format!(
-                                "{} · {} · {reset} · {}",
-                                row.name, row.percent, row.forecast
-                            );
-                            response.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    true,
-                                    chosen,
-                                    &label,
-                                )
-                            });
-                            if response.clicked() {
-                                self.desk.detail = Some(row.profile.id);
-                                self.desk.schedule.overlay = !wide;
-                                response.surrender_focus();
-                                ui.ctx().request_repaint();
+        self.schedule_canvas(ui, |this, ui| {
+            let h = if compact { 40. } else { 48. };
+            axis_header(ui, now.with_timezone(&Local).date_naive());
+            let max = (ui.available_height() - 90.).max(h);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("seven_days")
+                    .max_height(max)
+                    .auto_shrink([false, false]);
+                if moved {
+                    scroll = scroll
+                        .vertical_scroll_offset((selected.0 as f32 * h - (max - h) * 0.5).max(0.));
+                }
+                scroll.show_rows(ui, h, lines.len(), |ui, range| {
+                    for i in range {
+                        match &lines[i] {
+                            Line::Tool(pid) => {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), h),
+                                    egui::Sense::hover(),
+                                );
+                                this.tool_line(ui, rect, *pid);
                             }
-                            response.on_hover_text(label);
+                            Line::Account(row) => {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), h),
+                                    egui::Sense::click(),
+                                );
+                                let chosen = i == selected.0;
+                                let endpoint = row
+                                    .endpoint()
+                                    .then(|| this.live_status(&row.profile, ui.ctx(), false));
+                                let reset = paint_row(
+                                    ui,
+                                    rect,
+                                    row,
+                                    chosen,
+                                    response.hovered(),
+                                    now,
+                                    endpoint,
+                                );
+                                let label = format!(
+                                    "{} · {} · {reset} · {}",
+                                    row.name, row.percent, row.forecast
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        chosen,
+                                        &label,
+                                    )
+                                });
+                                if response.clicked() {
+                                    this.desk.detail = Some(row.profile.id);
+                                    this.desk.schedule.overlay = !wide;
+                                    response.surrender_focus();
+                                    ui.ctx().request_repaint();
+                                }
+                                response.on_hover_text(label);
+                            }
                         }
                     }
+                });
+            });
+            this.legend(ui);
+        });
+    }
+    fn schedule_canvas(&mut self, ui: &mut Ui, body: impl FnOnce(&mut Self, &mut Ui)) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(ds::LG as i8))
+            .show_inside(ui, |ui| {
+                if !self.shell_header(ui, t("seven.title")) {
+                    self.chips(ui);
+                    body(self, ui);
                 }
             });
-        });
-        self.legend(ui);
     }
     fn legend(&mut self, ui: &mut Ui) {
         let p = ds::palette(ui);
@@ -1100,28 +1112,71 @@ impl App {
                         } else {
                             i18n::relocalize(&w.label)
                         };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(label);
-                            let text = if w.disabled {
-                                t("seven.disabled").into()
-                            } else {
-                                format!(
-                                    "{:.0}% · {}",
-                                    w.remaining_percent,
-                                    w.reset_at
-                                        .map(format_local_short)
-                                        .unwrap_or_else(|| "–".into())
-                                )
-                            };
-                            ui.label(ds::mono(text));
-                        });
+                        let text = if w.disabled {
+                            t("seven.disabled").into()
+                        } else {
+                            format!(
+                                "{:.0}% · {}",
+                                w.remaining_percent,
+                                w.reset_at
+                                    .map(format_local_short)
+                                    .unwrap_or_else(|| "–".into())
+                            )
+                        };
+                        let (rect, r) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 28. - ui.spacing().item_spacing.y),
+                            egui::Sense::hover(),
+                        );
+                        let mono = FontId::monospace(ds::SECONDARY);
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(text.clone(), mono.clone(), palette.text)
+                            .size()
+                            .x;
+                        let mut name = rect;
+                        name.set_right((rect.right() - width - ds::SM).max(rect.left()));
+                        cell(
+                            ui,
+                            name,
+                            &label,
+                            FontId::proportional(ds::BODY),
+                            palette.text,
+                            Align2::LEFT_CENTER,
+                        );
+                        cell(ui, rect, &text, mono, palette.text, Align2::RIGHT_CENTER);
+                        r.on_hover_text(format!("{label} · {text}"));
                     }
                 }
-                ui.label(
-                    ds::mono(e.age(Utc::now()))
-                        .size(ds::SECONDARY)
-                        .color(palette.text_muted),
-                );
+                let age = e.age(Utc::now());
+                let time = e
+                    .report
+                    .fetched_at
+                    .with_timezone(&Local)
+                    .format("%H:%M")
+                    .to_string();
+                let mut job = egui::text::LayoutJob::default();
+                for part in age.split_inclusive(&time) {
+                    let words = part.strip_suffix(&time).unwrap_or(part);
+                    job.append(
+                        words,
+                        0.,
+                        egui::TextFormat::simple(
+                            egui::FontId::proportional(ds::SECONDARY),
+                            palette.text_muted,
+                        ),
+                    );
+                    if words != part {
+                        job.append(
+                            &time,
+                            0.,
+                            egui::TextFormat::simple(
+                                egui::FontId::monospace(ds::SECONDARY),
+                                palette.text_muted,
+                            ),
+                        );
+                    }
+                }
+                ui.label(job);
                 render_cached_error(ui, e, pid, row.active);
             }
         }

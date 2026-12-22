@@ -171,7 +171,7 @@ impl Pricing {
                 count = catalog.models.len()
             ));
             ui.collapsing(t("stats.catalog_edit"), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(t("ep.search")));
+                ui.add(crate::ui_theme::input(ui, &mut self.filter).hint_text(t("ep.search")));
                 let query = self.filter.trim().to_lowercase();
                 egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
                     for (name, prices) in &catalog.models {

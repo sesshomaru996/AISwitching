@@ -1316,7 +1316,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(t("remote.bind"));
-                    ui.add(egui::TextEdit::singleline(&mut remote.bind).desired_width(130.0));
+                    ui.add(crate::ui_theme::input(ui, &mut remote.bind).desired_width(130.0));
                     ui.label(t("remote.port"));
                     ui.add(egui::DragValue::new(&mut remote.port).range(1..=65535));
                     if remote.bind != "0.0.0.0" && ui.button(t("remote.bind_all")).clicked() {
@@ -1436,7 +1436,7 @@ impl App {
             |ui| {
                 let remote = &mut settings.remote;
                 ui_theme::setting_row(ui, t("remote.token"), None, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut remote.token).password(true).interactive(false));
+                    ui.add(crate::ui_theme::input(ui, &mut remote.token).desired_width(140.).password(true).interactive(false));
                     if ui.button(t("remote.copy")).clicked() {
                         ui.ctx().copy_text(remote.token.clone());
                     }
@@ -2010,17 +2010,17 @@ impl App {
                     let mut submit = false;
                     let response = ui_theme::dialog(ctx, "save".into(), t("ui.add_endpoint"), |ui| {
                             ui.label(t("ui.name"));
-                            ui.text_edit_singleline(name);
+                            ui.add(crate::ui_theme::input(ui, name));
                             ui.add_space(4.0);
                             ui.label(t("ui.base_url"));
-                            let changed=ui.text_edit_singleline(base_url).changed();
+                            let changed=ui.add(crate::ui_theme::input(ui, base_url)).changed();
                             ui.add_space(4.0);
                             ui.label(t("ui.api_key"));
-                            if ui.add(egui::TextEdit::singleline(key).password(true)).changed()||changed{self.endpoint_draft=Default::default();}
+                            if ui.add(crate::ui_theme::input(ui, key).password(true)).changed()||changed{self.endpoint_draft=Default::default();}
                             self.endpoint_draft.draft(ui,*provider,base_url,key,model);
                             ui.add_space(4.0);
                             ui.label(t("ui.model"));
-                            ui.text_edit_singleline(model);
+                            ui.add(crate::ui_theme::input(ui, model));
                             ui.add_space(10.0);
                         }, |ui| {
                             submit = ui.add(ui_theme::primary_button(t("ui.save"))).clicked();
@@ -2065,7 +2065,7 @@ impl App {
                     let mut submit = false;
                     let response = ui_theme::dialog(ctx, "save_changes".into(), t("ui.edit_profile"), |ui| {
                             ui.label(t("ui.profile_name"));
-                            ui.text_edit_singleline(name);
+                            ui.add(crate::ui_theme::input(ui, name));
                             ui.add_space(6.0);
                             ui.label(t("ui.color_tag"));
                             egui::ComboBox::from_id_salt("edit_profile_color_tag")
@@ -2078,7 +2078,7 @@ impl App {
                             ui.add_space(6.0);
                             ui.label(t("ui.notes"));
                             ui.add(
-                                egui::TextEdit::multiline(note)
+                                crate::ui_theme::multiline(ui, note)
                                     .desired_rows(3)
                                     .desired_width(f32::INFINITY)
                                     .hint_text(t("ui.notes_hint")),
@@ -2337,8 +2337,7 @@ impl App {
                             ui.label(t("ui.destination"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(path)
-                                        .desired_width(310.0)
+                                    crate::ui_theme::input(ui, path)
                                         .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
                                 if ui.button(t("ui.choose_file")).clicked() {
@@ -2350,14 +2349,14 @@ impl App {
                             ui.add_space(6.0);
                             ui.label(t("ui.encrypt_password"));
                             ui.add(
-                                egui::TextEdit::singleline(passphrase)
+                                crate::ui_theme::input(ui, passphrase)
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(4.0);
                             ui.label(t("ui.confirm_password"));
                             ui.add(
-                                egui::TextEdit::singleline(confirm_passphrase)
+                                crate::ui_theme::input(ui, confirm_passphrase)
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
@@ -2395,8 +2394,7 @@ impl App {
                             ui.label(t("ui.vault_file"));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(path)
-                                        .desired_width(310.0)
+                                    crate::ui_theme::input(ui, path)
                                         .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
                                 if ui.button(t("ui.choose_file")).clicked() {
@@ -2408,7 +2406,7 @@ impl App {
                             ui.add_space(6.0);
                             ui.label(t("ui.decrypt_password"));
                             ui.add(
-                                egui::TextEdit::singleline(passphrase)
+                                crate::ui_theme::input(ui, passphrase)
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );

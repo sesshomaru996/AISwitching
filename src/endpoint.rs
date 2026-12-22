@@ -285,7 +285,7 @@ impl Check {
         if !report.models.is_empty() {
             if !select { ui.small(t("ep.apply")); }
             let width = ui.available_width();
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(width).hint_text(t("ep.search")));
+            ui.add(crate::ui_theme::input(ui, &mut self.filter).desired_width(width).hint_text(t("ep.search")));
             let q = self.filter.to_lowercase();
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(150.).show(ui, |ui| {
                 for id in report.models.iter().filter(|m| m.to_lowercase().contains(&q)) {

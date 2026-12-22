@@ -6,3 +6,5 @@ Chuyển cơ sở dữ liệu sang bản mới
 Người dùng bị đẩy ra khi token hết hạn. Hãy tìm nguyên nhân và sửa.
 120 dòng
 Đã tìm thấy nguyên nhân: app chỉ làm mới token sau khi yêu cầu đã lỗi.\n\n- Làm mới trước hạn **5 phút**\n- Giữ yêu cầu đang chờ\n\n```rust\nif token.expires_in() < 300 { refresh()?; }\n```
+Xin chạy lệnh
+cargo test --locked providers::claude

@@ -5,9 +5,12 @@ use std::sync::LazyLock;
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 /// Sample text, one item per line; `\n` marks a line break.
-fn line(i: usize) -> &'static str {
+pub(super) fn line(i: usize) -> &'static str {
     static TEXT: LazyLock<Vec<String>> = LazyLock::new(|| {
-        include_str!("../tests/fixtures/shots.txt").lines().map(|l| l.replace("\\n", "\n")).collect()
+        include_str!("../tests/fixtures/shots.txt")
+            .lines()
+            .map(|l| l.replace("\\n", "\n"))
+            .collect()
     });
     &TEXT[i]
 }
@@ -29,28 +32,113 @@ fn scenes() -> Vec<Scene> {
         ("dark-150", [1240., 760.], true, 1.5),
         ("light-small", [820., 560.], false, 1.),
     ] {
-        all.push(Scene { name, size, dark, scale, set: quota });
+        all.push(Scene {
+            name,
+            size,
+            dark,
+            scale,
+            set: quota,
+        });
     }
     for (name, dark, set) in [
-        ("quota-overlay", true, (|app| { app.page = ActivePage::Quota; app.desk.schedule.overlay = true; }) as fn(&mut App)),
+        (
+            "quota-overlay",
+            true,
+            (|app| {
+                app.page = ActivePage::Quota;
+                app.desk.schedule.overlay = true;
+            }) as fn(&mut App),
+        ),
         ("sessions-dark", true, |app| app.page = ActivePage::Sessions),
-        ("sessions-light", false, |app| app.page = ActivePage::Sessions),
+        ("sessions-light", false, |app| {
+            app.page = ActivePage::Sessions
+        }),
+        ("sessions-all", true, |app| {
+            app.open_sessions(None, None, None)
+        }),
+        ("sessions-activity", true, |app| {
+            app.session_workspace.tab = 1
+        }),
+        ("sessions-composer", true, |app| {
+            app.session_workspace.tab = 0;
+            app.session_workspace.composer = (0..5).map(line).collect::<Vec<_>>().join("\n");
+        }),
+        ("sessions-approval", true, approval),
+        ("sessions-approval-light", false, approval),
+        ("sessions-820", false, |app| {
+            approval(app);
+            app.session_workspace.detail_open = true;
+        }),
+        ("sessions-list-820", false, |app| {
+            app.session_workspace.detail_open = false
+        }),
         ("stats-dark", true, |app| app.page = ActivePage::Stats),
         ("stats-light", false, |app| app.page = ActivePage::Stats),
         ("settings-dark", true, |app| app.page = ActivePage::Settings),
-        ("settings-light", false, |app| app.page = ActivePage::Settings),
+        ("settings-light", false, |app| {
+            app.page = ActivePage::Settings
+        }),
         ("remote-dark", true, |app| app.page = ActivePage::Remote),
-        ("palette", true, |app| { app.page = ActivePage::Quota; app.desk.palette = true; }),
-        ("add-account", false, |app| { app.desk.palette = false; app.modal = Some(Modal::AddAccount { provider: ProviderId::Claude }); }),
-        ("delete", true, |app| app.modal = Some(Modal::ConfirmDelete { id: Uuid::nil(), name: "du-an@example.test".into() })),
+        ("palette", true, |app| {
+            app.page = ActivePage::Quota;
+            app.desk.palette = true;
+        }),
+        ("add-account", false, |app| {
+            app.desk.palette = false;
+            app.modal = Some(Modal::AddAccount {
+                provider: ProviderId::Claude,
+            });
+        }),
+        ("delete", true, |app| {
+            app.modal = Some(Modal::ConfirmDelete {
+                id: Uuid::nil(),
+                name: "du-an@example.test".into(),
+            })
+        }),
     ] {
-        let size = if name == "quota-overlay" { [1000., 700.] } else { [1400., 880.] };
-        all.push(Scene { name, size, dark, scale: 1., set });
+        let size = if name.ends_with("820") {
+            [820., 560.]
+        } else if name == "quota-overlay" {
+            [1000., 700.]
+        } else {
+            [1400., 880.]
+        };
+        all.push(Scene {
+            name,
+            size,
+            dark,
+            scale: 1.,
+            set,
+        });
     }
     all
 }
 
-fn seed(app: &App, profiles: &[Profile]) {
+pub(super) fn approval(app: &mut App) {
+    app.open_sessions(None, None, None);
+    let mut state = app.sessions_state.lock().unwrap();
+    let s = &state.sessions[1];
+    app.session_workspace.sample_runs = vec![remote::runner::Run {
+        id: Uuid::nil(),
+        tool: s.tool,
+        session_id: Some(s.id.clone()),
+        instance: None,
+        status: remote::runner::RunStatus::Running,
+        reason: None,
+        output: String::new(),
+        exit_code: None,
+        cwd: s.project_dir.as_ref().unwrap().into(),
+        model: None,
+        adapter: String::new(),
+        can_steer: false,
+        usage: None,
+        approval: Some(serde_json::json!({"request_id":"demo", "title":line(8),
+            "detail":line(9), "allow_session":true})),
+    }];
+    state.selected_key = Some(s.key());
+}
+
+pub(super) fn seed(app: &App, profiles: &[Profile]) {
     let now = Utc::now();
     let hours = chrono::Duration::hours;
     let window = |label: &str, left: f32, reset: i64| QuotaWindow {
@@ -62,61 +150,140 @@ fn seed(app: &App, profiles: &[Profile]) {
     let mut c = app.core.lock().unwrap();
     // (use per hour, percent left, hours to the weekly reset)
     for (p, (rate, left, reset)) in profiles.iter().zip([
-        (0.8, 64., 62), (1.6, 41., 130), (0., 88., 30), (0.4, 57., 90), (2.4, 9., 70), (0., 76., 190),
+        (0.8, 64., 62),
+        (1.6, 41., 130),
+        (0., 88., 30),
+        (0.4, 57., 90),
+        (2.4, 9., 70),
+        (0., 76., 190),
     ]) {
         for minutes in [180, 120, 60, 0] {
             let used = rate * minutes as f32 / 60.;
-            let label = if p.provider == ProviderId::Agy { "Gemini weekly" } else { t("quota.claude.seven_days") };
-            c.quotas.record(p.provider, p.id, QuotaReport {
-                fetched_at: now - chrono::Duration::minutes(minutes),
-                retry_after: None,
-                state: QuotaState::Ok {
-                    plan: p.plan.clone(),
-                    limit_reached: false,
-                    windows: vec![window(t("quota.claude.five_hours"), 72., 3), window(label, left + used, reset)],
+            let label = if p.provider == ProviderId::Agy {
+                "Gemini weekly"
+            } else {
+                t("quota.claude.seven_days")
+            };
+            c.quotas.record(
+                p.provider,
+                p.id,
+                QuotaReport {
+                    fetched_at: now - chrono::Duration::minutes(minutes),
+                    retry_after: None,
+                    state: QuotaState::Ok {
+                        plan: p.plan.clone(),
+                        limit_reached: false,
+                        windows: vec![
+                            window(t("quota.claude.five_hours"), 72., 3),
+                            window(label, left + used, reset),
+                        ],
+                    },
                 },
-            });
+            );
         }
     }
     for i in [0, 2, 4] {
-        c.discovery.live.insert(profiles[i].provider, profiles[i].id);
+        c.discovery
+            .live
+            .insert(profiles[i].provider, profiles[i].id);
     }
     let ids: Vec<_> = profiles.iter().map(|p| p.id).collect();
     drop(c);
     let mut state = app.sessions_state.lock().unwrap();
-    let make = |i: usize, title: &str, tool, project: &str, status, activity: sessions::Activity, minutes| {
+    let make = |i: usize,
+                title: &str,
+                tool,
+                project: &str,
+                status,
+                activity: sessions::Activity,
+                minutes| {
         let mut s: SessionSummary = serde_json::from_value(serde_json::json!({
             "tool": tool, "id": format!("demo-{i}"), "project_dir": format!("D:\\Demo\\{project}"),
             "started": now - hours(2), "last_activity": now - chrono::Duration::minutes(minutes),
-            "status": status, "activity": activity, "account_label": null, "title": title,
+            "status": status, "activity": activity, "account_label": profiles[[0,2,4,1,3][i]].name, "title": title,
             "model": "demo-model", "log_path": null, "file_size": 0, "partial_only": false, "note": null,
-            "profile_id": ids[i % ids.len()],
+            "profile_id": ids[[0,2,4,1,3][i]],
             "tokens": sessions::TokenUsage { total_tokens: 41_000 * (i as u64 + 1), ..Default::default() },
         })).unwrap();
         s.log_mtime = s.last_activity;
         s.tool_present = status != SessionStatus::Finished;
         s
     };
-    use sessions::Activity as A;
     use SessionStatus::*;
+    use sessions::Activity as A;
     state.sessions = Arc::new(vec![
-        make(0, line(0), ProviderId::Claude, "cua-hang", Running, A::Tool, 0),
-        make(1, line(1), ProviderId::Codex, "cua-hang", Running, A::Approval, 2),
-        make(2, line(2), ProviderId::Agy, "tai-lieu", Idle, A::Completed, 14),
-        make(3, line(3), ProviderId::Claude, "bao-cao", Finished, A::Completed, 95),
-        make(4, line(4), ProviderId::Codex, "may-chu", Finished, A::Interrupted, 400),
+        make(
+            0,
+            line(0),
+            ProviderId::Claude,
+            "cua-hang",
+            Running,
+            A::Tool,
+            0,
+        ),
+        make(
+            1,
+            line(1),
+            ProviderId::Codex,
+            "cua-hang",
+            Running,
+            A::Approval,
+            2,
+        ),
+        make(
+            2,
+            line(2),
+            ProviderId::Agy,
+            "tai-lieu",
+            Idle,
+            A::Completed,
+            14,
+        ),
+        make(
+            3,
+            line(3),
+            ProviderId::Claude,
+            "bao-cao",
+            Finished,
+            A::Completed,
+            95,
+        ),
+        make(
+            4,
+            line(4),
+            ProviderId::Codex,
+            "may-chu",
+            Finished,
+            A::Interrupted,
+            400,
+        ),
     ]);
     let event = |kind, text: &str, minutes, tool: Option<&str>| SessionEvent {
         time: Some(now - chrono::Duration::minutes(minutes)),
-        kind, text: text.into(), tool_name: tool.map(Into::into), meta: Default::default(),
+        kind,
+        text: text.into(),
+        tool_name: tool.map(Into::into),
+        meta: Default::default(),
     };
     use sessions::EventKind::*;
+    state.last_refreshed = Some(now);
+    state.stats.counts = sessions::SessionCounts::of(state.sessions.iter());
     state.selected_key = Some((ProviderId::Claude, "demo-0".into()));
     state.selected_events = Arc::new(vec![
         event(User, line(5), 20, None),
-        event(ToolCall, "{\"file_path\":\"src/auth.rs\"}", 19, Some("Read")),
+        event(
+            ToolCall,
+            "{\"file_path\":\"src/auth.rs\"}",
+            19,
+            Some("Read"),
+        ),
         event(ToolResult, line(6), 19, Some("Read")),
-        event(ToolCall, "{\"command\":\"cargo test auth\"}", 12, Some("Bash")),
+        event(
+            ToolCall,
+            "{\"command\":\"cargo test auth\"}",
+            12,
+            Some("Bash"),
+        ),
         event(ToolResult, "12 passed", 11, Some("Bash")),
         event(Assistant, line(7), 3, None),
     ]);
@@ -134,7 +301,21 @@ fn save_bmp(path: &Path, image: &egui::ColorImage) {
     let [w, h] = image.size;
     let bytes = (w * h * 4) as u32;
     let mut out = b"BM".to_vec();
-    for n in [54 + bytes, 0, 54, 40, w as u32, (-(h as i32)) as u32, 1 | 32 << 16, 0, bytes, 2835, 2835, 0, 0] {
+    for n in [
+        54 + bytes,
+        0,
+        54,
+        40,
+        w as u32,
+        (-(h as i32)) as u32,
+        1 | 32 << 16,
+        0,
+        bytes,
+        2835,
+        2835,
+        0,
+        0,
+    ] {
         out.extend(n.to_le_bytes());
     }
     for p in &image.pixels {
@@ -145,12 +326,19 @@ fn save_bmp(path: &Path, image: &egui::ColorImage) {
 
 impl eframe::App for Shots {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let shot = ctx.input(|i| i.raw.events.iter().find_map(|e| match e {
-            egui::Event::Screenshot { image, .. } => Some(image.clone()),
-            _ => None,
-        }));
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
         if let Some(image) = shot {
-            save_bmp(&self.folder.join(format!("{}.bmp", self.scenes[self.at].name)), &image);
+            save_bmp(
+                &self
+                    .folder
+                    .join(format!("{}.bmp", self.scenes[self.at].name)),
+                &image,
+            );
             self.at += 1;
             self.frames = 0;
         }
@@ -160,7 +348,11 @@ impl eframe::App for Shots {
             return;
         };
         if self.frames == 0 {
-            ctx.set_theme(if scene.dark { egui::Theme::Dark } else { egui::Theme::Light });
+            ctx.set_theme(if scene.dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
             ctx.set_pixels_per_point(scene.scale);
         }
         if self.frames == 2 {
@@ -178,13 +370,7 @@ impl eframe::App for Shots {
     }
 }
 
-#[test]
-#[ignore = "opens a window; writes pictures to AI_CENTER_SHOTS"]
-fn shots() {
-    let folder = PathBuf::from(env::var_os("AI_CENTER_SHOTS").expect("set AI_CENTER_SHOTS"));
-    std::fs::create_dir_all(&folder).unwrap();
-    i18n::TEST_VI.set(env::var_os("AI_CENTER_SHOTS_EN").is_none());
-    let dir = fsutil::TestDir::new();
+pub(super) fn fixture(dir: &fsutil::TestDir) -> (AppPaths, Vec<Profile>) {
     let paths = AppPaths {
         vault_root: dir.0.join("vault"),
         codex_home: dir.0.join("codex"),
@@ -198,36 +384,265 @@ fn shots() {
         (ProviderId::Claude, "cong-ty@example.test", "Pro", "oauth"),
         (ProviderId::Codex, "du-an@example.test", "Plus", "oauth"),
         (ProviderId::Codex, "du-phong@example.test", "Pro", "oauth"),
-        (ProviderId::Agy, "lan@example.test", "Google AI Pro", "oauth"),
-        (ProviderId::Agy, "minh@example.test", "Google AI Pro", "oauth"),
-        (ProviderId::Codex, "chua-kiem-tra@example.test", "Plus", "oauth"),
+        (
+            ProviderId::Agy,
+            "lan@example.test",
+            "Google AI Pro",
+            "oauth",
+        ),
+        (
+            ProviderId::Agy,
+            "minh@example.test",
+            "Google AI Pro",
+            "oauth",
+        ),
+        (
+            ProviderId::Codex,
+            "chua-kiem-tra@example.test",
+            "Plus",
+            "oauth",
+        ),
     ]
     .map(|(provider, name, plan, kind)| Profile {
-        id: Uuid::new_v4(), provider, name: name.into(), label: None, plan: Some(plan.into()),
-        info: providers::ProfileInfo { auth_kind: kind.into(), ..Default::default() },
-        note: None, color_tag: ColorTag::None, created_at: now, updated_at: now, last_used: None,
+        id: Uuid::new_v4(),
+        provider,
+        name: name.into(),
+        label: None,
+        plan: Some(plan.into()),
+        info: providers::ProfileInfo {
+            auth_kind: kind.into(),
+            ..Default::default()
+        },
+        note: None,
+        color_tag: ColorTag::None,
+        created_at: now,
+        updated_at: now,
+        last_used: None,
     })
     .into();
     std::fs::create_dir_all(&paths.vault_root).unwrap();
-    let active: HashMap<_, _> = [0, 2, 4].map(|i| (profiles[i].provider, profiles[i].id)).into();
+    let active: HashMap<_, _> = [0, 2, 4]
+        .map(|i| (profiles[i].provider, profiles[i].id))
+        .into();
     std::fs::write(
         paths.vault_root.join("profiles.json"),
         serde_json::to_vec(&serde_json::json!({"active": active, "profiles": profiles})).unwrap(),
     )
     .unwrap();
+    (paths, profiles)
+}
+
+#[test]
+#[ignore = "opens a window; writes pictures to AI_CENTER_SHOTS"]
+fn shots() {
+    let folder = PathBuf::from(env::var_os("AI_CENTER_SHOTS").expect("set AI_CENTER_SHOTS"));
+    std::fs::create_dir_all(&folder).unwrap();
+    i18n::TEST_VI.set(env::var_os("AI_CENTER_SHOTS_EN").is_none());
+    let dir = fsutil::TestDir::new();
+    let (paths, profiles) = fixture(&dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400., 880.])
             .with_position([-6000., 100.])
             .with_active(false)
             .with_taskbar(false),
-        event_loop_builder: Some(Box::new(|b| { b.with_any_thread(true); })),
+        event_loop_builder: Some(Box::new(|b| {
+            b.with_any_thread(true);
+        })),
         ..Default::default()
     };
-    eframe::run_native("AI Center shots", options, Box::new(move |cc| {
-        let app = App::new(cc, paths, [1400., 880.], Ok(AppSettings { auto_suggestion_dismissed: true, ..Default::default() }));
-        seed(&app, &profiles);
-        Ok(Box::new(Shots { app, scenes: scenes(), at: 0, frames: 0, folder }))
-    }))
+    eframe::run_native(
+        "AI Center shots",
+        options,
+        Box::new(move |cc| {
+            let app = App::new(
+                cc,
+                paths,
+                [1400., 880.],
+                Ok(AppSettings {
+                    auto_suggestion_dismissed: true,
+                    ..Default::default()
+                }),
+            );
+            seed(&app, &profiles);
+            Ok(Box::new(Shots {
+                app,
+                scenes: scenes(),
+                at: 0,
+                frames: 0,
+                folder,
+            }))
+        }),
+    )
     .unwrap();
+}
+
+#[test]
+fn session_layout_matrix() {
+    let dir = fsutil::TestDir::new();
+    let (paths, profiles) = fixture(&dir);
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        paths,
+        MIN_WINDOW_SIZE,
+        Ok(AppSettings {
+            auto_suggestion_dismissed: true,
+            ..Default::default()
+        }),
+    );
+    seed(&app, &profiles);
+    app.open_sessions(None, None, None);
+    {
+        let mut state = app.sessions_state.lock().unwrap();
+        state.selected_events = Arc::new(
+            state
+                .selected_events
+                .iter()
+                .cycle()
+                .take(600)
+                .cloned()
+                .collect(),
+        );
+        let mut sessions = state.sessions.as_ref().clone();
+        for i in 5..100 {
+            let mut s = sessions[0].clone();
+            s.id = format!("demo-{i}");
+            s.title = format!("{i} {}", line(0).repeat(5));
+            sessions.push(s);
+        }
+        state.sessions = Arc::new(sessions);
+    }
+    for vi in [false, true] {
+        i18n::TEST_VI.set(vi);
+        for dark in [false, true] {
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            for scale in [1., 1.5] {
+                ui_theme::apply_style(&ctx, false);
+                for width in [820., 1099., 1100., 1400.] {
+                    let frame = |app: &mut App, events| {
+                        let mut input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 560.),
+                            )),
+                            events,
+                            ..Default::default()
+                        };
+                        input
+                            .viewports
+                            .get_mut(&egui::ViewportId::ROOT)
+                            .unwrap()
+                            .native_pixels_per_point = Some(scale);
+                        let out = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| app.shell(ui));
+                        });
+                        out.shapes
+                            .into_iter()
+                            .filter_map(|s| match s.shape {
+                                egui::Shape::Text(text) => {
+                                    let r = egui::Rect::from_min_size(text.pos, text.galley.size());
+                                    assert!(
+                                        r.left() >= -1. && r.right() <= width + 1.,
+                                        "{width} {} {r:?}",
+                                        text.galley.text()
+                                    );
+                                    Some((text.galley.text().to_owned(), r))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    app.session_workspace.detail_open = false;
+                    frame(&mut app, vec![]);
+                    let list = frame(&mut app, vec![]);
+                    for k in [
+                        "sx.title",
+                        "desktop.new",
+                        "seven.filter",
+                        "sx.working",
+                        "sx.needs_you",
+                        "sx.open",
+                        "sx.done",
+                        "sx.all",
+                    ] {
+                        assert!(
+                            list.iter().any(|(text, _)| text.starts_with(t(k))),
+                            "{width} {k} {list:?}"
+                        );
+                    }
+                    assert_eq!(
+                        list.iter().any(|(text, _)| text == t("desktop.send")),
+                        width >= 1100.
+                    );
+                    let pos = egui::pos2(186., 395.);
+                    frame(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., -320.),
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                    for _ in 0..12 {
+                        frame(&mut app, vec![]);
+                    }
+                    let before = frame(&mut app, vec![]);
+                    let first = |labels: &[(String, egui::Rect)]| {
+                        labels
+                            .iter()
+                            .find(|(text, r)| {
+                                r.left() < 145.
+                                    && text.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                    && text.contains(" ")
+                            })
+                            .cloned()
+                    };
+                    assert!(first(&before).is_some(), "{width} {before:?}");
+                    app.session_workspace.detail_open = true;
+                    frame(&mut app, vec![]);
+                    let detail = frame(&mut app, vec![]);
+                    for key in [
+                        "sx.conversation",
+                        "sx.timeline",
+                        "sx.usage",
+                        "sx.details",
+                        "desktop.runs",
+                        "terminal.live",
+                        "seven.more",
+                        "desktop.send",
+                    ] {
+                        assert!(
+                            detail
+                                .iter()
+                                .any(|(s, r)| s == t(key) && r.bottom() <= 560. && r.top() >= 0.),
+                            "{key} {width} {detail:?}"
+                        );
+                    }
+                    if width < 1100. {
+                        let back = egui::Event::Key {
+                            key: egui::Key::ArrowLeft,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::ALT,
+                        };
+                        let after = frame(&mut app, vec![back]);
+                        assert!(!app.session_workspace.detail_open);
+                        assert_eq!(first(&before).unwrap().0, first(&after).unwrap().0);
+                    }
+                }
+            }
+        }
+    }
+    i18n::TEST_VI.set(false);
 }

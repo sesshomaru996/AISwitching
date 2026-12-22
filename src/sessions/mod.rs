@@ -10,6 +10,8 @@ mod wsl;
 pub use monitor::{Activity, AlertPreferences, SessionMonitor, format_session_alert};
 #[cfg(test)]
 use monitor::SessionAlert;
+#[cfg(test)]
+pub(crate) use monitor::AgentSummary;
 
 use crate::{
     logs::mask_secrets,

@@ -65,7 +65,7 @@ impl Dashboard {
                     if r.catalog_missing.is_some() {
                         ui.label(&r.prefix);
                     } else {
-                        r.manual |= ui.add(egui::TextEdit::singleline(&mut r.prefix).desired_width(165.)).changed();
+                        r.manual |= ui.add(crate::ui_theme::input(ui, &mut r.prefix).desired_width(165.)).changed();
                     }
                     for (column, p) in r.usd.iter_mut().enumerate() {
                         if let Some(missing) = &mut r.catalog_missing {

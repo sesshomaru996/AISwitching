@@ -341,7 +341,7 @@ fn filter_bar(ui: &mut Ui, f: &mut Filter, d: &Data, privacy: bool) {
         if f.span == 5 {
             for s in &mut f.dates {
                 ui.add(
-                    egui::TextEdit::singleline(s)
+                    crate::ui_theme::input(ui, s)
                         .desired_width(92.)
                         .hint_text(translate("stats.date_hint")),
                 );
