@@ -161,7 +161,7 @@ impl App {
         let state = self.sessions_state.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let scan = sessions::process::scan(true);
+            let scan = sessions::process::scan();
             let count = scan.as_ref().ok().and_then(|_| {
                 let state = state.lock().unwrap();
                 state.last_refreshed?;

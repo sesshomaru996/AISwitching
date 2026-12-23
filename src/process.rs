@@ -1,8 +1,8 @@
-use crate::{providers::ProviderId, sessions::process::{scan, classify_process, creation_time, RunningProcess}};
+use crate::{providers::ProviderId, sessions::process::{scan, Kind, image_path, creation_time, RunningProcess}};
 use anyhow::{ensure, Result};
 use std::{os::windows::io::{FromRawHandle, OwnedHandle, AsRawHandle}, time::{Duration,Instant}};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE},
     UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE},
 };
@@ -35,49 +35,9 @@ pub fn choose(stage: Stage, choice: Choice) -> Stage {
     }
 }
 
-pub(crate) fn matches_node_claude_cmdline(cmdline: &str) -> bool {
-    let lower = cmdline.to_ascii_lowercase();
-    lower.contains("claude-code")
-        || lower.contains("@anthropic-ai/claude")
-        || lower.contains("@anthropic-ai\\claude")
-        || lower.contains("\\claude\\")
-        || lower.contains("/claude/")
-        || lower.contains("\\claude.js")
-        || lower.contains("/claude.js")
-        || lower.contains("claude.mjs")
-        || lower.contains("claude.cjs")
-}
-
-
-// A path mentioned in an argument or prompt is not proof that node runs this CLI.
-pub(crate) fn eligible(tool: ProviderId, pid: u32, own: u32, exe: &str, cmd: &str) -> bool {
-    if pid == own || pid == 0 || cmd.trim().is_empty() || classify_process(exe, Some(cmd)) != Some(tool) {
-        return false;
-    }
-    if !exe.eq_ignore_ascii_case("node.exe") {
-        return true;
-    }
-    fn arg(s: &str) -> Option<(&str, &str)> {
-        let s = s.trim_start();
-        if let Some(s) = s.strip_prefix('"') {
-            s.split_once('"')
-        } else {
-            Some(s.split_once(char::is_whitespace).unwrap_or((s, "")))
-        }
-    }
-    let Some((script, _)) = arg(cmd).and_then(|(_, rest)| arg(rest)) else { return false };
-    let script = script.to_ascii_lowercase().replace('\\', "/");
-    let expected = match tool {
-        ProviderId::Claude => "/@anthropic-ai/claude-code/cli.js",
-        ProviderId::Codex => "/@openai/codex/bin/codex.js",
-        ProviderId::Agy => return false,
-    };
-    script.ends_with(expected)
-}
-
 pub fn targets(tool: ProviderId) -> Result<Vec<RunningProcess>> {
-    Ok(scan(true)?.processes.into_iter()
-        .filter(|p| p.tool == tool && p.pid != std::process::id())
+    Ok(scan()?.processes.into_iter()
+        .filter(|p| p.tool == tool)
         .collect())
 }
 
@@ -98,7 +58,6 @@ fn stop(c: &mut impl Control) -> Result<()> {
 }
 
 struct WindowsControl {
-    tool: ProviderId,
     handles: Vec<(u32, OwnedHandle)>,
 }
 
@@ -153,30 +112,43 @@ impl Control for WindowsControl {
     }
 
     fn clear(&mut self) -> Result<bool> {
-        Ok(targets(self.tool)?.is_empty())
+        Ok(self.exited(Duration::ZERO))
     }
 }
 
-fn approved_target(p: &RunningProcess, approved: &[RunningProcess]) -> bool {
-    p.stoppable && p.creation_filetime.is_some() && approved.iter().any(|a| {
-        a.stoppable && a.tool == p.tool && a.pid == p.pid
-            && a.creation_filetime == p.creation_filetime && a.name == p.name
-    })
+fn same_process(p: &RunningProcess, a: &RunningProcess) -> bool {
+    a.kind == p.kind && a.tool == p.tool && a.pid == p.pid
+        && a.creation_filetime == p.creation_filetime && a.path == p.path
 }
 
-pub fn stop_confirmed(tool: ProviderId, approved: &[RunningProcess]) -> Result<()> {
-    let mut control = WindowsControl { tool, handles: vec![] };
-    // Validate the entire set before posting any messages. Pin handles across the
-    // grace period so PID reuse cannot redirect forced termination.
-    for p in targets(tool)? {
-        ensure!(approved_target(&p, approved), crate::i18n::t("process.changed"));
+pub fn stop_confirmed(tool: ProviderId, reviewed: &[RunningProcess]) -> Result<()> {
+    stop_reviewed(&targets(tool)?, reviewed)
+}
+
+fn stop_reviewed(current: &[RunningProcess], reviewed: &[RunningProcess]) -> Result<()> {
+    let mut control = WindowsControl { handles: vec![] };
+    // Keep unchecked identities so an existing sibling isn't mistaken for a new one.
+    let selected = || reviewed.iter().filter(|a| a.checked);
+    for p in current {
+        if selected().any(|a| a.kind == p.kind) {
+            ensure!(reviewed.iter().any(|a| same_process(p, a)), crate::i18n::t("process.changed"));
+        }
+    }
+    for p in selected() {
+        ensure!(!matches!(p.kind, Kind::Unverified(_)) && p.pid != std::process::id()
+            && p.creation_filetime.is_some() && p.path.is_some(), crate::i18n::t("process.changed"));
+        // An unreadable node script can disappear from the tool list without actually exiting.
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
         let raw = unsafe { OpenProcess(access, 0, p.pid) };
         if raw.is_null() {
-            return Err(std::io::Error::last_os_error().into());
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) { continue; } // PID no longer exists.
+            return Err(err.into());
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        ensure!(creation_time(raw) == p.creation_filetime, crate::i18n::t("process.pid"));
+        if unsafe { WaitForSingleObject(raw, 0) } == WAIT_OBJECT_0 { continue; }
+        ensure!(current.iter().any(|a| same_process(p, a)), crate::i18n::t("process.changed"));
+        ensure!(creation_time(raw) == p.creation_filetime && image_path(raw) == p.path, crate::i18n::t("process.pid"));
         control.handles.push((p.pid, handle));
     }
     stop(&mut control)
@@ -200,31 +172,51 @@ mod switch_tests {
         assert_eq!(choose(Stage::Ask,Choice::Now),Stage::Switch);
     }
     #[test]
-    fn selects_only_verified_tool_processes() {
-        assert!(!eligible(Codex,1,1,"codex.exe","codex.exe exec"));
-        assert!(!eligible(Codex,2,1,"codex.exe","codex.exe app-server"));
-        assert!(!eligible(Codex,2,1,"claude.exe","claude.exe"));
-        assert!(!eligible(Claude,2,1,"node.exe","node.exe other.js @anthropic-ai/claude-code/cli.js"));
-        assert!(eligible(Claude,2,1,"node.exe","node.exe /npm/@anthropic-ai/claude-code/cli.js"));
-        assert!(eligible(Agy,2,1,"agy.exe","agy.exe"));
-        assert!(!eligible(Agy,2,1,"aiswitching.exe","agy.exe"));
+    fn stops_only_reviewed_children() {
+        use std::process::{Command, Stdio};
+        use std::os::windows::process::CommandExt;
+        let spawn = || Command::new(r"C:\Windows\System32\cmd.exe").args(["/d","/q","/k"])
+            .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut a = spawn();
+        let mut b = spawn();
+        let row = |child: &std::process::Child, checked| RunningProcess {
+            pid: child.id(), name:"cmd.exe".into(), tool:Agy,
+            creation_filetime:creation_time(child.as_raw_handle()), path:image_path(child.as_raw_handle()),
+            kind:Kind::Cli, checked, session_candidate:true,
+        };
+        let rows = [row(&a,true),row(&b,false)];
+        assert!(stop_reviewed(&rows, &rows[..1]).is_err());
+        assert!(a.try_wait().unwrap().is_none());
+        let result = stop_reviewed(&rows, &rows);
+        let ended = a.try_wait().unwrap().is_some();
+        let spared = b.try_wait().unwrap().is_none();
+        let _ = a.kill();
+        let _ = b.kill();
+        a.wait().unwrap();
+        b.wait().unwrap();
+        result.unwrap();
+        assert!(ended && spared);
     }
+
     #[test]
     fn rejects_reused_or_unapproved_pid() {
         let mut p = RunningProcess {
             pid: 42, name: "agy.exe".into(), tool: Agy, creation_filetime: Some(100),
-            stoppable: true, session_candidate: true,
+            kind: Kind::Cli, checked: true, path: Some("C:/agy.exe".into()), session_candidate: true,
         };
-        let approved = [p.clone()];
-        assert!(approved_target(&p, &approved));
+        let approved = p.clone();
+        assert!(same_process(&p, &approved));
         p.creation_filetime = Some(101);
-        assert!(!approved_target(&p, &approved));
+        assert!(!same_process(&p, &approved));
         p.creation_filetime = Some(100);
         p.pid = 43;
-        assert!(!approved_target(&p, &approved));
+        assert!(!same_process(&p, &approved));
         p.pid = 42;
-        p.stoppable = false;
-        assert!(!approved_target(&p, &approved));
+        p.path = Some("C:/other/agy.exe".into());
+        assert!(!same_process(&p, &approved));
+        p.path = approved.path.clone();
+        p.kind = Kind::Unverified("ui.unverified");
+        assert!(!same_process(&p, &approved));
     }
 
     #[derive(Default)]

@@ -301,12 +301,12 @@ impl SwitchRequest {
     }
 
     fn can_close(&self) -> bool {
-        !self.scan_failed && !self.processes.is_empty() && self.processes.iter().all(|p| p.stoppable)
+        !self.scan_failed && self.processes.iter().any(|p| p.checked)
     }
 }
 
 enum SwitchEvent {
-    Checked(SwitchRequest),
+    Checked(SwitchRequest, bool),
     Stopped(ProviderId, Uuid, anyhow::Result<()>),
 }
 
@@ -917,6 +917,10 @@ impl App {
     }
 
     fn action_request_switch(&mut self, pid: ProviderId, id: Uuid, ctx: &egui::Context) {
+        self.scan_switch(pid, id, ctx, false);
+    }
+
+    fn scan_switch(&mut self, pid: ProviderId, id: Uuid, ctx: &egui::Context, rescan: bool) {
         if self.pre_switch_rx.is_some() || self.modal.is_some() { return; }
         let profile_name = {
             let mut core = self.core.lock().unwrap();
@@ -934,7 +938,7 @@ impl App {
             if core.settings.privacy {cockpit::alias(id)}else{name}
         };
 
-        if self.desk.auto.is_none() && self.core.lock().unwrap().settings.switch_policy == Policy::Now {
+        if !rescan && self.desk.auto.is_none() && self.core.lock().unwrap().settings.switch_policy == Policy::Now {
             self.perform_switch_profile(pid, id, ctx, SwitchIntent::Manual);
             return;
         }
@@ -950,7 +954,7 @@ impl App {
             let _ = tx.send(SwitchEvent::Checked(SwitchRequest {
                 provider: pid, profile_id: id, profile_name, sessions,
                 scan_failed: scan.is_err(), processes: scan.unwrap_or_default(),
-            }));
+            }, rescan));
             ctx.request_repaint();
         });
     }
@@ -986,7 +990,7 @@ impl App {
         }
         if let Some(rx) = &self.pre_switch_rx {
             match rx.try_recv() {
-                Ok(SwitchEvent::Checked(request)) => {
+                Ok(SwitchEvent::Checked(request, rescan)) => {
                     self.pre_switch_rx = None;
                     let policy = self.core.lock().unwrap().settings.switch_policy;
                     let active = request.scan_failed || !request.processes.is_empty() || request.running().next().is_some();
@@ -1011,7 +1015,7 @@ impl App {
                         self.perform_switch_profile(request.provider, request.profile_id, ctx, SwitchIntent::Automatic(from));
                         return;
                     }
-                    let stage = process::start(policy, active, request.can_close());
+                    let stage = if rescan { Stage::Ask } else { process::start(policy, active, request.can_close()) };
                     if stage == Stage::Switch {
                         self.perform_switch_profile(request.provider, request.profile_id, ctx, SwitchIntent::Manual);
                     } else {
@@ -2225,6 +2229,7 @@ impl App {
         }
         let mut unsaved = None;
         let mut action_confirm_switch = None;
+        let mut rescan = None;
         let mut action_start_login: Option<(ProviderId, LoginMode)> = None;
         let mut action_cancel_login = false;
         let mut wizard=None;
@@ -2376,40 +2381,56 @@ impl App {
                 Modal::ConfirmSwitchRunning { request, stage } => {
                     let confirm = *stage == Stage::Confirm;
                     let mut choice = None;
+                    let can_close = request.can_close();
+                    let target = (request.provider, request.profile_id);
                     let title = if confirm { t("ui.confirm_close") } else { t("ui.switch_title") };
                     let response = ui_theme::dialog_frame(ctx, egui::Id::new(("switch", confirm)), title, 640., |ui| {
                         ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
                         ui.small(t("desk.future"));
-                        ui.label(crate::ui_theme::mono(tr!("ui.live_count", count = request.running().count())));
-                        ui.scope(|ui| {
-                            egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
-                                for p in &request.processes {
-                                    let running = request.running().any(|s| s.pid == Some(p.pid));
-                                    let status = if running { t("ui.yes") } else if request.running().any(|s| s.pid.is_none()) {
-                                        t("ui.unknown_pid")
-                                    } else { t("ui.no") };
-                                    ui.label(crate::ui_theme::mono(tr!("ui.process", name = p.name, pid = p.pid, status = status, suffix = if !p.stoppable { t("ui.unverified") } else { "" })));
-                                    for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
-                                        if !self.stats.privacy && let Some(dir) = &session.project_dir { ui.small(dir); }
-                                    }
-                                }
-                                for s in request.running().filter(|s| s.pid.is_none()) {
-                                    if !self.stats.privacy && let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
-                                }
+                        use sessions::process::Kind;
+                        if !confirm {
+                            ui.label(crate::ui_theme::mono(tr!("ui.live_count", count = request.running().count())));
+                        }
+                        for p in &mut request.processes {
+                            if confirm && !p.checked { continue; }
+                            let kind = t(match p.kind {
+                                Kind::Cli => "ui.proc_cli",
+                                Kind::Helper => "ui.proc_helper",
+                                Kind::Desktop => "ui.proc_desktop",
+                                Kind::Unverified(reason) => reason,
                             });
-                        });
+                            let label = ui_theme::mono(tr!("ui.process", name=p.name, pid=p.pid, status=kind));
+                            if confirm || matches!(p.kind, Kind::Unverified(_)) {
+                                ui.label(label);
+                            } else {
+                                ui_theme::check(ui, &mut p.checked, label);
+                            }
+                            if !self.stats.privacy {
+                                for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
+                                    if let Some(dir) = &session.project_dir { ui.small(dir); }
+                                }
+                            }
+                        }
+                        if !confirm && !self.stats.privacy {
+                            for s in request.running().filter(|s| s.pid.is_none()) {
+                                if let Some(dir) = &s.project_dir { ui.small(tr!("ui.running_dir", dir = dir)); }
+                            }
+                        }
+                        if request.processes.iter().any(|p| p.kind == Kind::Desktop && (!confirm || p.checked)) {
+                            ui.small(t("ui.proc_warning"));
+                        }
                         ui.add_space(6.0);
                         if confirm {
                             ui_theme::notice_actions(ui, ui_theme::Tone::Warning, t("ui.close_warning"), None,None);
-                        } else if !request.can_close() {
+                        } else if request.scan_failed {
                             ui_theme::notice_actions(ui, ui_theme::Tone::Warning, t("ui.verify_failed"), None,None);
                         }
                     }, |ui| {
                             let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
                             let close_btn = if confirm {
-                                ui.add_enabled(request.can_close(), ui_theme::danger_button(ui, close_text))
+                                ui.add_enabled(can_close, ui_theme::danger_button(ui, close_text))
                             } else {
-                                ui_theme::enabled_primary(ui, request.can_close(), close_text)
+                                ui_theme::enabled_primary(ui, can_close, close_text)
                             };
                             if close_btn.clicked() {
                                 choice = Some(Choice::Close);
@@ -2417,12 +2438,16 @@ impl App {
                             if !confirm && crate::ui_theme::button(ui, t("ui.manual_switch")).clicked() {
                                 choice = Some(Choice::Now);
                             }
+                            if !confirm && ui_theme::button(ui, t("ui.scan_again")).clicked() {
+                                rescan = Some(target);
+                                choice = Some(Choice::Cancel);
+                            }
                             let cancel = crate::ui_theme::button(ui, t("ui.cancel"));
                             if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
                             if cancel.clicked() { choice = Some(Choice::default()); }
                     });
                     if response.cancelled { choice = Some(Choice::Cancel); }
-                    if let Some(choice) = choice {
+                    if let Some(choice) = choice.filter(|c| *c != Choice::Close || request.can_close()) {
                         *stage = process::choose(*stage, choice);
                         close_modal = *stage != Stage::Confirm;
                         if matches!(*stage, Stage::Switch | Stage::Stop) {
@@ -2697,6 +2722,7 @@ impl App {
         if close_modal {
             self.modal = None;
         }
+        if let Some((pid, id)) = rescan { self.scan_switch(pid, id, ctx, true); }
         if action_cancel_login {
             if let Some(session) = &self.login_session {
                 session.cancel();
@@ -3009,7 +3035,7 @@ fn refresh_session_worker_once(
     ctx: &egui::Context,
 ) {
     let now = Utc::now();
-    monitor.record_scan(sessions::process::scan(true));
+    monitor.record_scan(sessions::process::scan());
 
     let (history, profiles, wsl_sessions) = {
         let mut guard = core.lock().unwrap();

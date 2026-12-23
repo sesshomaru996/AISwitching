@@ -2,9 +2,8 @@ use crate::i18n::t;
 use crate::providers::ProviderId;
 use std::{
     collections::HashMap,
-    ffi::OsString,
     io::Read,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    os::windows::process::CommandExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -15,17 +14,26 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
-        Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{QueryFullProcessImageNameW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     },
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Cli, Helper, Desktop, Unverified(&'static str) }
+
+impl Kind {
+    pub fn default_checked(self) -> bool { matches!(self, Self::Cli | Self::Helper) }
+}
+
 #[derive(Clone, Debug)]
 pub struct RunningProcess {
     pub pid: u32,
     pub(crate) session_candidate: bool,
-    pub stoppable: bool,
+    pub kind: Kind,
+    pub checked: bool,
+    pub path: Option<String>,
     pub tool: ProviderId,
     pub name: String,
     pub creation_filetime: Option<u64>,
@@ -61,152 +69,118 @@ impl ProcessSnapshot {
     }
 }
 
-pub fn classify_process(exe_name: &str, cmdline: Option<&str>) -> Option<ProviderId> {
-    let lower_name = exe_name.to_ascii_lowercase();
-    if matches!(
-        lower_name.as_str(),
-        "codex-windows-sandbox-service.exe"
-            | "codex-computer-use-swift.exe"
-            | "codex-code-mode-host.exe"
-            | "node_repl.exe"
-    ) {
+
+fn arg(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if let Some(s) = s.strip_prefix('"') {
+        let (word, rest) = s.split_once('"')?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((word, rest))
+    } else {
+        Some(s.split_once(char::is_whitespace).unwrap_or((s, "")))
+    }
+}
+
+fn identity(name: &str, path: Option<&str>, cmd: Option<&str>) -> Option<(ProviderId, Kind, bool)> {
+    use ProviderId::*;
+    let path = path.unwrap_or_default().to_ascii_lowercase().replace('\\', "/");
+    let name = name.to_ascii_lowercase();
+    let mut args = cmd.and_then(arg).map(|(_, rest)| rest).unwrap_or_default();
+    let tool = match name.as_str() {
+        "claude.exe" => Claude,
+        "codex.exe" => Codex,
+        "agy.exe" => Agy,
+        "node.exe" => {
+            let (script, rest) = arg(args)?;
+            args = rest;
+            let script = script.to_ascii_lowercase().replace('\\', "/");
+            if script.ends_with("/@anthropic-ai/claude-code/cli.js") { Claude }
+            else if script.ends_with("/@openai/codex/bin/codex.js") { Codex }
+            else { return None; }
+        }
+        _ => return None,
+    };
+    let args = args.to_ascii_lowercase();
+    let first = arg(&args).map_or("", |a| a.0);
+    let bundled = tool == Claude && path.contains("/claude-code/")
+        && (path.contains("/claude-data/") || path.contains("/appdata/roaming/claude/"));
+    let helper = matches!(first, "app-server" | "daemon" | "mcp-server" | "--app-server")
+        || args.split_ascii_whitespace().any(|a| a.contains("pid-update-loop"));
+    let codex_app = path.contains("/windowsapps/openai.codex_");
+    if (tool == Claude && !bundled && (path.contains("/windowsapps/anthropicpbc.claude_")
+        || path.contains("/anthropicclaude/")))
+        || (codex_app && !helper && !path.contains("/resources/"))
+        || args.split_ascii_whitespace().any(|a| a.trim_matches('"').starts_with("--type=")) || (tool == Agy && first == "usage") {
         return None;
     }
-
-    if let Some(cmd) = cmdline {
-        let lower_cmd = cmd.to_ascii_lowercase();
-        if lower_cmd.split_ascii_whitespace().any(|arg| {
-            matches!(arg.trim_matches('"'), "app-server" | "daemon" | "mcp-server" | "--app-server")
-        }) || lower_cmd.contains("--type=renderer")
-            || lower_cmd.contains("--type=gpu-process")
-            || lower_cmd.contains("--type=crashpad-handler")
-            || lower_cmd.contains("--type=utility")
-            || lower_cmd.contains("pid-update-loop")
-        {
-            return None;
-        }
-    }
-
-    tool_identity(&lower_name, cmdline)
+    let readable = cmd.and_then(arg).is_some_and(|(exe, _)| {
+        let file = exe.rsplit(['/', '\\']).next().unwrap_or_default();
+        file.eq_ignore_ascii_case(&name) || file.eq_ignore_ascii_case(name.trim_end_matches(".exe"))
+    })
+        && path.rsplit_once('/').is_some_and(|(_, file)| file == name);
+    let kind = if !readable { Kind::Unverified("ui.unverified") }
+        else if bundled || codex_app { Kind::Desktop }
+        else if helper { Kind::Helper } else { Kind::Cli };
+    Some((tool, kind, readable && !helper))
 }
 
-fn tool_identity(lower_name: &str, cmdline: Option<&str>) -> Option<ProviderId> {
-    match lower_name {
-        "codex.exe" => Some(ProviderId::Codex),
-        "claude.exe" => Some(ProviderId::Claude),
-        "agy.exe" => Some(ProviderId::Agy),
-        "node.exe" => {
-            let cmd = cmdline?;
-            if crate::process::matches_node_claude_cmdline(cmd) {
-                Some(ProviderId::Claude)
-            } else {
-                let lower_cmd = cmd.to_ascii_lowercase();
-                if lower_cmd.contains("@openai/codex")
-                    || lower_cmd.contains("@openai\\codex")
-                    || lower_cmd.contains("\\codex\\")
-                    || lower_cmd.contains("/codex/")
-                    || lower_cmd.contains("codex.js")
-                {
-                    Some(ProviderId::Codex)
-                } else if lower_cmd.contains("antigravity")
-                    || lower_cmd.contains("\\agy\\")
-                    || lower_cmd.contains("/agy/")
-                {
-                    Some(ProviderId::Agy)
-                } else {
-                    None
-                }
-            }
-        }
-        _ => None,
-    }
+#[cfg(test)]
+fn classify_process(name: &str, cmd: Option<&str>) -> Option<ProviderId> {
+    let (tool, _, candidate) = identity(name, Some(&format!("C:/{name}")), cmd)?;
+    (candidate || cmd.is_none()).then_some(tool)
 }
 
-pub fn parse_powershell_pid_cmdlines(output: &str) -> HashMap<u32, String> {
-    let mut map = HashMap::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((pid_str, cmd)) = trimmed.split_once('|') {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                map.insert(pid, cmd.trim().to_owned());
-            }
-        }
-    }
-    map
-}
-
-pub fn scan(strict: bool) -> anyhow::Result<ProcessSnapshot> {
-    let raw = snapshot_candidate_processes()?;
-    let cmdlines = if raw.is_empty() { Ok(HashMap::new()) } else { query_cmdlines_hidden() };
-    build_snapshot(raw, cmdlines, strict)
-}
-
-fn build_snapshot(raw: Vec<RawCandidate>, query: anyhow::Result<HashMap<u32, String>>, strict: bool) -> anyhow::Result<ProcessSnapshot> {
-    let cmdlines = if strict { query? } else { query.unwrap_or_default() };
-    let mut snapshot = ProcessSnapshot::default();
-    for item in raw {
-        let cmdline = cmdlines.get(&item.pid).map(String::as_str).filter(|s| !s.is_empty());
-        let identity = tool_identity(&item.name.to_ascii_lowercase(), cmdline);
-        if identity == Some(ProviderId::Claude) {
-            snapshot.claude_pids.insert(item.pid, item.creation_filetime);
-        }
-        if identity == Some(ProviderId::Agy) && cmdline.is_some_and(|cmd| {
-            let command = cmd.trim_start();
-            let args = if let Some(quoted) = command.strip_prefix('"') {
-                quoted.split_once('"').map(|(_, args)| args)
-            } else {
-                command.split_once(char::is_whitespace).map(|(_, args)| args)
-            };
-            args.and_then(|args| args.split_ascii_whitespace().next())
-                .is_some_and(|arg| arg.trim_matches('"').eq_ignore_ascii_case("usage"))
-        }) {
-            continue;
-        }
-        let candidate = cmdline.and_then(|cmd| classify_process(&item.name, Some(cmd)));
-        // Background helpers are not interactive switch targets.
-        if candidate.is_none() {
-            snapshot.background.extend(identity);
-            if cmdline.is_some() { continue; }
-        }
-        if let Some(tool) = candidate.or(identity) {
-            let verified = cmdline.is_some_and(|cmd| crate::process::eligible(tool, item.pid, std::process::id(), &item.name, cmd));
-            snapshot.processes.push(RunningProcess {
-                stoppable: verified && item.creation_filetime.is_some(),
-                pid: item.pid,
-                session_candidate: candidate.is_some(),
-                tool,
-                name: item.name,
-                creation_filetime: item.creation_filetime,
-            });
-        }
-    }
-
-    Ok(snapshot)
-}
-
+#[derive(Default)]
 struct RawCandidate {
     pid: u32,
     name: String,
     creation_filetime: Option<u64>,
+    path: Option<String>,
+    cmd: Option<String>,
 }
 
-fn is_candidate_exe(name: &str) -> bool {
-    name.eq_ignore_ascii_case("codex.exe")
-        || name.eq_ignore_ascii_case("claude.exe")
-        || name.eq_ignore_ascii_case("agy.exe")
-        || name.eq_ignore_ascii_case("node.exe")
+fn build_snapshot(raw: Vec<RawCandidate>, protected: &std::collections::HashSet<u32>) -> ProcessSnapshot {
+    let mut snapshot = ProcessSnapshot::default();
+    for item in raw {
+        let Some((tool, mut kind, session_candidate)) =
+            identity(&item.name, item.path.as_deref(), item.cmd.as_deref()) else { continue };
+        if tool == ProviderId::Claude {
+            snapshot.claude_pids.insert(item.pid, item.path.as_ref().and(item.creation_filetime));
+        }
+        if !session_candidate { snapshot.background.insert(tool); }
+        if protected.contains(&item.pid) {
+            kind = Kind::Unverified("ui.protected_proc");
+        } else if item.creation_filetime.is_none() {
+            kind = Kind::Unverified("ui.unverified");
+        }
+        snapshot.processes.push(RunningProcess {
+            pid: item.pid, name: item.name, tool, path: item.path, creation_filetime: item.creation_filetime,
+            session_candidate, kind, checked: kind.default_checked(),
+        });
+    }
+    snapshot
 }
 
-fn snapshot_candidate_processes() -> anyhow::Result<Vec<RawCandidate>> {
+fn ancestors(mut pid: u32, parents: &HashMap<u32,u32>, time: impl Fn(u32) -> Option<u64>) -> std::collections::HashSet<u32> {
+    let mut protected = std::collections::HashSet::new();
+    let mut child = time(pid);
+    while pid != 0 && protected.insert(pid) {
+        let Some(&parent) = parents.get(&pid) else { break };
+        let created = time(parent);
+        if matches!((created, child), (Some(a), Some(b)) if a > b) { break; }
+        child = created;
+        pid = parent;
+    }
+    protected
+}
+
+pub fn scan() -> anyhow::Result<ProcessSnapshot> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error().into());
     }
 
     let mut list = Vec::new();
+    let mut parents = HashMap::new();
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
 
@@ -217,16 +191,19 @@ fn snapshot_candidate_processes() -> anyhow::Result<Vec<RawCandidate>> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            let name = OsString::from_wide(&entry.szExeFile[..len])
-                .to_string_lossy()
-                .into_owned();
-            if is_candidate_exe(&name) {
-                let creation_filetime = query_process_creation_time(entry.th32ProcessID);
-                list.push(RawCandidate {
-                    pid: entry.th32ProcessID,
-                    name,
-                    creation_filetime,
-                });
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let pid = entry.th32ProcessID;
+            parents.insert(pid, entry.th32ParentProcessID);
+            if matches!(name.to_ascii_lowercase().as_str(), "codex.exe" | "claude.exe" | "agy.exe" | "node.exe") {
+                let mut item = RawCandidate { pid, name, ..Default::default() };
+                let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !handle.is_null() {
+                    item.creation_filetime = creation_time(handle);
+                    item.path = image_path(handle);
+                    item.cmd = command_line(handle);
+                    unsafe { CloseHandle(handle) };
+                }
+                list.push(item);
             }
             if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                 break;
@@ -236,7 +213,8 @@ fn snapshot_candidate_processes() -> anyhow::Result<Vec<RawCandidate>> {
     let error = std::io::Error::last_os_error();
     unsafe { CloseHandle(snapshot) };
     if error.raw_os_error() != Some(18) { return Err(error.into()); }
-    Ok(list)
+    let protected = ancestors(std::process::id(), &parents, query_process_creation_time);
+    Ok(build_snapshot(list, &protected))
 }
 
 fn query_process_creation_time(pid: u32) -> Option<u64> {
@@ -265,15 +243,42 @@ pub(crate) fn creation_time(handle: HANDLE) -> Option<u64> {
     }
 }
 
-fn query_cmdlines_hidden() -> anyhow::Result<HashMap<u32, String>> {
-    let output = hidden_output(Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='codex.exe' OR Name='claude.exe' OR Name='agy.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine -replace '[\\r\\n]', ' ')\" }",
-        ]))?;
-    Ok(parse_powershell_pid_cmdlines(std::str::from_utf8(&output)?))
+pub(crate) fn image_path(handle: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } == 0 { return None; }
+    String::from_utf16(&buf[..len as usize]).ok()
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(handle: HANDLE, class: u32, buf: *mut std::ffi::c_void, size: u32, returned: *mut u32) -> i32;
+}
+
+fn command_line(handle: HANDLE) -> Option<String> {
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    let mut size = 1024u32;
+    while size <= 128 * 1024 {
+        let mut buf = vec![0u16; size as usize / 2];
+        let mut returned = 0;
+        let status = unsafe { NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), size, &mut returned) };
+        if status < 0 {
+            if !matches!(status as u32, 0xc0000004 | 0xc0000023 | 0x80000005) { return None; }
+            size = (size * 2).max(returned.saturating_add(returned % 2));
+            continue;
+        }
+        let header = std::mem::size_of::<UNICODE_STRING>();
+        if returned > size || (returned as usize) < header { return None; }
+        // The OS returns an absolute pointer. Index the allocation only after checking its range.
+        let text = unsafe { buf.as_ptr().cast::<UNICODE_STRING>().read_unaligned() };
+        let offset = (text.Buffer as usize).checked_sub(buf.as_ptr() as usize)?;
+        let end = offset.checked_add(text.Length as usize)?;
+        if text.Length > text.MaximumLength || text.Length % 2 != 0 || offset % 2 != 0
+            || offset < header || end > returned as usize { return None; }
+        return String::from_utf16(&buf[offset/2..end/2]).ok();
+    }
+    None
 }
 
 pub(super) fn hidden_output(command: &mut Command) -> anyhow::Result<Vec<u8>> {
@@ -326,33 +331,72 @@ mod tests {
     #[test]
     fn missing_command_lines_are_not_switch_targets() {
         let raw = ["codex.exe", "claude.exe", "agy.exe", "node.exe"].into_iter().enumerate()
-            .map(|(i, name)| RawCandidate { pid: i as u32 + 1, name: name.into(), creation_filetime: Some(42) })
+            .map(|(i, name)| RawCandidate { pid: i as u32 + 1, name: name.into(), creation_filetime: Some(42), path: Some(format!("C:/{name}")), cmd: None })
             .collect();
-        let snapshot = build_snapshot(raw, Ok([(4, String::new())].into()), true).unwrap();
+        let snapshot = build_snapshot(raw, &Default::default());
         assert_eq!(snapshot.background, [ProviderId::Codex, ProviderId::Claude, ProviderId::Agy].into());
         assert_eq!(snapshot.claude_pids, [(2, Some(42))].into());
         assert_eq!(snapshot.processes.len(), 3);
-        assert!(snapshot.processes.iter().all(|p| !p.stoppable && !p.session_candidate && p.pid != 4));
-        assert!(build_snapshot(Vec::new(), Err(anyhow::anyhow!("query failed")), true).is_err());
+        assert!(snapshot.processes.iter().all(|p| matches!(p.kind, Kind::Unverified(_)) && !p.session_candidate && p.pid != 4));
+    }
+
+    #[test]
+    fn identity_and_protection() {
+        use Kind::*;
+        for (path, cmd, expected) in [
+            (r"C:\WindowsApps\AnthropicPBC.Claude_1\app\Claude.exe", "Claude", None),
+            (r"C:\AnthropicClaude\Claude.exe", "Claude", None),
+            (r"C:\Claude-Data\x\claude-code\1\bin\claude.exe", "claude", Some(Desktop)),
+            (r"C:\AppData\Roaming\Claude\claude-code\1\claude.exe", "claude", Some(Desktop)),
+            (r"C:\WindowsApps\OpenAI.Codex_1\app\resources\codex.exe", "codex app-server", Some(Desktop)),
+            (r"C:\bin\claude.exe", "claude", Some(Cli)),
+            (r"C:\bin\codex.exe", "codex daemon", Some(Helper)),
+            (r"C:\bin\codex.exe", "unrelated.exe", Some(Unverified("ui.unverified"))),
+            (r"C:\bin\claude.exe", "claude --pid-update-loop", Some(Helper)),
+            (r"C:\bin\node.exe", "node x/@openai/codex/bin/codex.js", Some(Cli)),
+            (r"C:\bin\node.exe", "node server.js x/@openai/codex/bin/codex.js", None),
+        ] {
+            let name = path.rsplit('\\').next().unwrap();
+            assert_eq!(identity(name, Some(path), Some(cmd)).map(|i| i.1), expected);
+        }
+        let protected = ancestors(3, &[(3,2),(2,1)].into(), |pid| Some(if pid == 1 { 9 } else { pid.into() }));
+        assert_eq!(protected, [2,3].into());
+        let rows = build_snapshot((1..=3).map(|pid| RawCandidate {
+            pid, name:"codex.exe".into(), path:Some("C:/codex.exe".into()),
+            cmd:Some("codex".into()), creation_filetime: Some(1)
+        }).collect(), &protected);
+        assert_eq!(rows.processes.iter().map(|p|p.checked).collect::<Vec<_>>(), [true,false,false]);
+        assert!(Helper.default_checked() && !Desktop.default_checked() && !Unverified("ui.unverified").default_checked());
+    }
+
+    #[test]
+    fn native_child_command() {
+        use std::os::windows::io::AsRawHandle;
+        let mut child = Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/d", "/q", "/k", "rem", &"x".repeat(3000), "native-marker"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let line = command_line(child.as_raw_handle());
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(line.is_some_and(|s| s.contains("native-marker")));
     }
 
     #[test]
     fn failed_scan_keeps_background_evidence() {
         use crate::sessions::{Liveness, ScanInputs, SessionMonitor};
         let raw = || vec![
-            RawCandidate { pid: 1, name: "codex.exe".into(), creation_filetime: Some(1) },
-            RawCandidate { pid: 2, name: "agy.exe".into(), creation_filetime: Some(2) },
+            RawCandidate { pid: 1, name: "codex.exe".into(), creation_filetime: Some(1), path:Some("C:/codex.exe".into()), cmd:Some("codex app-server".into()) },
+            RawCandidate { pid: 2, name: "agy.exe".into(), creation_filetime: Some(2), path:Some("C:/agy.exe".into()), cmd:Some("agy usage --json".into()) },
         ];
         let mut monitor = SessionMonitor::default();
         let evidence = |m: &SessionMonitor, tool| ScanInputs {
             processes: m.processes.as_ref(), ..Default::default()
         }.liveness(tool, "other", || Liveness::Unknown);
-        monitor.record_scan(build_snapshot(raw(), Err(anyhow::anyhow!("query failed")), true));
+        monitor.record_scan(Err(anyhow::anyhow!("snapshot failed")));
         assert_eq!(evidence(&monitor, ProviderId::Agy), Liveness::Unknown);
-        monitor.record_scan(build_snapshot(raw(), Ok([(1, "codex app-server".into()),
-            (2, r#""C:\Program Files\agy.exe" usage --json"#.into())].into()), true));
-        assert!(monitor.processes.as_ref().unwrap().processes.is_empty());
-        monitor.record_scan(build_snapshot(raw(), Err(anyhow::anyhow!("query failed")), true));
+        monitor.record_scan(Ok(build_snapshot(raw(), &Default::default())));
+        assert!(monitor.processes.as_ref().unwrap().processes.iter().all(|p| !p.session_candidate));
+        monitor.record_scan(Err(anyhow::anyhow!("snapshot failed")));
         assert_eq!(evidence(&monitor, ProviderId::Codex), Liveness::Unknown);
         assert_eq!(evidence(&monitor, ProviderId::Agy), Liveness::Dead);
         monitor.record_scan(Ok(Default::default()));
@@ -403,10 +447,5 @@ mod tests {
             classify_process("node.exe", Some(r#"node.exe server.js"#)),
             None
         );
-
-        let parsed = parse_powershell_pid_cmdlines("1234|node.exe claude-code\nbadline\n5678|node.exe app.js\n");
-        assert_eq!(parsed.get(&1234).map(String::as_str), Some("node.exe claude-code"));
-        assert_eq!(parsed.get(&5678).map(String::as_str), Some("node.exe app.js"));
-        assert_eq!(parsed.len(), 2);
     }
 }

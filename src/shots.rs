@@ -249,20 +249,21 @@ fn scenes() -> Vec<Scene> {
 }
 
 fn running(app: &mut App, stage: Stage) {
+    use sessions::process::Kind::*;
     app.modal = Some(Modal::ConfirmSwitchRunning {
         stage,
         request: SwitchRequest {
             provider: ProviderId::Claude,
             profile_id: Uuid::nil(),
             profile_name: "demo@example.test".into(),
-            processes: vec![sessions::process::RunningProcess {
-                pid: 100,
-                session_candidate: true,
-                stoppable: true,
+            processes: [Cli, Helper, Desktop, Unverified("ui.unverified")].into_iter().enumerate().map(|(i,kind)| sessions::process::RunningProcess {
+                pid: 100 + i as u32,
+                session_candidate: kind == Cli,
+                kind, checked:kind.default_checked(), path:None,
                 tool: ProviderId::Claude,
                 name: "claude".into(),
                 creation_filetime: None,
-            }],
+            }).collect(),
             sessions: app.sessions_state.lock().unwrap().sessions.as_ref().clone(),
             scan_failed: false,
         },

@@ -139,7 +139,7 @@ impl App {
                                 let scan = process::targets(pid);
                                 let active = scan.is_err() || scan.as_ref().is_ok_and(|p| !p.is_empty())
                                     || self.sessions_state.lock().unwrap().sessions.iter().any(|s| s.tool == pid && s.status.busy());
-                                process::start(policy, active, scan.as_ref().is_ok_and(|p| !p.is_empty() && p.iter().all(|p| p.stoppable)))
+                                process::start(policy, active, scan.as_ref().is_ok_and(|p| p.iter().any(|p| p.checked)))
                             };
                             if stage==Stage::Confirm { (409,json!({"reason":"desktop policy requires closing processes on the desktop"})) }
                             else if stage==Stage::Ask && !force { (409,json!({"reason":"running processes require confirmation","force_allowed":true})) }

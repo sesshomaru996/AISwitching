@@ -1204,7 +1204,7 @@ mod tests {
         let mut snapshot = process::ProcessSnapshot::default();
         snapshot.processes.push(process::RunningProcess {
             tool: ProviderId::Codex, name: "codex.exe".into(), pid: 1,
-            creation_filetime: Some(1), session_candidate: true, stoppable: false,
+            creation_filetime: Some(1), session_candidate: true, kind: process::Kind::Unverified("ui.unverified"), checked:false, path:None,
         });
         let now = Utc::now() + chrono::Duration::minutes(3);
         let inputs = ScanInputs { processes: Some(&snapshot), ..Default::default() };
