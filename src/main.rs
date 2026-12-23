@@ -36,6 +36,7 @@ mod settings;
 mod recovery;
 mod inventory;
 mod mcp;
+mod skills;
 mod stats;
 mod store;
 mod tray;
@@ -218,6 +219,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+#[derive(Clone)]
 struct AppPaths {
     vault_root: PathBuf,
     codex_home: PathBuf,
@@ -710,6 +712,7 @@ impl App {
         };
 
         let stats = stats::Dashboard::new(scan_paths.clone(), paths.vault_root.clone(), cc.egui_ctx.clone());
+        skills::repair(&paths);
         let inventory = if cfg!(test) || settings.as_ref().is_ok_and(|s| s.privacy) {
             inventory::Inventory::default()
         } else { inventory::Inventory::scan(&paths) };
@@ -1680,6 +1683,7 @@ impl App {
             (Accounts, "settings.zone.accounts"),
             (Notifications, "settings.zone.notifications"),
             (Mcp, "settings.zone.mcp"),
+            (Skills, "settings.zone.skills"),
             (Data, "settings.zone.data"),
         ];
         let width = if ui.available_width() < 850. {
@@ -1738,6 +1742,7 @@ impl App {
                         ui.set_max_width(ui.available_width().min(720.));
                         let p = ui_theme::palette(ui);
                         match zone {
+                            Skills => self.desk.skills.show(ui, &self.core.lock().unwrap()),
                             Mcp => self.desk.mcp.show(ui, &self.core.lock().unwrap()),
                             General => {
                                 ui_theme::setting_row(

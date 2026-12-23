@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::{DocumentMut, Item, Table};
 use ui_theme as w;
 
-type Result<T> = std::result::Result<T, &'static str>;
-const BAD: &str = "mcp.broken";
-const CHANGED: &str = "mcp.changed";
-const WRITE: &str = "mcp.write";
+pub(super) type Result<T> = std::result::Result<T, &'static str>;
+pub(super) const BAD: &str = "mcp.broken";
+pub(super) const CHANGED: &str = "mcp.changed";
+pub(super) const WRITE: &str = "mcp.write";
 const KEY: &str = "mcpServers";
 
 // Keep raw members, including whitespace. Even JSON numbers inside a server can exceed u64.
-fn members(raw: &str) -> Result<Vec<(String, &str, &str)>> {
+pub(super) fn members(raw: &str) -> Result<Vec<(String, &str, &str)>> {
     let mut rest = raw
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
@@ -42,7 +42,7 @@ fn members(raw: &str) -> Result<Vec<(String, &str, &str)>> {
     Ok(out)
 }
 
-fn replace(raw: &str, key: &str, value: Option<&str>) -> Result<String> {
+pub(super) fn replace(raw: &str, key: &str, value: Option<&str>) -> Result<String> {
     let fields = members(raw)?;
     if let Some((_, part, old)) = fields.iter().find(|m| m.0 == key) {
         let mut out = raw.to_owned();
@@ -71,7 +71,38 @@ fn replace(raw: &str, key: &str, value: Option<&str>) -> Result<String> {
     Ok(out)
 }
 
-fn json_root(text: &str) -> Result<&str> {
+pub(super) fn toggle_member(
+    raw: &str,
+    hidden: &mut BTreeMap<String, (usize, String)>,
+    name: &str,
+    on: bool,
+) -> Result<String> {
+    let mut parts = members(raw)?
+        .iter()
+        .map(|x| x.1.to_string())
+        .collect::<Vec<_>>();
+    if on {
+        let (index, part) = hidden.remove(name).ok_or(BAD)?;
+        let earlier = hidden.values().filter(|(i, _)| *i < index).count();
+        parts.insert(index.saturating_sub(earlier).min(parts.len()), part);
+    } else {
+        let i = members(raw)?
+            .iter()
+            .position(|x| x.0 == name)
+            .ok_or(BAD)?;
+        // Positions include hidden members so restoration order doesn't matter.
+        let mut index = i;
+        for pos in hidden.values().map(|x| x.0).collect::<BTreeSet<_>>() {
+            if pos <= index {
+                index += 1;
+            }
+        }
+        hidden.insert(name.into(), (index, parts.remove(i)));
+    }
+    Ok(format!("{{{}}}", parts.join(",")))
+}
+
+pub(super) fn json_root(text: &str) -> Result<&str> {
     serde_json::from_str::<&RawValue>(text)
         .map(|v| v.get())
         .map_err(|_| BAD)
@@ -179,29 +210,7 @@ impl Block {
                 self.json = Some(replace(self.raw(), name, Some(&next))?);
             }
             Cc => {
-                let mut parts = members(self.raw())?
-                    .iter()
-                    .map(|x| x.1.to_string())
-                    .collect::<Vec<_>>();
-                if on {
-                    let (index, part) = self.hidden.remove(name).ok_or(BAD)?;
-                    let earlier = self.hidden.values().filter(|(i, _)| *i < index).count();
-                    parts.insert(index.saturating_sub(earlier).min(parts.len()), part);
-                } else {
-                    let i = members(self.raw())?
-                        .iter()
-                        .position(|x| x.0 == name)
-                        .ok_or(BAD)?;
-                    // Positions include hidden members so restoration order doesn't matter.
-                    let mut index = i;
-                    for pos in self.hidden.values().map(|x| x.0).collect::<BTreeSet<_>>() {
-                        if pos <= index {
-                            index += 1;
-                        }
-                    }
-                    self.hidden.insert(name.into(), (index, parts.remove(i)));
-                }
-                self.json = Some(format!("{{{}}}", parts.join(",")));
+                self.json = Some(toggle_member(self.json.as_deref().unwrap_or("{}"), &mut self.hidden, name, on)?);
             }
         }
         Ok(())
@@ -229,7 +238,7 @@ impl Block {
     }
 }
 
-fn text_of(bytes: Option<&[u8]>, toml: bool) -> Result<&str> {
+pub(super) fn text_of(bytes: Option<&[u8]>, toml: bool) -> Result<&str> {
     let text =
         std::str::from_utf8(bytes.unwrap_or(if toml { b"" } else { b"{}" })).map_err(|_| BAD)?;
     Ok(text.trim_start_matches('\u{feff}'))
@@ -291,6 +300,11 @@ struct Config {
     block: Block,
     entries: BTreeMap<String, Value>,
     error: Option<&'static str>,
+}
+
+pub(super) fn commit(vault: &Vault, folder: &str, tx: Transaction<'_>, verify: impl FnOnce() -> bool) -> Result<()> {
+    vault.commit_named_backup(folder, tx).map_err(|_| WRITE)?;
+    verify().then_some(()).ok_or("mcp.reverted")
 }
 
 impl Config {
@@ -377,10 +391,7 @@ impl Config {
         expected.entries()?;
         let missing = old.is_none();
         tx.file_from(&self.path, old, new);
-        vault.commit_named_backup("mcp", tx).map_err(|_| WRITE)?;
-        if !self.current().is_ok_and(|b| b.same(&expected)) {
-            return Err("mcp.reverted");
-        }
+        commit(vault, "mcp", tx, || self.current().is_ok_and(|b| b.same(&expected)))?;
         Ok(Undo {
             started: Instant::now(),
             flipped: None,

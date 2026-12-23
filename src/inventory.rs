@@ -66,13 +66,7 @@ impl Inventory {
                 );
             }
         }
-        for dir in [
-            paths.codex_home.join("skills"),
-            paths.codex_home.join("skills/.system"),
-            paths.user_home.join(".agents/skills"),
-            paths.claude_config.join("skills"),
-            paths.gemini_dir.join("antigravity/skills"),
-        ] {
+        for dir in skills::inventory_dirs(paths) {
             match std::fs::read_dir(&dir) {
                 Ok(entries) => {
                     for entry in entries.flatten() {
@@ -80,9 +74,9 @@ impl Inventory {
                             continue;
                         }
                         let path = entry.path().join("SKILL.md");
-                        if path.is_file() {
+                        if skills::regular_doc(&entry.path()) {
                             result.add("Skill", &entry.file_name().to_string_lossy(), &path);
-                        } else if entry.path().is_dir() {
+                        } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
                             result.errors.push(path);
                         }
                     }

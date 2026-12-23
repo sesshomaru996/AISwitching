@@ -85,7 +85,9 @@ impl LogBuffer {
     }
 }
 
-const SENSITIVE_KEYS: [&str; 24] = [
+const SENSITIVE_KEYS: [&str; 26] = [
+    "token",
+    "secret",
     "access_token",
     "refresh_token",
     "id_token",

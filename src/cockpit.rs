@@ -9,6 +9,7 @@ pub(super) enum SettingsZone {
     Quota,
     Notifications,
     Mcp,
+    Skills,
     Data,
 }
 
@@ -30,6 +31,7 @@ pub(super) struct Desk {
     pub root_draft: String,
     pub cursor: usize,
     pub settings_zone: SettingsZone,
+    pub skills: skills::Page,
     pub mcp: mcp::Page,
     pub(super) palette: bool,
     pub(super) query: String,
@@ -40,7 +42,7 @@ pub(super) struct Desk {
 
 impl Desk {
     pub(super) fn busy(&self) -> bool {
-        self.review.is_some() || self.prompt.is_some() || self.palette || self.mcp.confirming()
+        self.review.is_some() || self.prompt.is_some() || self.palette || self.mcp.confirming() || self.skills.confirming()
     }
 }
 
@@ -142,7 +144,7 @@ impl App {
         if privacy {
             self.desk.review = None;
         }
-        if self.modal.is_none() && !self.desk.mcp.confirming()
+        if self.modal.is_none() && !self.desk.mcp.confirming() && !self.desk.skills.confirming()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K))
         {
             self.desk.schedule.overlay = false;
@@ -290,7 +292,7 @@ impl App {
         if self.desk.palette {
             enum Action {
                 Page(ActivePage),
-                Mcp,
+                Zone(SettingsZone),
                 Switch(ProviderId, Uuid),
                 Session(ProviderId, String),
                 Refresh,
@@ -304,7 +306,8 @@ impl App {
                 .map(|&(page, _, key)| (t(key).to_owned(), Action::Page(page)))
                 .collect();
             actions.extend([
-                (t("settings.zone.mcp").into(), Action::Mcp),
+                (t("settings.zone.mcp").into(), Action::Zone(SettingsZone::Mcp)),
+                (t("settings.zone.skills").into(), Action::Zone(SettingsZone::Skills)),
                 (t("seven.check_all").into(), Action::Refresh),
                 (t("main.backup").into(), Action::Backup),
                 (t("desk.privacy").into(), Action::Privacy),
@@ -430,9 +433,9 @@ impl App {
                         self.go(ActivePage::Quota);
                     }
                 }
-                Some(Action::Mcp) => {
+                Some(Action::Zone(zone)) => {
                     self.go(ActivePage::Settings);
-                    self.desk.settings_zone = SettingsZone::Mcp;
+                    self.desk.settings_zone = zone;
                     self.desk.routing = false;
                 }
                 Some(Action::Page(page)) => self.go(page),

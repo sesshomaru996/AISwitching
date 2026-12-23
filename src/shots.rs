@@ -100,6 +100,10 @@ fn scenes() -> Vec<Scene> {
         ("stats-820", true, |app| app.page = ActivePage::Stats),
         ("stats-dark", true, |app| app.page = ActivePage::Stats),
         ("stats-light", false, |app| app.page = ActivePage::Stats),
+        ("skills-dark", true, |_| {}),
+        ("skills-light", false, |_| {}),
+        ("skills-820", true, |_| {}),
+        ("skills-copy", true, |_| {}),
         ("mcp-dark", true, |_| {}),
         ("mcp-light", false, |_| {}),
         ("mcp-820", true, |_| {}),
@@ -360,6 +364,11 @@ fn prepare(app: &mut App, scene: &Scene) {
         app.page = ActivePage::Settings;
         app.desk.settings_zone = cockpit::SettingsZone::Mcp;
         app.desk.mcp.seed(&app.core.lock().unwrap(), scene.name == "mcp-copy");
+    }
+    if scene.name.starts_with("skills-") {
+        app.page = ActivePage::Settings;
+        app.desk.settings_zone = cockpit::SettingsZone::Skills;
+        app.desk.skills.seed(&app.core.lock().unwrap(), scene.name == "skills-copy");
     }
     (scene.set)(app);
 }
@@ -956,7 +965,7 @@ fn quota_panel_scenes() {
     seed(&app, &profiles);
     for scene in scenes().iter().filter(|s| {
         matches!(s.name, "quota-en-1500" | "quota-sections" | "api-key-panel" | "settings-routing")
-            || s.name.starts_with("mcp-") || s.name.starts_with("quota-agy") || s.name.starts_with("switch-list")
+            || s.name.starts_with("mcp-") || s.name.starts_with("skills-") || s.name.starts_with("quota-agy") || s.name.starts_with("switch-list")
     }) {
         ctx.set_theme(if scene.dark {
             egui::Theme::Dark
@@ -983,17 +992,18 @@ fn quota_panel_scenes() {
                 render();
                 let mut labels: Vec<(String, egui::Rect)> = vec![];
                 let output = render();
-                if scene.name.starts_with("mcp-") {
+                if scene.name.starts_with("mcp-") || scene.name.starts_with("skills-") {
+                    let warning = if scene.name.starts_with("skills-") { t("skills.warning") } else { t("mcp.secret") };
                     let mut seen = false;
                     for shape in &output.shapes {
                         if let egui::Shape::Text(text) = &shape.shape {
                             let label = text.galley.text();
                             assert!(!label.contains("MCP_CANARY"));
                             let r = text.galley.rect.translate(text.pos.to_vec2());
-                            if label == "docs" || label == t("mcp.secret") || label == t("mcp.add") {
+                            if label == "docs" || label == warning || label == t("mcp.add") {
                                 assert!(r.right() <= scene.size[0]+1., "{} {label} {r:?}",scene.name);
                             }
-                            seen |= label == if scene.name == "mcp-copy" { t("mcp.secret") } else { "docs" };
+                            seen |= label == if scene.name.ends_with("-copy") { warning } else { "docs" };
                         }
                     }
                     assert!(seen, "{}", scene.name);
@@ -1122,6 +1132,7 @@ fn desktop_scene_matrix() {
                         let dialog = !scene.name.starts_with("settings")
                             && !scene.name.starts_with("stats")
                             && !scene.name.starts_with("remote")
+                            && (!scene.name.starts_with("skills-") || scene.name == "skills-copy")
                             && (!scene.name.starts_with("mcp-") || scene.name == "mcp-copy");
                         let mut render = || {
                             ctx.run(input.clone(), |ctx| {
