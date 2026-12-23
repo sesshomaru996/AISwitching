@@ -454,7 +454,7 @@ mod process_tests {
         let root = crate::fsutil::TestDir::new();
         let desktop = control(&root.0);
         let web = desktop.for_remote();
-        let running = fake(&web, "same", "ping -n 9 127.0.0.1 >nul").unwrap();
+        let running = fake(&web, "same", r"%SystemRoot%\System32\ping.exe -n 9 127.0.0.1 >nul").unwrap();
         let queued = fake(&web, "same", "echo remote").unwrap();
         let local = fake(&desktop, "same", "echo local").unwrap();
         desktop.stop_remote_work();
@@ -466,7 +466,7 @@ mod process_tests {
     fn queue_limit_fifo_and_cancel() {
         let root = crate::fsutil::TestDir::new();
         let c = control(&root.0);
-        let first = fake(&c, "same", "ping -n 3 127.0.0.1 >nul").unwrap();
+        let first = fake(&c, "same", r"%SystemRoot%\System32\ping.exe -n 3 127.0.0.1 >nul").unwrap();
         let queued: Vec<_> = (0..5).map(|i| fake(&c, "same", &format!("echo {i}")).unwrap()).collect();
         assert!(fake(&c, "same", "echo overflow").is_err());
         assert!(queued.iter().all(|id| c.get_run(*id).unwrap().status == RunStatus::Queued));
@@ -480,7 +480,7 @@ mod process_tests {
     fn global_limit_and_running_cancel() {
         let root = crate::fsutil::TestDir::new();
         let c = control(&root.0);
-        let ids: Vec<_> = (0..5).map(|i| fake(&c, &format!("{i}"), "ping -n 4 127.0.0.1 >nul").unwrap()).collect();
+        let ids: Vec<_> = (0..5).map(|i| fake(&c, &format!("{i}"), r"%SystemRoot%\System32\ping.exe -n 4 127.0.0.1 >nul").unwrap()).collect();
         assert_eq!(ids.iter().filter(|id| c.get_run(**id).unwrap().status == RunStatus::Running).count(), 4);
         assert_eq!(c.get_run(ids[4]).unwrap().status, RunStatus::Queued);
         assert!(c.cancel(ids[0]));
@@ -497,7 +497,7 @@ mod process_tests {
         assert_eq!(run.status, RunStatus::Completed);
         assert!(run.output.contains("hello") && run.output.contains("problem"));
         let mut state = c.state.lock().unwrap();
-        let id = c.enqueue(&mut state, Pending { id: Uuid::new_v4(), key: "timeout".into(), tool: ProviderId::Codex, instance: None, cwd: std::env::temp_dir(), invocation: Invocation::new(ProviderId::Codex, None, "fixture", &RemoteSettings::default(), &Value::Null).unwrap(), timeout: Duration::from_millis(1), is_new: false, command: Some((PathBuf::from("cmd.exe"), vec!["/d".into(), "/c".into(), "ping -n 3 127.0.0.1 >nul".into()])) }, None).unwrap();
+        let id = c.enqueue(&mut state, Pending { id: Uuid::new_v4(), key: "timeout".into(), tool: ProviderId::Codex, instance: None, cwd: std::env::temp_dir(), invocation: Invocation::new(ProviderId::Codex, None, "fixture", &RemoteSettings::default(), &Value::Null).unwrap(), timeout: Duration::from_millis(1), is_new: false, command: Some((PathBuf::from("cmd.exe"), vec!["/d".into(), "/c".into(), r"%SystemRoot%\System32\ping.exe -n 3 127.0.0.1 >nul".into()])) }, None).unwrap();
         drop(state);
         let run = wait(&c, id);
         assert_eq!(run.status, RunStatus::Failed);
