@@ -474,6 +474,8 @@ pub fn setting_row(
             ))
             .layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true)),
     );
+    // A control that does not fit moves to the next line instead of squeezing its text.
+    controls.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     control(&mut controls);
     let height = copy_height
         .max(controls.min_rect().bottom() - start.y)

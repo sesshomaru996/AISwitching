@@ -329,12 +329,15 @@ impl App {
     ) {
         let prefs = &mut settings.session_alerts;
         ui.add_enabled_ui(settings.session_notifications_enabled, |ui| {
-            ds::setting_row(ui, t("sx.notify"), None, |ui| {
-                crate::ui_theme::check(ui, &mut prefs.completed, t("sessions.complete"));
-                crate::ui_theme::check(ui, &mut prefs.stalled, t("sx.inactive"));
-                crate::ui_theme::check(ui, &mut prefs.errors, t("sx.error"));
-                crate::ui_theme::check(ui, &mut prefs.waiting, t("sx.waiting"));
-            });
+            ds::section_label(ui, t("sx.notify"));
+            for (value, key) in [
+                (&mut prefs.waiting, "sx.waiting"),
+                (&mut prefs.errors, "sx.error"),
+                (&mut prefs.stalled, "sx.inactive"),
+                (&mut prefs.completed, "sessions.complete"),
+            ] {
+                ds::toggle_row(ui, value, t(key), None);
+            }
             ui.add_space(4.0);
             crate::ui_theme::toggle_row(ui, &mut prefs.background_only, t("sx.background"), None);
             crate::ui_theme::toggle_row(ui, &mut prefs.hide_titles, t("sx.hide"), None);
