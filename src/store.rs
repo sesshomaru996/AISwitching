@@ -166,11 +166,15 @@ pub struct Vault {
 }
 
 impl Vault {
-    pub fn load(root: PathBuf) -> Result<Self> {
+    pub fn metadata(root: PathBuf) -> Result<Self> {
         let index = fsutil::read(&root.join("profiles.json"))?
             .map(|bytes| serde_json::from_slice(&bytes).context(crate::i18n::t("store.invalid")))
             .transpose()?.unwrap_or_default();
-        let mut vault = Self { root, index, read_only:false };
+        Ok(Self { root, index, read_only:false })
+    }
+
+    pub fn load(root: PathBuf) -> Result<Self> {
+        let mut vault = Self::metadata(root)?;
         // In-memory migration; the next transaction persists it with the usual backup.
         for i in 0..vault.index.profiles.len() {
             let p = &vault.index.profiles[i];

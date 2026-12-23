@@ -37,6 +37,8 @@ mod recovery;
 mod inventory;
 mod mcp;
 mod skills;
+mod mcp_server;
+mod jobs;
 mod stats;
 mod store;
 mod tray;
@@ -164,6 +166,17 @@ fn show_pairing(ui: &mut egui::Ui, pairing: &remote::auth::Pairing, remaining: u
 }
 
 fn main() -> eframe::Result<()> {
+    match env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+        Some("mcp") => { mcp_server::serve(); return Ok(()); }
+        Some("mcp-job") => {
+            if let Some(id) = env::args_os().nth(2).and_then(|s| s.to_str()?.parse().ok()) {
+                jobs::supervise(id);
+            }
+            return Ok(());
+        }
+        Some("mcp-setup") => { mcp::setup(); return Ok(()); }
+        _ => {}
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-agy-isolation")) {
         diagnose::attach_console();
         let id = env::args_os().nth(2).and_then(|s| Uuid::parse_str(s.to_str()?).ok());
@@ -188,6 +201,11 @@ fn main() -> eframe::Result<()> {
     let paths = AppPaths::from_env();
     quota::agy::isolated::cleanup(&paths.vault_root);
     let recovered = recovery::startup(&paths.vault_root);
+    std::thread::spawn(|| {
+        let paths = AppPaths::from_env();
+        mcp::refresh_bin(&paths);
+        jobs::cleanup(&paths.user_home);
+    });
     let settings = settings::load_settings(&paths.vault_root);
     if let Ok(settings) = &settings { i18n::activate(settings.language); }
     let mut initial_size = store::read_window_size(&paths.vault_root).unwrap_or(DEFAULT_WINDOW_SIZE);
@@ -1743,7 +1761,7 @@ impl App {
                         let p = ui_theme::palette(ui);
                         match zone {
                             Skills => self.desk.skills.show(ui, &self.core.lock().unwrap()),
-                            Mcp => self.desk.mcp.show(ui, &self.core.lock().unwrap()),
+                            Mcp => self.desk.mcp.show(ui, &self.core.lock().unwrap(), &mut settings.handoff),
                             General => {
                                 ui_theme::setting_row(
                                     ui,

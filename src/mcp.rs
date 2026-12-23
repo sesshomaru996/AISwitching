@@ -361,18 +361,53 @@ impl Config {
         }
     }
     fn save(&self, vault: &Vault, next: &Block, remove: bool) -> Result<Undo> {
+        self.write_config(vault, next, remove, None)
+    }
+    fn write_config(
+        &self,
+        vault: &Vault,
+        next: &Block,
+        remove: bool,
+        registration: Option<bool>,
+    ) -> Result<Undo> {
         let old = fsutil::read(&self.path).map_err(|_| BAD)?;
         let hidden = self.hidden()?;
         if !parse(old.as_deref(), self.id == Cx, hidden.as_deref())?.same(&self.block) {
             return Err(CHANGED);
         }
         let bytes = render(old.as_deref(), self.id == Cx, next)?;
-        let new = if remove && (bytes.is_empty() || bytes == b"{}") {
+        let mut new = if remove && (bytes.is_empty() || bytes == b"{}") {
             None
         } else {
             Some(bytes)
         };
         let mut tx = Transaction::default();
+        if let Some(add) = registration {
+            // Preserve missing vs empty files, BOM, empty tables and original TOML formatting.
+            // Restore only when the entire file is still the version we wrote.
+            use sha2::{Digest, Sha256};
+            let key = Sha256::digest(self.path.as_os_str().as_encoded_bytes());
+            let receipt = vault.backup_root().join(format!("ai-center-{key:x}.dpapi"));
+            let prior = fsutil::read(&receipt).map_err(|_| WRITE)?;
+            let replacement = if add && !self.entries.contains_key(SERVER) {
+                let hash = Sha256::digest(new.as_deref().ok_or(WRITE)?);
+                let mut bytes = hash.to_vec();
+                bytes.push(old.is_some() as u8);
+                bytes.extend_from_slice(old.as_deref().unwrap_or_default());
+                Some(dpapi::seal(&bytes).map_err(|_| WRITE)?)
+            } else {
+                if !add
+                    && let (Some(sealed), Some(current)) = (&prior, &old)
+                    && let Ok(data) = dpapi::open(sealed)
+                    && data.len() >= 33
+                    && data.starts_with(&Sha256::digest(current))
+                {
+                    new = (data[32] != 0).then(|| data[33..].to_vec());
+                }
+                None
+            };
+            tx.file_from(&receipt, prior, replacement);
+        }
         if let Some(path) = &self.stash
             && self.block.hidden != next.hidden
         {
@@ -604,6 +639,11 @@ impl Change {
 pub(super) struct Page {
     files: BTreeMap<ProviderId, Config>,
     older: Vec<Config>,
+    picker: Option<Receiver<Option<String>>>,
+    server_conflict: Option<ProviderId>,
+    jobs: Vec<jobs::Record>,
+    last_jobs: Option<Instant>,
+    result: Option<Uuid>,
     query: String,
     selected: String,
     pending: Option<Change>,
@@ -665,33 +705,20 @@ fn summary(v: &Value, private: bool) -> String {
 
 impl Page {
     pub(super) fn confirming(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.server_conflict.is_some()
     }
     fn refresh(&mut self, core: &AppCore) {
-        use sha2::{Digest, Sha256};
         self.pending = None;
         self.message = None;
-        let global = core.claude.global();
-        let mut claude = if let Ok(path) = global {
-            let hash = Sha256::digest(path.as_os_str().as_encoded_bytes());
-            let stash = core.vault_root.join(format!("mcp-{hash:x}.dpapi"));
-            Config::load(Cc, path, Some(stash))
-        } else {
-            Config::load(Cc, PathBuf::new(), None)
-        };
-        if claude.path.as_os_str().is_empty() {
-            claude.error = Some(BAD);
-        }
         let gemini = &core.agy.gemini;
-        self.files = [
-            (Cx, Config::load(Cx, core.codex.0.join("config.toml"), None)),
-            (Cc, claude),
-            (
-                Agy,
-                Config::load(Agy, gemini.join("config/mcp_config.json"), None),
-            ),
-        ]
-        .into();
+        self.files = [Cx, Cc, Agy]
+            .map(|id| {
+                (
+                    id,
+                    config(id, &core.vault_root, &core.codex.0, &core.claude, gemini),
+                )
+            })
+            .into();
         self.older = ["antigravity/mcp_config.json", "settings.json"]
             .map(|s| Config::load(Agy, gemini.join(s), None))
             .into();
@@ -840,11 +867,12 @@ impl Page {
             self.message = self.apply(core, &c, true).err();
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, core: &AppCore) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, core: &AppCore, handoff: &mut jobs::Settings) {
         if self.files.is_empty() {
             self.refresh(core);
         }
         let private = core.settings.privacy;
+        self.server(ui, core, handoff);
         ui.label(t("mcp.sessions"));
         ui.horizontal(|ui| {
             let width = ui.available_width() - 130.;
@@ -997,33 +1025,41 @@ impl Page {
                     for f in self.files.values() {
                         if let Some(v) = f.entries.get(name) {
                             let state = t(if f.on(name) { "mcp.on" } else { "mcp.off" });
-                            w::section(ui, ("mcp", name, f.id), f.id.display_name(), state, true, |ui| {
-                            for (label, value) in details(v, private) {
-                                w::key_value(ui, label, &value);
-                            }
-                            if !private && let Some(file) = f.path.file_name() {
-                                w::key_value(ui, t("mcp.file"), &file.to_string_lossy());
-                            }
-                            if managed(f.id, v) {
-                                ui.label(t("mcp.managed"));
-                            } else {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(t("mcp.to"));
-                                    for to in ALL_PROVIDERS {
-                                        if to != f.id
-                                            && self.files[&to].error.is_none()
-                                            && w::quiet_button(ui, to.display_name()).clicked()
-                                        {
-                                            action = Some(Change {
-                                                name: name.clone(),
-                                                from: f.id,
-                                                to,
-                                            });
-                                        }
+                            w::section(
+                                ui,
+                                ("mcp", name, f.id),
+                                f.id.display_name(),
+                                state,
+                                true,
+                                |ui| {
+                                    for (label, value) in details(v, private) {
+                                        w::key_value(ui, label, &value);
                                     }
-                                });
-                            }
-                            });
+                                    if !private && let Some(file) = f.path.file_name() {
+                                        w::key_value(ui, t("mcp.file"), &file.to_string_lossy());
+                                    }
+                                    if managed(f.id, v) {
+                                        ui.label(t("mcp.managed"));
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(t("mcp.to"));
+                                            for to in ALL_PROVIDERS {
+                                                if to != f.id
+                                                    && self.files[&to].error.is_none()
+                                                    && w::quiet_button(ui, to.display_name())
+                                                        .clicked()
+                                                {
+                                                    action = Some(Change {
+                                                        name: name.clone(),
+                                                        from: f.id,
+                                                        to,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                            );
                         }
                     }
                 }
@@ -1061,6 +1097,10 @@ impl Page {
 }
 #[cfg(test)]
 impl Page {
+    pub(super) fn seed_jobs(&mut self, server: bool) {
+        self.jobs = if server { jobs::samples() } else { Vec::new() };
+        self.last_jobs = Some(Instant::now() + Duration::from_secs(60));
+    }
     pub(super) fn seed(&mut self, core: &AppCore, copy: bool) {
         if self.files.is_empty() {
             fsutil::atomic_write(&core.codex.0.join("config.toml"),b"[mcp_servers.docs]\nurl='https://example.test'\nhttp_headers={Authorization='MCP_CANARY'}\n[mcp_servers.local]\ncommand='node'\nenabled=false\n").unwrap();
@@ -1329,5 +1369,361 @@ mod tests {
             to: Cx,
         };
         assert_eq!(p.apply(&core, &c, true), Err("mcp.same"));
+    }
+}
+
+const SERVER: &str = "ai-center";
+fn binary(home: &Path) -> PathBuf {
+    home.join(".ai-center/bin/ai-center.exe")
+}
+fn entry(home: &Path) -> Value {
+    serde_json::json!({"command":binary(home),"args":["mcp"]})
+}
+
+fn version(path: &Path) -> Option<(u32, u32)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let n = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
+        if n == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        if GetFileVersionInfoW(name.as_ptr(), 0, n, buf.as_mut_ptr().cast()) == 0
+            || VerQueryValueW(buf.as_ptr().cast(), [92, 0].as_ptr(), &mut ptr, &mut len) == 0
+            || len < std::mem::size_of::<VS_FIXEDFILEINFO>() as u32
+        {
+            return None;
+        }
+        let info = ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        Some((info.dwFileVersionMS, info.dwFileVersionLS))
+    }
+}
+fn install(home: &Path) -> anyhow::Result<()> {
+    use std::fs;
+    use std::io::Read;
+    let src = env::current_exe()?;
+    let dest = binary(home);
+    let bin = dest.parent().unwrap();
+    fs::create_dir_all(bin)?;
+    let guard = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(bin.join(".lock"))?;
+    guard.lock()?;
+    for old in fs::read_dir(bin)?.flatten() {
+        let name = old.file_name();
+        if name
+            .to_str()
+            .and_then(|n| n.strip_prefix("old-"))
+            .and_then(|s| s.strip_suffix(".exe"))
+            .is_some_and(|s| Uuid::parse_str(s).is_ok())
+        {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+    let identical = || -> std::io::Result<bool> {
+        let mut a = fs::File::open(&src)?;
+        let mut b = fs::File::open(&dest)?;
+        if a.metadata()?.len() != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut x = vec![0; 128 * 1024];
+        let mut y = vec![0; x.len()];
+        loop {
+            let n = a.read(&mut x)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+        }
+    };
+    let existing = dest.try_exists()?;
+    if existing && (src == dest || version(&dest) > version(&src) || identical()?) {
+        return Ok(());
+    }
+    let tmp = bin.join(format!("new-{}.exe", Uuid::new_v4()));
+    let old = bin.join(format!("old-{}.exe", Uuid::new_v4()));
+    fs::copy(src, &tmp)?;
+    if existing {
+        fs::rename(&dest, &old)?
+    }
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        if existing {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn config(id: ProviderId, root: &Path, codex: &Path, claude: &Claude, gemini: &Path) -> Config {
+    use sha2::{Digest, Sha256};
+    match id {
+        Cx => Config::load(id, codex.join("config.toml"), None),
+        Agy => Config::load(id, gemini.join("config/mcp_config.json"), None),
+        Cc => match claude.global() {
+            Ok(path) => {
+                let hash = Sha256::digest(path.as_os_str().as_encoded_bytes());
+                Config::load(id, path, Some(root.join(format!("mcp-{hash:x}.dpapi"))))
+            }
+            Err(_) => {
+                let mut file = Config::load(id, PathBuf::new(), None);
+                file.error = Some(BAD);
+                file
+            }
+        },
+    }
+}
+fn from_paths(id: ProviderId, p: &AppPaths) -> Config {
+    config(
+        id,
+        &p.vault_root,
+        &p.codex_home,
+        &Claude {
+            config: p.claude_config.clone(),
+            home: p.user_home.clone(),
+        },
+        &p.gemini_dir,
+    )
+}
+pub fn refresh_bin(p: &AppPaths) {
+    if ALL_PROVIDERS
+        .iter()
+        .any(|id| from_paths(*id, p).added(&p.user_home))
+    {
+        let _ = install(&p.user_home);
+    }
+}
+impl Config {
+    fn added(&self, home: &Path) -> bool {
+        self.entries.get(SERVER) == Some(&entry(home)) && self.on(SERVER)
+    }
+    fn register(
+        &self,
+        vault: &Vault,
+        home: &Path,
+        add: bool,
+        confirmed: bool,
+    ) -> Result<Option<Undo>> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let exists = self.entries.contains_key(SERVER);
+        let added = self.added(home);
+        if exists && !added && !confirmed {
+            return Err("mcp.server_conflict");
+        }
+        let mut next = self.block.clone();
+        if add {
+            install(home).map_err(|_| WRITE)?;
+            if added {
+                return Ok(None);
+            }
+            next.put(self.id, SERVER, &entry(home), true)?;
+        } else {
+            if !exists {
+                return Ok(None);
+            }
+            if let Some(item) = next.toml.as_mut() {
+                let table = item.as_table_like_mut().ok_or(BAD)?;
+                table.remove(SERVER);
+                if table.is_empty() {
+                    next.toml = None
+                }
+            } else {
+                next.json = Some(replace(next.raw(), SERVER, None)?);
+                if members(next.raw())?.is_empty() {
+                    next.json = None
+                }
+            }
+        }
+        self.write_config(vault, &next, false, Some(add)).map(Some)
+    }
+}
+pub fn setup() {
+    diagnose::attach_console();
+    let args: Vec<_> = env::args_os().skip(2).collect();
+    let result = (|| {
+        let id = match args.first().and_then(|a| a.to_str()) {
+            Some("claude") => Cc,
+            Some("agy") => Agy,
+            Some("codex") => Cx,
+            _ => return Err("mcp.usage"),
+        };
+        if args.len() > 2 || args.get(1).is_some_and(|a| a != "--remove") {
+            return Err("mcp.usage");
+        }
+        let p = AppPaths::from_env();
+        let file = from_paths(id, &p);
+        let vault = Vault::metadata(p.vault_root).map_err(|_| BAD)?;
+        file.register(&vault, &p.user_home, args.len() == 1, false)?;
+        Ok(())
+    })();
+    println!("{}", t(result.err().unwrap_or("mcp.saved")));
+    if result.is_err() {
+        std::process::exit(1)
+    }
+}
+impl Page {
+    fn register(&mut self, core: &AppCore, id: ProviderId, add: bool, confirmed: bool) {
+        let file = &self.files[&id];
+        if id == Cc && core.claude.global().ok().as_ref() != Some(&file.path) {
+            self.message = Some(CHANGED);
+            return;
+        }
+        match file.register(&core.vault, &core.claude.home, add, confirmed) {
+            Ok(undo) => {
+                self.undo = undo;
+                self.refresh(core)
+            }
+            Err("mcp.server_conflict") => self.server_conflict = Some(id),
+            Err(e) => self.message = Some(e),
+        }
+    }
+    fn server(&mut self, ui: &mut egui::Ui, core: &AppCore, s: &mut jobs::Settings) {
+        let home = &core.claude.home;
+        let private = core.settings.privacy;
+        w::section_label(ui, t("mcp.host_title"));
+        ui.label(t("mcp.added"));
+        for id in [Cc, Cx, Agy] {
+            let before = self.files[&id].added(home);
+            let mut added = before;
+            w::toggle_row(ui, &mut added, id.display_name(), None);
+            if before != added {
+                self.register(core, id, added, false)
+            }
+        }
+        if let Some(id) = self.server_conflict {
+            let (mut ok, mut cancel) = (false, false);
+            let response = w::dialog(
+                ui.ctx(),
+                "register".into(),
+                t("mcp.confirm"),
+                |ui| {
+                    ui.label(id.display_name());
+                    ui.label(t("mcp.server_conflict"));
+                },
+                |ui| {
+                    ok = w::enabled_primary(ui, true, t("mcp.confirm")).clicked();
+                    cancel = w::quiet_button(ui, t("ui.cancel")).clicked();
+                },
+            );
+            if ok || cancel || response.cancelled {
+                self.server_conflict = None
+            }
+            if ok {
+                self.register(core, id, true, true)
+            }
+        }
+        w::toggle_row(ui, &mut s.enabled, t("mcp.handoff"), Some(t("mcp.warning")));
+        ui_theme::setting_row(ui, t("mcp.limit"), None, |ui| {
+            // The control area lays out from the right.
+            for n in (1..=4).rev() {
+                w::segment(ui, &mut s.limit, n, &n.to_string());
+            }
+        });
+        ui_theme::setting_row(ui, t("mcp.folders"), None, |ui| {
+            if w::quiet_button(ui, t("desktop.browse")).clicked() && self.picker.is_none() {
+                self.picker = Some(session_ui::pick_folder(ui.ctx().clone()));
+            }
+        });
+        if let Some(rx) = &self.picker
+            && let Ok(picked) = rx.try_recv()
+        {
+            self.picker = None;
+            if let Some(path) = picked {
+                match jobs::folder(&AppPaths::from_env(), Path::new(&path)) {
+                    Ok(p) => {
+                        let value = p.to_string_lossy().to_string();
+                        if !s.folders.contains(&value) {
+                            s.folders.push(value)
+                        }
+                    }
+                    Err(_) => self.message = Some("mcp.invalid_folder"),
+                }
+            }
+        }
+        s.folders.retain(|p| {
+            ui.push_id(p, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if private {
+                        "•••"
+                    } else {
+                        p.trim_start_matches(r"\\?\")
+                    });
+                    !w::quiet_button(ui, t("mcp.remove")).clicked()
+                })
+                .inner
+            })
+            .inner
+        });
+        w::section_label(ui, t("mcp.jobs"));
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        if self
+            .last_jobs
+            .is_none_or(|time| time.elapsed() >= Duration::from_secs(1))
+        {
+            self.jobs = jobs::recent(home);
+            self.last_jobs = Some(Instant::now());
+        }
+        if self.jobs.is_empty() {
+            ui.label(t("mcp.no_jobs"));
+        }
+        for job in &self.jobs {
+            ui.push_id(job.id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (tone, state) = match job.state.as_str() {
+                        "queued" => (w::Tone::Neutral, "mcp.state.queued"),
+                        "running" => (w::Tone::Info, "mcp.state.running"),
+                        "done" => (w::Tone::Success, "mcp.state.done"),
+                        "failed" => (w::Tone::Danger, "mcp.state.failed"),
+                        "stopped" => (w::Tone::Neutral, "mcp.state.stopped"),
+                        "timed_out" => (w::Tone::Warning, "mcp.state.timed_out"),
+                        "stalled" => (w::Tone::Warning, "mcp.state.stalled"),
+                        "no_quota" => (w::Tone::Warning, "mcp.state.no_quota"),
+                        "login_needed" => (w::Tone::Warning, "mcp.state.login_needed"),
+                        _ => (w::Tone::Danger, "mcp.state.lost"),
+                    };
+                    w::status_pill(ui, tone, t(state));
+                    let mut parts = vec![job.agent.display_name().to_owned()];
+                    if !private {
+                        parts.extend((!job.label.is_empty()).then(|| job.label.clone()));
+                        parts.extend(job.folder.file_name().map(|n| n.to_string_lossy().into()));
+                    }
+                    let secs = job.elapsed();
+                    parts.push(if secs < 60 {
+                        format!("{secs}s")
+                    } else {
+                        format!("{}m {}s", crate::numbers::integer(secs / 60), secs % 60)
+                    });
+                    ui.label(parts.join(" · "));
+                    if job.active() {
+                        if w::quiet_button(ui, t("desktop.stop")).clicked()
+                            && jobs::stop(home, job.id).is_err()
+                        {
+                            self.message = Some(WRITE)
+                        }
+                    } else if !private && w::quiet_button(ui, t("mcp.result")).clicked() {
+                        self.result = if self.result == Some(job.id) {
+                            None
+                        } else {
+                            Some(job.id)
+                        }
+                    }
+                });
+                if !private && self.result == Some(job.id) {
+                    ui.label(logs::mask_secrets(job.result()));
+                }
+            });
+        }
+        ui.separator();
     }
 }

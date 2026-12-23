@@ -35,7 +35,7 @@ pub(super) fn system_cmd() -> PathBuf {
         .join("System32").join("cmd.exe")
 }
 
-pub(super) fn shell_cwd(cwd: &Path) -> Result<PathBuf, &'static str> {
+pub(crate) fn shell_cwd(cwd: &Path) -> Result<PathBuf, &'static str> {
     // cmd.exe mistakes even a local \\?\ drive path for UNC and silently uses %WINDIR%.
     match cwd.components().next() {
         Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) => {

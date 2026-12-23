@@ -101,7 +101,7 @@ impl Job {
     pub(crate) fn kill(&self) { unsafe { TerminateJobObject(self.0.as_raw_handle(), 1); } }
 }
 
-pub(super) fn resolve_cli(tool: ProviderId) -> Option<PathBuf> {
+pub(crate) fn resolve_cli(tool: ProviderId) -> Option<PathBuf> {
     let search = crate::login::CliSearchEnv::from_system();
     match tool {
         ProviderId::Codex => crate::login::find_codex_cli(&search),
@@ -110,11 +110,11 @@ pub(super) fn resolve_cli(tool: ProviderId) -> Option<PathBuf> {
     }
 }
 
-pub(super) fn is_shim(exe: &Path) -> bool {
+pub(crate) fn is_shim(exe: &Path) -> bool {
     exe.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("cmd") || x.eq_ignore_ascii_case("bat"))
 }
 
-pub(super) fn safe_shim(exe: &Path) -> bool {
+pub(crate) fn safe_shim(exe: &Path) -> bool {
     exe.is_absolute() && !exe.to_string_lossy().contains(['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n'])
 }
 

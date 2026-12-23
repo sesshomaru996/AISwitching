@@ -8,6 +8,17 @@ mod list;
 mod markdown;
 mod timeline;
 
+pub(super) fn pick_folder(ctx: egui::Context) -> Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let output = std::process::Command::new("powershell.exe").creation_flags(0x08000000)
+            .args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }"]).output();
+        let _ = tx.send(output.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).filter(|s| !s.is_empty()));
+        ctx.request_repaint();
+    });
+    rx
+}
+
 type Key = (ProviderId, String);
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1440,13 +1451,7 @@ impl App {
                 ui.add(ds::input(ui, &mut ws.new_dir).hint_text(t("desktop.folder")));
                 ui.horizontal(|ui| {
                 if ui.add_enabled(ws.folder_rx.is_none(), crate::ui_theme::button_widget(t("desktop.browse"))).clicked() {
-                    let (tx, rx) = std::sync::mpsc::channel(); ws.folder_rx = Some(rx);
-                    let ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        let output = std::process::Command::new("powershell.exe").creation_flags(0x08000000)
-                            .args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }"]).output();
-                        let _ = tx.send(output.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).filter(|s| !s.is_empty())); ctx.request_repaint();
-                    });
+                    ws.folder_rx = Some(pick_folder(ctx.clone()));
                 }
             });
                 ui.add(

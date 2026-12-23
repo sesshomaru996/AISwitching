@@ -30,6 +30,7 @@ pub enum ClaudeRefreshMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub handoff: crate::jobs::Settings,
     pub remote: RemoteSettings,
     pub privacy: bool,
     pub tray_alert_icon: bool,
@@ -125,6 +126,7 @@ fn legacy_policy() -> crate::process::Policy {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            handoff: Default::default(),
             remote: RemoteSettings::default(),
             privacy: false,
             tray_alert_icon: false,
@@ -166,6 +168,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn sanitize(&mut self) {
+        self.handoff.limit = self.handoff.limit.clamp(1, 4);
         if !ALLOWED_INTERVALS.contains(&self.quota_interval_minutes) {
             self.quota_interval_minutes = 15;
         }
@@ -179,7 +182,7 @@ pub fn settings_path(vault_root: &Path) -> PathBuf {
     vault_root.join("settings.json")
 }
 
-pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
+pub fn read_settings(vault_root: &Path) -> Result<AppSettings> {
     let mut settings = fsutil::read(&settings_path(vault_root))?
         .map(|bytes| {
             serde_json::from_slice::<AppSettings>(&bytes).context(crate::i18n::t("settings.invalid"))
@@ -187,6 +190,11 @@ pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
         .transpose()?
         .unwrap_or_default();
     settings.sanitize();
+    Ok(settings)
+}
+
+pub fn load_settings(vault_root: &Path) -> Result<AppSettings> {
+    let mut settings = read_settings(vault_root)?;
     if !settings.switch_policy_migrated {
         settings.switch_policy_migrated = true;
         if settings.switch_policy == crate::process::Policy::Ask {

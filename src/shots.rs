@@ -104,6 +104,8 @@ fn scenes() -> Vec<Scene> {
         ("skills-light", false, |_| {}),
         ("skills-820", true, |_| {}),
         ("skills-copy", true, |_| {}),
+        ("mcp-server-dark", true, |_| {}),
+        ("mcp-server-820", true, |_| {}),
         ("mcp-dark", true, |_| {}),
         ("mcp-light", false, |_| {}),
         ("mcp-820", true, |_| {}),
@@ -363,7 +365,12 @@ fn prepare(app: &mut App, scene: &Scene) {
     if scene.name.starts_with("mcp-") {
         app.page = ActivePage::Settings;
         app.desk.settings_zone = cockpit::SettingsZone::Mcp;
-        app.desk.mcp.seed(&app.core.lock().unwrap(), scene.name == "mcp-copy");
+        let server=scene.name.starts_with("mcp-server");
+        let mut core=app.core.lock().unwrap();
+        core.settings.handoff.enabled=server;
+        core.settings.handoff.folders=if server{vec![r"C:\Projects\Atlas".into()]}else{vec![]};
+        app.desk.mcp.seed(&core, scene.name == "mcp-copy");
+        app.desk.mcp.seed_jobs(server);
     }
     if scene.name.starts_with("skills-") {
         app.page = ActivePage::Settings;
@@ -1000,10 +1007,10 @@ fn quota_panel_scenes() {
                             let label = text.galley.text();
                             assert!(!label.contains("MCP_CANARY"));
                             let r = text.galley.rect.translate(text.pos.to_vec2());
-                            if label == "docs" || label == warning || label == t("mcp.add") {
+                            if label == "docs" || [t("mcp.secret"),t("mcp.add"),t("mcp.added"),t("mcp.handoff"),t("mcp.result"),t("mcp.limit"),warning].contains(&label) {
                                 assert!(r.right() <= scene.size[0]+1., "{} {label} {r:?}",scene.name);
                             }
-                            seen |= label == if scene.name.ends_with("-copy") { warning } else { "docs" };
+                            seen |= label == if scene.name.starts_with("mcp-server") { t("mcp.result") } else if scene.name.ends_with("-copy") { warning } else { "docs" };
                         }
                     }
                     assert!(seen, "{}", scene.name);

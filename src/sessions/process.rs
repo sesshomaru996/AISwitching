@@ -173,7 +173,16 @@ fn ancestors(mut pid: u32, parents: &HashMap<u32,u32>, time: impl Fn(u32) -> Opt
     protected
 }
 
+pub(crate) fn ancestor_ids() -> anyhow::Result<std::collections::HashSet<u32>> {
+    process_list(false).map(|(_, ids)| ids)
+}
+
 pub fn scan() -> anyhow::Result<ProcessSnapshot> {
+    let (list, protected) = process_list(true)?;
+    Ok(build_snapshot(list, &protected))
+}
+
+fn process_list(details: bool) -> anyhow::Result<(Vec<RawCandidate>, std::collections::HashSet<u32>)> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error().into());
@@ -194,7 +203,7 @@ pub fn scan() -> anyhow::Result<ProcessSnapshot> {
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             let pid = entry.th32ProcessID;
             parents.insert(pid, entry.th32ParentProcessID);
-            if matches!(name.to_ascii_lowercase().as_str(), "codex.exe" | "claude.exe" | "agy.exe" | "node.exe") {
+            if details && matches!(name.to_ascii_lowercase().as_str(), "codex.exe" | "claude.exe" | "agy.exe" | "node.exe") {
                 let mut item = RawCandidate { pid, name, ..Default::default() };
                 let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
                 if !handle.is_null() {
@@ -214,7 +223,7 @@ pub fn scan() -> anyhow::Result<ProcessSnapshot> {
     unsafe { CloseHandle(snapshot) };
     if error.raw_os_error() != Some(18) { return Err(error.into()); }
     let protected = ancestors(std::process::id(), &parents, query_process_creation_time);
-    Ok(build_snapshot(list, &protected))
+    Ok((list, protected))
 }
 
 fn query_process_creation_time(pid: u32) -> Option<u64> {
@@ -281,7 +290,7 @@ fn command_line(handle: HANDLE) -> Option<String> {
     None
 }
 
-pub(super) fn hidden_output(command: &mut Command) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn hidden_output(command: &mut Command) -> anyhow::Result<Vec<u8>> {
     let Ok(mut child) = command
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
