@@ -4,6 +4,11 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Browse now opens the Windows folder picker in front of AI Center, and says so if it cannot open.
+- Skills page no longer flashes when switching. One switch now covers every copy in a tool, a new "All three" column covers all tools, and quick clicks are queued.
+- MCP page no longer freezes or flashes: files are read and written in the background, with loading indicators, queued clicks and an "All three" switch.
+- Queued switches on both pages keep running after leaving the page; Undo is hidden while a newer change runs.
+
 - Group large numbers with commas on desktop, Remote and Markdown reports; show exact totals in Statistics and compact chart tooltips.
 - Manage skills across Codex, Claude Code and Antigravity in Settings or Ctrl+K. Compare files before copying, with backups and 60-second undo.
 - AI Center now serves cached quotas over local MCP and supports opt-in, supervised Codex and Antigravity jobs in allowed Git folders.

@@ -1010,6 +1010,12 @@ fn quota_panel_scenes() {
                             if label == "docs" || [t("mcp.secret"),t("mcp.add"),t("mcp.added"),t("mcp.handoff"),t("mcp.result"),t("mcp.limit"),warning].contains(&label) {
                                 assert!(r.right() <= scene.size[0]+1., "{} {label} {r:?}",scene.name);
                             }
+                            if scene.name == "skills-820" || scene.name == "mcp-820" {
+                                let names = ALL_PROVIDERS.map(|p| p.display_name());
+                                if names.contains(&label) || [t("mcp.add"), t("mcp.all")].contains(&label) {
+                                    assert!(!text.galley.elided && text.galley.rows.len() == 1 && r.right() <= scene.size[0], "{label} {r:?}");
+                                }
+                            }
                             seen |= label == if scene.name.starts_with("mcp-server") { t("mcp.result") } else if scene.name.ends_with("-copy") { warning } else { "docs" };
                         }
                     }

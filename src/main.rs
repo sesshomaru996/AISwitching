@@ -1231,6 +1231,11 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.desk.skills.queued() || self.desk.mcp.queued() {
+            let core = self.core.lock().unwrap();
+            self.desk.skills.advance(ctx, &core);
+            self.desk.mcp.advance(ctx, &core);
+        }
         if !cfg!(test) {
             for check in self.endpoint_checks.values_mut() { check.poll(); }
             self.stats.poll(&self.core);
@@ -1761,7 +1766,7 @@ impl App {
                         let p = ui_theme::palette(ui);
                         match zone {
                             Skills => self.desk.skills.show(ui, &self.core.lock().unwrap()),
-                            Mcp => self.desk.mcp.show(ui, &self.core.lock().unwrap(), &mut settings.handoff),
+                            Mcp => self.desk.mcp.show(ui, &self.core.lock().unwrap(), &mut settings.handoff, self.main_hwnd.load(Ordering::SeqCst)),
                             General => {
                                 ui_theme::setting_row(
                                     ui,

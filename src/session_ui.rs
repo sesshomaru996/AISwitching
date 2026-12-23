@@ -1,22 +1,127 @@
 use super::*;
 use crate::sessions::{SessionCounts, SessionTab};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, os::windows::process::CommandExt};
+use std::{collections::BTreeMap, ffi::c_void, os::windows::process::CommandExt};
 
 use ui_theme as ds;
 mod list;
 mod markdown;
 mod timeline;
 
-pub(super) fn pick_folder(ctx: egui::Context) -> Receiver<Option<String>> {
+/// `Ok(None)` is a cancelled dialog, `Err` one that could not open.
+pub(super) type Picked = Result<Option<String>, ()>;
+
+pub(super) fn pick_folder(ctx: egui::Context, owner: isize) -> Receiver<Picked> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let output = std::process::Command::new("powershell.exe").creation_flags(0x08000000)
-            .args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }"]).output();
-        let _ = tx.send(output.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).filter(|s| !s.is_empty()));
+        let _ = tx.send(folder_dialog(owner));
         ctx.request_repaint();
     });
     rx
+}
+
+/// The answer once the picker has one; `picker` is cleared with it.
+pub(super) fn picked(picker: &mut Option<Receiver<Picked>>) -> Option<Picked> {
+    let answer = match picker.as_ref()?.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => return None,
+        answer => answer.unwrap_or(Err(())),
+    };
+    *picker = None;
+    Some(answer)
+}
+
+/// Address of method `index` in a COM object's vtable; windows-sys has no COM interfaces.
+///
+/// # Safety
+/// `object` must be a live COM object whose interface has more than `index` methods.
+unsafe fn method(object: *mut c_void, index: usize) -> *const c_void {
+    unsafe { *(*(object as *const *const *const c_void)).add(index) }
+}
+
+/// The Windows folder picker, owned by the main window so it opens in front of it.
+fn folder_dialog(owner: isize) -> Picked {
+    use std::mem::transmute;
+    use windows_sys::{Win32::System::Com::*, core::GUID};
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type Show = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+    type SetOptions = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type GetOptions = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type GetResult = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetName = unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32;
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
+    const IID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
+    // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+    const OPTIONS: u32 = 0x20 | 0x40 | 0x8;
+    const CANCELLED: i32 = 0x800704C7_u32 as i32;
+    const FILE_SYSTEM_PATH: i32 = 0x80058000_u32 as i32;
+    unsafe fn release(object: *mut c_void) {
+        unsafe { transmute::<*const c_void, Release>(method(object, 2))(object) };
+    }
+    unsafe fn path_of(dialog: *mut c_void) -> Picked {
+        unsafe {
+            let mut item = std::ptr::null_mut();
+            if transmute::<*const c_void, GetResult>(method(dialog, 20))(dialog, &mut item) < 0 {
+                return Err(());
+            }
+            let mut name: *mut u16 = std::ptr::null_mut();
+            let result = transmute::<*const c_void, GetName>(method(item, 5))(
+                item,
+                FILE_SYSTEM_PATH,
+                &mut name,
+            );
+            release(item);
+            if result < 0 {
+                return Err(());
+            }
+            let length = (0..).take_while(|&i| *name.add(i) != 0).count();
+            let path = String::from_utf16(std::slice::from_raw_parts(name, length));
+            CoTaskMemFree(name.cast());
+            path.map(Some).map_err(|_| ())
+        }
+    }
+    unsafe {
+        if CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return Err(());
+        }
+        let mut dialog = std::ptr::null_mut();
+        let created = CoCreateInstance(
+            &CLSID_FILE_OPEN_DIALOG,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_FILE_OPEN_DIALOG,
+            &mut dialog,
+        );
+        let mut answer = Err(());
+        if created >= 0 {
+            let mut options = 0;
+            if transmute::<*const c_void, GetOptions>(method(dialog, 10))(dialog, &mut options) >= 0
+                && transmute::<*const c_void, SetOptions>(method(dialog, 9))(
+                    dialog,
+                    options | OPTIONS,
+                ) >= 0
+            {
+                answer = match transmute::<*const c_void, Show>(method(dialog, 3))(
+                    dialog,
+                    owner as *mut c_void,
+                ) {
+                    CANCELLED => Ok(None),
+                    shown if shown < 0 => Err(()),
+                    _ => path_of(dialog),
+                };
+            }
+            release(dialog);
+        }
+        CoUninitialize();
+        answer
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "opens the real Windows folder picker"]
+fn real_folder_dialog() {
+    let picked = folder_dialog(0);
+    assert!(picked.is_ok(), "{picked:?}");
 }
 
 type Key = (ProviderId, String);
@@ -131,7 +236,7 @@ pub(super) struct Workspace {
     new_tool: Option<ProviderId>,
     new_dir: String,
     new_prompt: String,
-    folder_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    folder_rx: Option<Receiver<Picked>>,
 }
 
 fn is_key(s: &SessionSummary, key: &Key) -> bool {
@@ -1398,14 +1503,12 @@ impl App {
     }
 
     fn new_session_dialog(&mut self, ctx: &egui::Context, all: &[SessionSummary]) {
+        let owner = self.main_hwnd.load(Ordering::SeqCst);
         let ws = &mut self.session_workspace;
-        if let Some(rx) = &ws.folder_rx {
-            if let Ok(path) = rx.try_recv() {
-                if let Some(path) = path {
-                    ws.new_dir = path;
-                }
-                ws.folder_rx = None;
-            }
+        match picked(&mut ws.folder_rx) {
+            Some(Ok(Some(path))) => ws.new_dir = path,
+            Some(Err(())) => ws.run_error = Some(t("desktop.folder_error").into()),
+            _ => (),
         }
         if !ws.new_open {
             return;
@@ -1451,7 +1554,7 @@ impl App {
                 ui.add(ds::input(ui, &mut ws.new_dir).hint_text(t("desktop.folder")));
                 ui.horizontal(|ui| {
                 if ui.add_enabled(ws.folder_rx.is_none(), crate::ui_theme::button_widget(t("desktop.browse"))).clicked() {
-                    ws.folder_rx = Some(pick_folder(ctx.clone()));
+                    ws.folder_rx = Some(pick_folder(ctx.clone(), owner));
                 }
             });
                 ui.add(

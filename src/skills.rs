@@ -4,7 +4,7 @@ use mcp::{BAD, CHANGED, Result, WRITE};
 use providers::ProviderId::{Agy, Claude as Cc, Codex as Cx};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{Read, Write},
     os::windows::{
@@ -661,6 +661,8 @@ struct Skill {
     id: ProviderId,
     source: Source,
     dir: PathBuf,
+    // The folder while switched on: it names a copy even after Antigravity moves it.
+    home: PathBuf,
     name: String,
     tree: Result<Tree>,
     on: Option<bool>,
@@ -674,7 +676,21 @@ impl Skill {
         !self.source.readonly() && self.on.is_some() && (!self.linked || self.id != Agy)
     }
 }
-#[derive(Default)]
+fn user_on(
+    native: &BTreeMap<ProviderId, Native>,
+    id: ProviderId,
+    dir: &Path,
+    folder: &str,
+) -> Option<bool> {
+    let cfg = native.get(&id)?;
+    let key = if id == Cx {
+        path_key(&dir.join("SKILL.md").to_string_lossy())
+    } else {
+        folder.to_owned()
+    };
+    cfg.states.get(&key).copied().unwrap_or(Some(true))
+}
+#[derive(Default, Clone)]
 struct Scan {
     rows: BTreeMap<String, Vec<Skill>>,
     native: BTreeMap<ProviderId, Native>,
@@ -742,7 +758,6 @@ impl Scan {
         });
         let mut trees = trees.into_inner().unwrap();
         for (id, source, dir, folder, linked) in found {
-                let doc = dir.join("SKILL.md");
                 let folder = folder.as_str();
                 let tree = trees.remove(&dir).unwrap_or(Err(BUSY));
                 let name = tree
@@ -754,20 +769,18 @@ impl Scan {
                     .to_owned();
                 let on = match source {
                     Source::Agy(_, off) => Some(!off),
-                    Source::User => data.native.get(&id).and_then(|cfg| {
-                        let key = if id == Cx {
-                            path_key(&doc.to_string_lossy())
-                        } else {
-                            folder.to_owned()
-                        };
-                        cfg.states.get(&key).copied().unwrap_or(Some(true))
-                    }),
+                    Source::User => user_on(&data.native, id, &dir, folder),
                     _ => None,
+                };
+                let home = match source {
+                    Source::Agy(s, _) => agy_dir(p, s, false).join(folder),
+                    _ => dir.clone(),
                 };
                 data.rows.entry(name.clone()).or_default().push(Skill {
                     id,
                     source,
                     dir,
+                    home,
                     name,
                     tree,
                     on,
@@ -775,6 +788,83 @@ impl Scan {
                 });
         }
         data
+    }
+    fn reload(&mut self, p: &AppPaths, id: ProviderId) -> Result<()> {
+        self.native.insert(id, Native::load(p, id)?);
+        for s in self.rows.values_mut().flatten() {
+            if s.id == id && s.source == Source::User {
+                s.on = user_on(&self.native, id, &s.dir, s.dir.file_name().unwrap().to_str().unwrap());
+            }
+        }
+        Ok(())
+    }
+    fn moved(&mut self, p: &AppPaths, source: &'static str, folder: &str, off: bool) {
+        if let Some(s) = self.rows.values_mut().flatten().find(|s| {
+            s.source == Source::Agy(source, !off) && s.folder() == folder
+        }) {
+            s.dir = agy_dir(p, source, off).join(folder);
+            s.source = Source::Agy(source, off);
+            s.on = Some(!off);
+        }
+    }
+    /// Catches up with an undone switch without hashing again; false needs a full scan.
+    fn undone(&mut self, p: &AppPaths, r: &Revert) -> bool {
+        match r {
+            Revert::Native(edits) => {
+                let id = [Cx, Cc].into_iter().find(|id| {
+                    self.native
+                        .get(id)
+                        .is_some_and(|n| edits.first().is_some_and(|e| e.path == n.path))
+                });
+                id.is_some_and(|id| self.reload(p, id).is_ok())
+            }
+            Revert::Agy(source, folder, off) => {
+                self.moved(p, source, folder, !off);
+                true
+            }
+            Revert::Many(list) => list.iter().rev().all(|r| self.undone(p, r)),
+            Revert::Copy { .. } => false,
+        }
+    }
+    /// Switches every matching copy, or none of them.
+    fn set(&mut self, p: &AppPaths, set: &Set) -> Result<Option<Revert>> {
+        for &id in &set.ids {
+            if self.native.contains_key(&id) {
+                self.reload(p, id)?;
+            }
+        }
+        let mut done = vec![];
+        loop {
+            // A switched copy no longer matches, so this ends.
+            let Some(skill) = self.rows.get(&set.name).and_then(|row| {
+                row.iter()
+                    .find(|s| set.covers(s) && s.switchable() && s.on != Some(set.on))
+            }) else {
+                break;
+            };
+            let id = skill.id;
+            let step = toggle(p, self, skill).and_then(|r| {
+                match &r {
+                    Revert::Agy(source, folder, off) => self.moved(p, source, folder, *off),
+                    _ => self.reload(p, id)?,
+                }
+                Ok(r)
+            });
+            match step {
+                Ok(r) => done.push(r),
+                Err(e) => {
+                    for r in done.iter().rev() {
+                        let _ = r.run(p);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(if done.len() > 1 {
+            Some(Revert::Many(done))
+        } else {
+            done.pop()
+        })
     }
 }
 
@@ -924,6 +1014,7 @@ fn swap(p: &AppPaths, dest: &Path, next: Option<&Path>, exists: bool) -> Result<
     Ok(backup)
 }
 enum Revert {
+    Many(Vec<Revert>),
     Native(Vec<Edit>),
     Agy(&'static str, String, bool),
     Copy {
@@ -934,23 +1025,42 @@ enum Revert {
     },
 }
 impl Revert {
-    fn run(self, p: &AppPaths) -> Result<()> {
+    fn run(&self, p: &AppPaths) -> Result<()> {
         match self {
-            Self::Native(edits) => commit(p, &edits, true),
-            Self::Agy(s, n, off) => agy_move(p, s, &n, off),
+            Self::Many(list) => {
+                for (i, r) in list.iter().enumerate().rev() {
+                    if let Err(e) = r.run(p) {
+                        for undone in &list[i + 1..] {
+                            let _ = undone.redo(p);
+                        }
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            }
+            Self::Native(edits) => commit(p, edits, true),
+            Self::Agy(s, n, off) => agy_move(p, s, n, *off),
             Self::Copy {
                 dest,
                 backup,
                 old,
                 new,
             } => {
-                if destination(&dest)? != Some(new)
-                    || backup.as_ref().map(|b| inspect(b, None)).transpose()? != old
+                if destination(dest)?.as_ref() != Some(new)
+                    || backup.as_ref().map(|b| inspect(b, None)).transpose()? != *old
                 {
                     return Err(CHANGED);
                 }
-                swap(p, &dest, backup.as_deref(), true).map(|_| ())
+                swap(p, dest, backup.as_deref(), true).map(|_| ())
             }
+        }
+    }
+    // Only switches are ever grouped.
+    fn redo(&self, p: &AppPaths) -> Result<()> {
+        match self {
+            Self::Native(edits) => commit(p, edits, false),
+            Self::Agy(s, n, off) => agy_move(p, s, n, !off),
+            _ => Err(CHANGED),
         }
     }
 }
@@ -967,7 +1077,7 @@ fn toggle(p: &AppPaths, data: &Scan, s: &Skill) -> Result<Revert> {
         Ok(Revert::Native(edits))
     }
 }
-fn paths(core: &AppCore) -> AppPaths {
+pub(super) fn paths(core: &AppCore) -> AppPaths {
     AppPaths {
         codex_home: core.codex.0.clone(),
         claude_config: core.claude.config.clone(),
@@ -976,9 +1086,22 @@ fn paths(core: &AppCore) -> AppPaths {
         vault_root: core.vault_root.clone(),
     }
 }
+#[derive(Clone)]
+struct Set {
+    name: String,
+    ids: Vec<ProviderId>,
+    // One copy, by its `home`; otherwise every copy of these tools.
+    dir: Option<PathBuf>,
+    on: bool,
+}
+impl Set {
+    fn covers(&self, s: &Skill) -> bool {
+        self.ids.contains(&s.id) && self.dir.as_ref().is_none_or(|d| *d == s.home)
+    }
+}
 enum Action {
     Refresh,
-    Toggle(Skill),
+    Set(Set),
     Preview(Skill, ProviderId),
     Apply(Plan),
     Undo(Instant, Revert),
@@ -1018,30 +1141,50 @@ impl PageResult {
                 }
                 return out;
             }
-            Action::Toggle(s) => toggle(p, data, &s).map(Some),
+            Action::Set(set) => {
+                let mut next = data.clone();
+                next.set(p, &set).map(|undo| {
+                    out.data = Some(Arc::new(next));
+                    undo
+                })
+            }
             Action::Apply(plan) => plan.apply(p).map(Some),
             Action::Undo(start, r) => {
                 if start.elapsed() >= switching::UNDO_WINDOW {
                     Err(CHANGED)
                 } else {
-                    r.run(p).map(|_| None)
+                    r.run(p).map(|_| {
+                        let mut next = data.clone();
+                        if next.undone(p, &r) {
+                            out.data = Some(Arc::new(next));
+                        }
+                        None
+                    })
                 }
             }
         };
         match result {
-            Ok(Some(r)) => out.undo = Some((Instant::now(), r)),
+            Ok(r) => out.undo = r.map(|r| (Instant::now(), r)),
             Err(e) => out.message = Some(e),
-            _ => (),
         }
-        out.data = Some(Arc::new(Scan::read(p)));
+        // Copies, their undo and any failure are read from disk again.
+        out.data.get_or_insert_with(|| Arc::new(Scan::read(p)));
         out
     }
+}
+struct Job {
+    rx: Receiver<PageResult>,
+    since: Instant,
+    set: Option<Set>,
+    // Refresh and copies show their progress next to the refresh button.
+    slow: bool,
 }
 #[derive(Default)]
 pub(super) struct Page {
     data: Arc<Scan>,
     loaded: bool,
-    rx: Option<Receiver<PageResult>>,
+    job: Option<Job>,
+    queue: VecDeque<Action>,
     query: String,
     filter: Option<bool>,
     selected: String,
@@ -1064,7 +1207,14 @@ fn display(s: &str, private: bool) -> String {
         logs::mask_secrets(s)
     }
 }
-fn details(ui: &mut egui::Ui, s: &Skill, several: bool, private: bool, action: &mut Option<Action>) {
+fn details(
+    ui: &mut egui::Ui,
+    s: &Skill,
+    several: bool,
+    private: bool,
+    pending: (bool, Option<Instant>),
+    action: &mut Option<Action>,
+) {
     let state = if s.source == Source::Other {
         "skills.other"
     } else if s.source.readonly() {
@@ -1084,16 +1234,20 @@ fn details(ui: &mut egui::Ui, s: &Skill, several: bool, private: bool, action: &
         true,
         |ui| {
             // The table already has the switch when there is one source.
-            if several
-                && s.switchable()
-                && w::switch(
-                    ui,
-                    &mut s.on.unwrap(),
-                    &format!("{} · {}", display(&s.name, private), s.id.display_name()),
-                )
-                .changed()
-            {
-                *action = Some(Action::Toggle(s.clone()))
+            if several && s.switchable() {
+                let (mut on, since) = pending;
+                ui.horizontal(|ui| {
+                    let label = format!("{} · {}", display(&s.name, private), s.id.display_name());
+                    if w::switch(ui, &mut on, &label).changed() {
+                        *action = Some(Action::Set(Set {
+                            name: s.name.clone(),
+                            ids: vec![s.id],
+                            dir: Some(s.home.clone()),
+                            on,
+                        }))
+                    }
+                    w::busy(ui, since)
+                });
             }
             if !private {
                 w::key_value(
@@ -1141,6 +1295,14 @@ fn details(ui: &mut egui::Ui, s: &Skill, several: bool, private: bool, action: &
 impl Page {
     pub(super) fn confirming(&self) -> bool {
         self.pending.is_some()
+    }
+    /// Clicks waiting for the running job; they must move on while another page is shown.
+    pub(super) fn queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+    pub(super) fn advance(&mut self, ctx: &egui::Context, core: &AppCore) {
+        self.receive();
+        self.start(ctx, core);
     }
     fn dialog(&mut self, ctx: &egui::Context, private: bool) -> Option<Action> {
         let plan = self.pending.as_ref()?;
@@ -1191,29 +1353,114 @@ impl Page {
             None
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, core: &AppCore) {
-        if let Some(rx) = &self.rx {
-            match rx.try_recv() {
-                Ok(result) => {
-                    if let Some(data) = result.data {
-                        self.data = data
-                    }
-                    self.message = result.message;
-                    self.pending = result.pending;
-                    if result.undo.is_some() {
-                        self.undo = result.undo
-                    }
+    // A later click must not wipe what another job reports, so only set values apply.
+    fn receive(&mut self) {
+        let Some(job) = &self.job else { return };
+        match job.rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok(result) => {
+                if let Some(data) = result.data {
+                    self.data = data;
+                    self.loaded = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.label(t("ui.loading"));
-                    return;
-                }
-                Err(_) => self.message = Some(WRITE),
+                self.message = result.message.or(self.message);
+                self.pending = result.pending.or(self.pending.take());
+                self.undo = result.undo.or(self.undo.take());
             }
-            self.rx = None;
+            Err(_) => {
+                self.message = Some(WRITE);
+                self.loaded = true;
+            }
         }
+        self.job = None;
+    }
+    fn start(&mut self, ctx: &egui::Context, core: &AppCore) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(a) = self.queue.pop_front() else {
+            return;
+        };
+        let set = match &a {
+            Action::Set(set) => Some(set.clone()),
+            _ => None,
+        };
+        let slow = matches!(
+            a,
+            Action::Refresh | Action::Apply(_) | Action::Undo(_, Revert::Copy { .. })
+        );
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(Job {
+            rx,
+            since: Instant::now(),
+            set,
+            slow,
+        });
+        let p = paths(core);
+        let data = self.data.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(PageResult::run(&p, &data, a));
+            repaint.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+    /// The state a switch shows for one copy, and since when a change to it is running.
+    fn wished(&self, name: &str, s: &Skill) -> (bool, Option<Instant>) {
+        let mine = |set: &&Set| set.name == name && set.covers(s);
+        let running = self.job.as_ref().and_then(|j| j.set.as_ref()).filter(mine);
+        let queued = self
+            .queue
+            .iter()
+            .filter_map(|a| match a {
+                Action::Set(set) => Some(set),
+                _ => None,
+            })
+            .filter(mine)
+            .last();
+        let since = (running.is_some() || queued.is_some())
+            .then(|| self.job.as_ref().map(|j| j.since))
+            .flatten();
+        let on = queued.or(running).map_or(s.on == Some(true), |set| set.on);
+        (on, since)
+    }
+    /// One switch for all switchable copies of these tools: on if any of them is.
+    fn column(
+        &self,
+        ui: &mut egui::Ui,
+        (name, row): (&str, &[Skill]),
+        ids: &[ProviderId],
+        label: &str,
+        action: &mut Option<Action>,
+    ) -> Option<egui::Response> {
+        let copies: Vec<_> = row
+            .iter()
+            .filter(|s| ids.contains(&s.id) && s.switchable())
+            .map(|s| self.wished(name, s))
+            .collect();
+        if copies.is_empty() {
+            return None;
+        }
+        let mut on = copies.iter().any(|c| c.0);
+        let response = w::switch(ui, &mut on, label);
+        if response.changed() {
+            *action = Some(Action::Set(Set {
+                name: name.into(),
+                ids: ids.to_vec(),
+                dir: None,
+                on,
+            }))
+        }
+        w::busy(ui, copies.iter().find_map(|c| c.1));
+        Some(response)
+    }
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, core: &AppCore) {
+        self.receive();
         let private = core.settings.privacy;
-        let mut action = (!self.loaded).then_some(Action::Refresh);
+        if !self.loaded && self.job.is_none() && self.queue.is_empty() {
+            self.queue.push_back(Action::Refresh);
+        }
+        let mut action = None;
         ui.label(t("mcp.sessions"));
         ui.horizontal(|ui| {
             ui.allocate_ui(egui::vec2(ui.available_width() - 130., 44.), |ui| {
@@ -1222,6 +1469,7 @@ impl Page {
             if w::quiet_button(ui, t("stats.refresh")).clicked() {
                 action = Some(Action::Refresh)
             }
+            w::busy(ui, self.job.as_ref().filter(|j| j.slow).map(|j| j.since));
         });
         w::segmented(
             ui,
@@ -1232,14 +1480,19 @@ impl Page {
                 (Some(false), t("mcp.off")),
             ],
         );
-        if let Some((start, _)) = &self.undo {
+        // Undoing under a running switch would only report that the files moved on.
+        if self.queue.is_empty()
+            && self.job.as_ref().is_none_or(|j| j.set.is_none())
+            && let Some((start, _)) = &self.undo
+        {
             let left = switching::UNDO_WINDOW.saturating_sub(start.elapsed());
             if left.is_zero() {
                 self.undo = None
             } else {
                 ui.ctx().request_repaint_after(left);
-                let (undo, close) = w::notice(
+                let (undo, close) = w::toast(
                     ui,
+                    "skills-undo",
                     w::Tone::Success,
                     t("skills.saved"),
                     Some(t("switch.undo")),
@@ -1262,12 +1515,26 @@ impl Page {
             ui.label(t(e));
         }
         let q = self.query.trim().to_lowercase();
-        let col = (ui.available_width() * 0.205).min(128.);
-        let first = ui.available_width() - 3. * (col + ui.spacing().item_spacing.x);
+        if !self.loaded {
+            w::loading_state(ui);
+            self.start(ui.ctx(), core);
+            return;
+        }
+        // A switch and its spinner need 72 px; tool names need the rest.
+        let col = (ui.available_width() * 0.175).min(120.);
+        let all = 72.;
+        let first = ui.available_width()
+            - all
+            - 3. * col
+            - 4. * ui.spacing().item_spacing.x;
         ui.horizontal(|ui| {
             ui.allocate_ui(egui::vec2(first, 24.), |ui| {
                 ui.set_min_width(first);
                 ui.label(t("skills.name"));
+            });
+            ui.allocate_ui(egui::vec2(all, 24.), |ui| {
+                ui.set_min_width(all);
+                ui.label(t("mcp.all")).on_hover_text(t("mcp.all_hint"));
             });
             for id in ALL_PROVIDERS {
                 ui.allocate_ui(egui::vec2(col, 24.), |ui| {
@@ -1277,7 +1544,8 @@ impl Page {
             }
         });
         let mut seen = false;
-        for (name, row) in &self.data.rows {
+        let data = self.data.clone();
+        for (name, row) in &data.rows {
             let label = display(name, private);
             if !label.to_lowercase().contains(&q)
                 || self.filter.is_some() && !row.iter().any(|s| s.on == self.filter)
@@ -1290,18 +1558,13 @@ impl Page {
                 .next()
                 .is_some_and(|base| trees.any(|t| t.files != base.files));
             ui.separator();
+            let mut clicked = false;
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(first, 44.),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        if w::nav_row(ui, self.selected == *name, &label).clicked() {
-                            if self.selected == *name {
-                                self.selected.clear()
-                            } else {
-                                self.selected = name.clone()
-                            }
-                        }
+                        clicked = w::nav_row(ui, self.selected == *name, &label).clicked();
                         for (show, key) in [
                             (differs, "mcp.diff"),
                             (row.iter().any(|s| s.source.readonly()), "skills.readonly"),
@@ -1316,24 +1579,27 @@ impl Page {
                         }
                     },
                 );
+                ui.allocate_ui(egui::vec2(all, 44.), |ui| {
+                    ui.set_min_width(all);
+                    let hint = format!("{} · {}", label, t("mcp.all"));
+                    match self.column(ui, (name, row), &ALL_PROVIDERS, &hint, &mut action) {
+                        Some(r) => {
+                            r.on_hover_text(t("mcp.all_hint"));
+                        }
+                        None => {
+                            ui.label("—");
+                        }
+                    }
+                });
                 for id in ALL_PROVIDERS {
                     ui.allocate_ui(egui::vec2(col, 44.), |ui| {
                         ui.set_min_width(col);
-                        let mut items = row.iter().filter(|s| s.id == id);
-                        let mut switches = items.clone().filter(|s| s.switchable());
-                        if let Some(s) = switches.next() {
-                            let multi = switches.next().is_some();
-                            let mut on = items.any(|s| s.on == Some(true));
-                            if w::switch(ui, &mut on, &format!("{} · {}", label, id.display_name()))
-                                .changed()
-                            {
-                                if multi {
-                                    self.selected = name.clone()
-                                } else {
-                                    action = Some(Action::Toggle(s.clone()))
-                                }
-                            }
-                        } else if items.next().is_some() {
+                        let hint = format!("{} · {}", label, id.display_name());
+                        if self
+                            .column(ui, (name, row), &[id], &hint, &mut action)
+                            .is_some()
+                        {
+                        } else if row.iter().any(|s| s.id == id) {
                             ui.label("—");
                         } else if let Some(src) = row.iter().find(|s| s.tree.is_ok()) {
                             if w::quiet_button(ui, t("mcp.add")).clicked() {
@@ -1345,32 +1611,32 @@ impl Page {
                     });
                 }
             });
+            if clicked {
+                if self.selected == *name {
+                    self.selected.clear()
+                } else {
+                    self.selected = name.clone()
+                }
+            }
             if self.selected == *name {
                 for s in row {
                     let several = row.iter().filter(|o| o.id == s.id && !o.source.readonly()).count() > 1;
-                        details(ui, s, several, private, &mut action)
+                        details(ui, s, several, private, self.wished(name, s), &mut action)
                 }
             }
         }
-        if !seen && self.loaded {
+        if !seen {
             w::empty_state(ui, t("skills.empty"), "", |_| {});
         }
         if let Some(a) = self.dialog(ui.ctx(), private) {
             action = Some(a)
         }
         if let Some(a) = action {
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
-            self.loaded = true;
-            let p = paths(core);
-            let data = self.data.clone();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(PageResult::run(&p, &data, a));
-                ctx.request_repaint();
-            });
+            self.message = None;
+            self.queue.push_back(a);
             ui.ctx().request_repaint();
         }
+        self.start(ui.ctx(), core);
     }
 }
 
@@ -1530,6 +1796,120 @@ mod tests {
             toggle(&p, &data, &row[index]).unwrap();
         }
         assert!(!p.codex_home.join("config.toml").exists());
+    }
+    fn set(ids: &[ProviderId], on: bool) -> Set {
+        Set {
+            name: "docs".into(),
+            ids: ids.to_vec(),
+            dir: None,
+            on,
+        }
+    }
+    fn states(data: &Scan) -> Vec<(ProviderId, PathBuf, Option<bool>, bool)> {
+        data.rows
+            .values()
+            .flatten()
+            .map(|s| (s.id, s.dir.clone(), s.on, s.source == Source::User))
+            .collect()
+    }
+    fn run(p: &AppPaths, data: &Scan, a: Action) -> (Arc<Scan>, Option<Revert>) {
+        let out = PageResult::run(p, data, a);
+        assert_eq!(out.message, None);
+        let data = out.data.unwrap();
+        // The quick rescan must agree with a full one.
+        assert_eq!(states(&data), states(&Scan::read(p)));
+        (data, out.undo.map(|u| u.1))
+    }
+    #[test]
+    fn one_set_covers_two_codex_copies() {
+        let (_d, p) = fixture();
+        sample(&main_dir(&p, Cx).join("docs"), "one");
+        sample(&p.user_home.join(".agents/skills/docs"), "two");
+        let cfg = p.codex_home.join("config.toml");
+        let original = "# mine\r\n[other]\r\nx = 4\r\n";
+        fsutil::atomic_write(&cfg, original.as_bytes()).unwrap();
+        let on = |data: &Scan| data.rows["docs"].iter().map(|s| s.on).collect::<Vec<_>>();
+        let (off, undo) = run(&p, &Scan::read(&p), Action::Set(set(&[Cx], false)));
+        assert_eq!(on(&off), [Some(false); 2]);
+        let (back, _) = run(&p, &off, Action::Undo(Instant::now(), undo.unwrap()));
+        assert_eq!(on(&back), [Some(true); 2]);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
+        let (off, _) = run(&p, &back, Action::Set(set(&[Cx], false)));
+        let (again, _) = run(&p, &off, Action::Set(set(&[Cx], true)));
+        assert_eq!(on(&again), [Some(true); 2]);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
+    }
+    #[test]
+    fn set_all_tools_undo_and_rollback() {
+        let (_d, p) = fixture();
+        for id in ALL_PROVIDERS {
+            sample(&main_dir(&p, id).join("docs"), "same");
+        }
+        let start = Scan::read(&p);
+        let (off, undo) = run(&p, &start, Action::Set(set(&ALL_PROVIDERS, false)));
+        assert!(off.rows["docs"].iter().all(|s| s.on == Some(false)));
+        let (back, _) = run(&p, &off, Action::Undo(Instant::now(), undo.unwrap()));
+        assert_eq!(states(&back), states(&start));
+        let configs = || {
+            [p.codex_home.join("config.toml"), p.claude_config.join("settings.json")]
+                .map(|f| fs::read(f).ok())
+        };
+        assert_eq!(configs(), [None, None]);
+        // Antigravity goes last and cannot move onto a folder in the way.
+        fs::create_dir_all(agy_dir(&p, "config", true).join("docs")).unwrap();
+        let out = PageResult::run(&p, &back, Action::Set(set(&ALL_PROVIDERS, false)));
+        assert_eq!(out.message, Some(COLLISION));
+        assert!(out.undo.is_none());
+        assert_eq!(states(&out.data.unwrap()), states(&start));
+        assert_eq!(configs(), [None, None]);
+    }
+    fn draw(ctx: &egui::Context, page: &mut Page, core: &AppCore) -> String {
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| page.show(ui, core));
+        });
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>().join("\n")
+    }
+    #[test]
+    fn page_keeps_rows_and_runs_queued_clicks_in_order() {
+        let d = fsutil::TestDir::new();
+        let (p, _) = shots::fixture(&d);
+        sample(&main_dir(&p, Cx).join("docs"), "a");
+        sample(&main_dir(&p, Cc).join("docs"), "a");
+        let core = AppCore::new(p.clone(), Ok(Default::default()));
+        let ctx = egui::Context::default();
+        configure_fonts_and_theme(&ctx);
+        let mut page = Page {
+            data: Arc::new(Scan::read(&p)),
+            loaded: true,
+            ..Default::default()
+        };
+        let (_tx, rx) = mpsc::channel();
+        page.job = Some(Job {
+            rx,
+            since: Instant::now(),
+            set: Some(set(&[Cx], false)),
+            slow: false,
+        });
+        draw(&ctx, &mut page, &core);
+        assert!(draw(&ctx, &mut page, &core).contains("docs"));
+        let shown = |page: &Page| page.wished("docs", &page.data.rows["docs"][0]).0;
+        assert!(!shown(&page));
+        page.job = None;
+        assert!(shown(&page));
+        page.queue
+            .extend([Cx, Cc].map(|id| Action::Set(set(&[id], false))));
+        let started = Instant::now();
+        while page.job.is_some() || !page.queue.is_empty() {
+            draw(&ctx, &mut page, &core);
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(page.message, None);
+        assert!(Scan::read(&p).rows["docs"].iter().all(|s| s.on == Some(false)));
     }
     #[test]
     fn agy_atomic_repair_and_conflict() {

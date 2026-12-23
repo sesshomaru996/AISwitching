@@ -2,7 +2,7 @@
 use super::*;
 use providers::ProviderId::{Agy, Claude as Cc, Codex as Cx};
 use serde_json::{Value, value::RawValue};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use toml_edit::{DocumentMut, Item, Table};
 use ui_theme as w;
 
@@ -293,6 +293,7 @@ fn render(bytes: Option<&[u8]>, toml: bool, block: &Block) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
+#[derive(Clone)]
 struct Config {
     id: ProviderId,
     path: PathBuf,
@@ -439,6 +440,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 struct Undo {
     started: Instant,
     flipped: Option<String>,
@@ -623,31 +625,57 @@ fn plan(
     })
 }
 
+/// A copy of one server into another tool.
 #[derive(Clone)]
 struct Change {
     name: String,
     from: ProviderId,
     to: ProviderId,
 }
-impl Change {
-    fn toggle(&self) -> bool {
-        self.from == self.to
-    }
+/// Switches a server in these tools; tools without it are left alone.
+#[derive(Clone)]
+struct Set {
+    name: String,
+    ids: Vec<ProviderId>,
+    on: bool,
 }
-
-#[derive(Default)]
-pub(super) struct Page {
+// The bools say the user already confirmed.
+#[derive(Clone)]
+enum Action {
+    Refresh,
+    Set(Set, bool),
+    Copy(Change),
+    Register(ProviderId, bool, bool),
+    Undo,
+}
+/// Everything a worker thread reads and writes.
+#[derive(Clone, Default)]
+struct State {
     files: BTreeMap<ProviderId, Config>,
     older: Vec<Config>,
-    picker: Option<Receiver<Option<String>>>,
+    undo: Vec<Undo>,
+}
+struct Job {
+    rx: Receiver<(State, Result<()>)>,
+    since: Instant,
+    action: Action,
+}
+#[derive(Default)]
+pub(super) struct Page {
+    state: State,
+    loaded: bool,
+    job: Option<Job>,
+    queue: VecDeque<Action>,
+    // The undo toast the user closed.
+    dismissed: Option<Instant>,
+    picker: Option<Receiver<session_ui::Picked>>,
     server_conflict: Option<ProviderId>,
     jobs: Vec<jobs::Record>,
     last_jobs: Option<Instant>,
     result: Option<Uuid>,
     query: String,
     selected: String,
-    pending: Option<Change>,
-    undo: Option<Undo>,
+    pending: Option<Action>,
     message: Option<&'static str>,
 }
 
@@ -703,25 +731,36 @@ fn summary(v: &Value, private: bool) -> String {
     parts.join(" · ")
 }
 
-impl Page {
-    pub(super) fn confirming(&self) -> bool {
-        self.pending.is_some() || self.server_conflict.is_some()
-    }
-    fn refresh(&mut self, core: &AppCore) {
-        self.pending = None;
-        self.message = None;
-        let gemini = &core.agy.gemini;
-        self.files = [Cx, Cc, Agy]
-            .map(|id| {
-                (
-                    id,
-                    config(id, &core.vault_root, &core.codex.0, &core.claude, gemini),
-                )
-            })
-            .into();
+impl State {
+    fn refresh(&mut self, p: &AppPaths) {
+        self.files = [Cx, Cc, Agy].map(|id| (id, from_paths(id, p))).into();
         self.older = ["antigravity/mcp_config.json", "settings.json"]
-            .map(|s| Config::load(Agy, gemini.join(s), None))
+            .map(|s| Config::load(Agy, p.gemini_dir.join(s), None))
             .into();
+    }
+    fn run(mut self, p: &AppPaths, a: &Action) -> (Self, Result<()>) {
+        let result = match a {
+            Action::Refresh => Ok(()),
+            Action::Set(set, confirmed) => self.set(p, set, *confirmed),
+            Action::Copy(c) => self.apply(p, c, true),
+            Action::Register(id, add, confirmed) => self.register(p, *id, *add, *confirmed),
+            Action::Undo => self.revert(p),
+        };
+        // Success has already read the files again.
+        if matches!(a, Action::Refresh) || result.is_err() {
+            self.refresh(p);
+        }
+        (self, result)
+    }
+    fn same_claude(&self, p: &AppPaths) -> Result<()> {
+        let claude = Claude {
+            config: p.claude_config.clone(),
+            home: p.user_home.clone(),
+        };
+        if claude.global().map_err(|_| BAD)? != self.files[&Cc].path {
+            return Err(CHANGED);
+        }
+        Ok(())
     }
     fn copy_plan(&self, c: &Change) -> Result<CopyPlan> {
         let src = &self.files[&c.from];
@@ -737,111 +776,281 @@ impl Page {
             dest.entries.get(&c.name),
         )
     }
-    fn apply(&mut self, core: &AppCore, c: &Change, confirmed: bool) -> Result<()> {
+    /// Writes every file or none of them.
+    fn write(&mut self, p: &AppPaths, list: Vec<(ProviderId, Block, bool)>) -> Result<Vec<Undo>> {
+        let vault = Vault::load(p.vault_root.clone()).map_err(|_| BAD)?;
+        let mut done: Vec<Undo> = Vec::new();
+        for (id, next, remove) in list {
+            match self.files[&id].save(&vault, &next, remove) {
+                Ok(u) => {
+                    done.push(u);
+                    self.files.insert(id, from_paths(id, p));
+                }
+                Err(e) => {
+                    for u in done.iter().rev() {
+                        let _ = self.files[&u.id].save(&vault, &u.before, u.missing);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(done)
+    }
+    fn set(&mut self, p: &AppPaths, set: &Set, confirmed: bool) -> Result<()> {
+        let name = &set.name;
+        let targets: Vec<_> = set
+            .ids
+            .iter()
+            .filter_map(|id| self.files.get(id))
+            .filter(|f| f.entries.contains_key(name) && f.on(name) != set.on)
+            .collect();
+        // Nothing to write keeps the earlier undo.
+        if targets.is_empty() {
+            return Ok(());
+        }
+        if targets.iter().any(|f| f.id == Cc) {
+            self.same_claude(p)?;
+        }
+        if !confirmed && targets.iter().any(|f| managed(f.id, &f.entries[name])) {
+            return Err("mcp.confirm");
+        }
+        let mut list = Vec::new();
+        for file in targets {
+            let mut next = file.block.clone();
+            next.toggle(file.id, name, set.on)?;
+            // A second flip restores even an omitted default flag.
+            if let Some(u) = self.undo.iter().find(|u| {
+                u.path == file.path
+                    && u.after.same(&file.block)
+                    && u.flipped.as_ref() == Some(name)
+            }) {
+                next = u.before.clone();
+            }
+            list.push((file.id, next, false));
+        }
+        let mut undo = self.write(p, list)?;
+        for u in &mut undo {
+            u.flipped = Some(name.clone());
+        }
+        self.undo = undo;
+        self.refresh(p);
+        Ok(())
+    }
+    fn apply(&mut self, p: &AppPaths, c: &Change, confirmed: bool) -> Result<()> {
         let dest = &self.files[&c.to];
         let src = &self.files[&c.from];
         let name = &c.name;
         if dest.error.is_some() || src.error.is_some() {
             return Err(BAD);
         }
-        if (c.from == Cc || c.to == Cc)
-            && core.claude.global().map_err(|_| BAD)? != self.files[&Cc].path
-        {
+        if c.from == Cc || c.to == Cc {
+            self.same_claude(p)?;
+        }
+        let plan = self.copy_plan(c)?;
+        if !confirmed {
+            return Err("mcp.confirm");
+        }
+        if !src.current()?.same(&src.block) {
             return Err(CHANGED);
         }
-        let value = src.entries.get(name).ok_or(CHANGED)?;
-        let mut next = dest.block.clone();
-        if c.toggle() {
-            if managed(c.to, value) && !confirmed {
-                return Err("mcp.confirm");
-            }
-            next.toggle(c.to, name, !dest.on(name))?;
-            // A second flip restores even an omitted default flag.
-            if let Some(u) = &self.undo
-                && u.path == dest.path
-                && u.after.same(&dest.block)
-                && u.flipped.as_ref() == Some(name)
-            {
-                next = u.before.clone();
-            }
+        let on = if dest.entries.contains_key(name) {
+            dest.on(name)
         } else {
-            let plan = self.copy_plan(c)?;
-            if !confirmed {
-                return Err("mcp.confirm");
-            }
-            if !src.current()?.same(&src.block) {
+            src.on(name)
+        };
+        let mut next = dest.block.clone();
+        next.put(c.to, name, &plan.fields, on)?;
+        self.undo = self.write(p, vec![(c.to, next, false)])?;
+        self.refresh(p);
+        Ok(())
+    }
+    fn revert(&mut self, p: &AppPaths) -> Result<()> {
+        if self.undo.is_empty() {
+            return Err(CHANGED);
+        }
+        // All of them are still ours, or none is touched.
+        for u in &self.undo {
+            let file = &self.files[&u.id];
+            if u.started.elapsed() >= switching::UNDO_WINDOW
+                || file.path != u.path
+                || file.error.is_some()
+                || !file.current()?.same(&u.after)
+            {
                 return Err(CHANGED);
             }
-            let on = if dest.entries.contains_key(name) {
-                dest.on(name)
-            } else {
-                src.on(name)
-            };
-            next.put(c.to, name, &plan.fields, on)?;
+            if u.id == Cc {
+                self.same_claude(p)?;
+            }
         }
-        let mut undo = dest.save(&core.vault, &next, false)?;
-        if c.toggle() {
-            undo.flipped = Some(name.clone());
-        }
-        self.undo = Some(undo);
-        self.refresh(core);
+        let list = self
+            .undo
+            .iter()
+            .rev()
+            .map(|u| (u.id, u.before.clone(), u.missing))
+            .collect();
+        self.write(p, list)?;
+        self.undo.clear();
+        self.refresh(p);
         Ok(())
     }
-    fn revert(&mut self, core: &AppCore) -> Result<()> {
-        let u = self.undo.as_ref().ok_or(CHANGED)?;
-        let file = &self.files[&u.id];
-        if u.started.elapsed() >= switching::UNDO_WINDOW
-            || file.path != u.path
-            || !file.block.same(&u.after)
-            || file.error.is_some()
-            || (u.id == Cc && core.claude.global().map_err(|_| BAD)? != file.path)
-        {
-            return Err(CHANGED);
-        }
-        file.save(&core.vault, &u.before, u.missing)?;
-        self.undo = None;
-        self.refresh(core);
-        Ok(())
+}
+
+impl Page {
+    pub(super) fn confirming(&self) -> bool {
+        self.pending.is_some() || self.server_conflict.is_some()
     }
-    fn dialog(&mut self, ctx: &egui::Context, core: &AppCore, c: Change) {
-        let plan = if c.toggle() {
-            None
-        } else {
-            match self.copy_plan(&c) {
-                Ok(p) => Some(p),
+    /// Clicks waiting for the running job; they must move on while another page is shown.
+    pub(super) fn queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+    pub(super) fn advance(&mut self, ctx: &egui::Context, core: &AppCore) {
+        self.receive();
+        if self.job.is_some() {
+            return;
+        }
+        let Some(action) = self.queue.pop_front() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(Job {
+            rx,
+            since: Instant::now(),
+            action: action.clone(),
+        });
+        let p = skills::paths(core);
+        let state = self.state.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(state.run(&p, &action));
+            repaint.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+    fn receive(&mut self) {
+        let Some(job) = &self.job else { return };
+        match job.rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok((state, result)) => {
+                self.state = state;
+                match (result, &job.action) {
+                    (Err("mcp.server_conflict"), Action::Register(id, ..)) => {
+                        self.server_conflict = Some(*id)
+                    }
+                    (result, _) => self.message = result.err().or(self.message),
+                }
+            }
+            Err(_) => self.message = Some(WRITE),
+        }
+        self.loaded = true;
+        self.job = None;
+    }
+    /// The running and waiting actions, oldest first.
+    fn actions(&self) -> impl Iterator<Item = &Action> {
+        self.job.iter().map(|j| &j.action).chain(&self.queue)
+    }
+    /// The state a server switch shows, and since when a change to it is running.
+    fn wished(&self, name: &str, file: &Config) -> (bool, Option<Instant>) {
+        let wish = self
+            .actions()
+            .filter_map(|a| match a {
+                Action::Set(set, _) if set.name == name && set.ids.contains(&file.id) => {
+                    Some(set.on)
+                }
+                _ => None,
+            })
+            .last();
+        match wish {
+            Some(on) => (on, self.job.as_ref().map(|j| j.since)),
+            None => (file.on(name), None),
+        }
+    }
+    /// The files a Set will change, going by what the switches show.
+    fn targets<'a>(&'a self, set: &'a Set) -> impl Iterator<Item = &'a Config> {
+        set.ids
+            .iter()
+            .filter_map(|id| self.state.files.get(id))
+            .filter(|f| f.entries.contains_key(&set.name) && self.wished(&set.name, f).0 != set.on)
+    }
+    /// One switch for every tool that has the server: on if any of them is.
+    fn column(
+        &self,
+        ui: &mut egui::Ui,
+        name: &str,
+        ids: &[ProviderId],
+        label: &str,
+        action: &mut Option<Action>,
+    ) -> Option<egui::Response> {
+        let copies: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.state.files.get(id))
+            .filter(|f| f.entries.contains_key(name))
+            .map(|f| self.wished(name, f))
+            .collect();
+        if copies.is_empty() {
+            return None;
+        }
+        let mut on = copies.iter().any(|c| c.0);
+        let response = w::switch(ui, &mut on, label);
+        if response.changed() {
+            *action = Some(Action::Set(
+                Set {
+                    name: name.into(),
+                    ids: ids.to_vec(),
+                    on,
+                },
+                false,
+            ));
+        }
+        w::busy(ui, copies.iter().find_map(|c| c.1));
+        Some(response)
+    }
+    fn dialog(&mut self, ctx: &egui::Context, private: bool) -> Option<Action> {
+        let action = self.pending.as_ref()?;
+        let (title, name, files, plan) = match action {
+            Action::Copy(c) => match self.state.copy_plan(c) {
+                Ok(p) => (
+                    "mcp.copy",
+                    &c.name,
+                    vec![&self.state.files[&c.to]],
+                    Some((c, p)),
+                ),
                 Err(e) => {
                     self.message = Some(e);
                     self.pending = None;
-                    return;
+                    return None;
                 }
-            }
+            },
+            Action::Set(set, _) => ("mcp.toggle", &set.name, self.targets(set).collect(), None),
+            _ => return None,
         };
         let mut ok = false;
         let mut cancel = false;
-        let dest = &self.files[&c.to];
         let r = w::dialog(
             ctx,
             "mcp-confirm".into(),
-            t(if c.toggle() { "mcp.toggle" } else { "mcp.copy" }),
+            t(title),
             |ui| {
-                ui.label(w::semibold(logs::mask_secrets(&c.name)));
-                if c.toggle() {
-                    ui.label(c.to.display_name());
-                } else {
+                ui.label(w::semibold(logs::mask_secrets(name)));
+                if let Some((c, _)) = &plan {
                     ui.label(format!(
                         "{} → {}",
                         c.from.display_name(),
                         c.to.display_name()
                     ));
                 }
-                if core.settings.privacy {
-                    if let Some(file) = dest.path.file_name() {
-                        ui.label(file.to_string_lossy());
+                for file in &files {
+                    if plan.is_none() {
+                        ui.label(file.id.display_name());
                     }
-                } else {
-                    ui.label(dest.path.display().to_string());
+                    if private {
+                        if let Some(file) = file.path.file_name() {
+                            ui.label(file.to_string_lossy());
+                        }
+                    } else {
+                        ui.label(file.path.display().to_string());
+                    }
                 }
-                if let Some(p) = plan {
+                if let Some((_, p)) = &plan {
                     if !p.lost.is_empty() {
                         ui.label(format!("{} {}", t("mcp.lost"), p.lost.join(", ")));
                     }
@@ -860,19 +1069,29 @@ impl Page {
                 cancel = w::quiet_button(ui, t("ui.cancel")).clicked();
             },
         );
-        if ok || cancel || r.cancelled {
-            self.pending = None;
-        }
         if ok {
-            self.message = self.apply(core, &c, true).err();
+            self.pending.take()
+        } else {
+            if cancel || r.cancelled {
+                self.pending = None;
+            }
+            None
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, core: &AppCore, handoff: &mut jobs::Settings) {
-        if self.files.is_empty() {
-            self.refresh(core);
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        core: &AppCore,
+        handoff: &mut jobs::Settings,
+        owner: isize,
+    ) {
+        self.receive();
+        if !self.loaded && self.job.is_none() && self.queue.is_empty() {
+            self.queue.push_back(Action::Refresh);
         }
         let private = core.settings.privacy;
-        self.server(ui, core, handoff);
+        let mut action = None;
+        self.server(ui, core, handoff, owner, &mut action);
         ui.label(t("mcp.sessions"));
         ui.horizontal(|ui| {
             let width = ui.available_width() - 130.;
@@ -880,26 +1099,40 @@ impl Page {
                 w::search_input(ui, &mut self.query, t("mcp.search"));
             });
             if w::quiet_button(ui, t("stats.refresh")).clicked() {
-                self.refresh(core);
+                action = Some(Action::Refresh);
             }
+            let slow = self.job.as_ref().filter(|j| {
+                matches!(j.action, Action::Refresh | Action::Copy(_) | Action::Undo)
+            });
+            w::busy(ui, slow.map(|j| j.since));
         });
-        if let Some(u) = &self.undo {
-            let left = switching::UNDO_WINDOW.saturating_sub(u.started.elapsed());
-            if left.is_zero() {
-                self.undo = None;
-            } else {
+        // Undoing under a running change would only report that the files moved on.
+        if self.actions().all(|a| matches!(a, Action::Refresh))
+            && let Some(first) = self.state.undo.first()
+            && self.dismissed != Some(first.started)
+        {
+            let started = first.started;
+            let left = switching::UNDO_WINDOW.saturating_sub(started.elapsed());
+            if !left.is_zero() {
                 ui.ctx().request_repaint_after(left);
-                let (undo, close) = w::notice(
+                let tools: Vec<_> = self
+                    .state
+                    .undo
+                    .iter()
+                    .map(|u| u.id.display_name())
+                    .collect();
+                let (undo, close) = w::toast(
                     ui,
+                    "mcp-undo",
                     w::Tone::Success,
-                    &format!("{}: {}", u.id.display_name(), t("mcp.saved")),
+                    &format!("{}: {}", tools.join(", "), t("mcp.saved")),
                     Some(t("switch.undo")),
                 );
                 if close {
-                    self.undo = None;
+                    self.dismissed = Some(started);
                 }
                 if undo {
-                    self.message = self.revert(core).err();
+                    action = Some(Action::Undo);
                 }
             }
         }
@@ -908,7 +1141,7 @@ impl Page {
         {
             self.message = None;
         }
-        for f in self.files.values().chain(&self.older) {
+        for f in self.state.files.values().chain(&self.state.older) {
             if let Some(e) = f.error {
                 let file = if private {
                     String::new()
@@ -923,21 +1156,25 @@ impl Page {
         }
         let q = self.query.trim().to_lowercase();
         let names = self
+            .state
             .files
             .values()
             .flat_map(|f| f.entries.keys())
             .filter(|s| s.to_lowercase().contains(&q))
             .collect::<BTreeSet<_>>();
-        let mut action = None;
-        if names.is_empty() {
-            w::empty_state(ui, t("mcp.empty"), "", |_| {});
-        } else {
-            let col = (ui.available_width() * 0.205).min(128.);
-            let first = ui.available_width() - 3. * (col + ui.spacing().item_spacing.x);
+        // A switch and its spinner need 72 px; tool names need the rest.
+        let col = (ui.available_width() * 0.175).min(120.);
+        let all = 72.;
+        let first = ui.available_width() - all - 3. * col - 4. * ui.spacing().item_spacing.x;
+        if !self.loaded || !names.is_empty() {
             ui.horizontal(|ui| {
                 ui.allocate_ui(egui::vec2(first, 24.), |ui| {
                     ui.set_min_width(first);
                     ui.label(t("mcp.server"));
+                });
+                ui.allocate_ui(egui::vec2(all, 24.), |ui| {
+                    ui.set_min_width(all);
+                    ui.label(t("mcp.all")).on_hover_text(t("mcp.all_hint"));
                 });
                 for id in ALL_PROVIDERS {
                     ui.allocate_ui(egui::vec2(col, 24.), |ui| {
@@ -946,12 +1183,23 @@ impl Page {
                     });
                 }
             });
+        }
+        let mut clicked = None;
+        if !self.loaded {
+            w::loading_state(ui);
+        } else if names.is_empty() {
+            w::empty_state(ui, t("mcp.empty"), "", |_| {});
+        } else {
             for name in names {
-                let mut sources = self.files.values().filter(|f| f.entries.contains_key(name));
+                let mut sources = self
+                    .state
+                    .files
+                    .values()
+                    .filter(|f| f.entries.contains_key(name));
                 let source = sources.next().unwrap();
                 let base = normalized(source.id, &source.entries[name]);
                 let differs = sources.any(|f| normalized(f.id, &f.entries[name]) != base);
-                let owner = self.files[&Cx]
+                let owned = self.state.files[&Cx]
                     .entries
                     .get(name)
                     .is_some_and(|v| managed(Cx, v));
@@ -964,47 +1212,45 @@ impl Page {
                             if w::nav_row(ui, self.selected == *name, &logs::mask_secrets(name))
                                 .clicked()
                             {
-                                if self.selected == *name {
-                                    self.selected.clear();
+                                clicked = Some(if self.selected == *name {
+                                    String::new()
                                 } else {
-                                    self.selected = name.clone();
-                                }
+                                    name.clone()
+                                });
                             }
                             if differs {
                                 w::status_pill(ui, w::Tone::Warning, t("mcp.diff"));
                             }
-                            if owner {
+                            if owned {
                                 ui.label(t("mcp.managed"));
                             }
                         },
                     );
+                    ui.allocate_ui(egui::vec2(all, 44.), |ui| {
+                        ui.set_min_width(all);
+                        let hint = format!("{} · {}", logs::mask_secrets(name), t("mcp.all"));
+                        match self.column(ui, name, &ALL_PROVIDERS, &hint, &mut action) {
+                            Some(r) => {
+                                r.on_hover_text(t("mcp.all_hint"));
+                            }
+                            None => {
+                                ui.label("—");
+                            }
+                        }
+                    });
                     for id in ALL_PROVIDERS {
-                        let file = &self.files[&id];
                         ui.allocate_ui(egui::vec2(col, 44.), |ui| {
                             ui.set_min_width(col);
-                            if file.error.is_some() {
+                            let hint =
+                                format!("{} · {}", logs::mask_secrets(name), id.display_name());
+                            if self.state.files[&id].error.is_some() {
                                 ui.label("—");
-                            } else if file.entries.contains_key(name) {
-                                if w::switch(
-                                    ui,
-                                    &mut file.on(name),
-                                    &format!(
-                                        "{} · {}",
-                                        logs::mask_secrets(name),
-                                        id.display_name()
-                                    ),
-                                )
-                                .changed()
-                                {
-                                    action = Some(Change {
-                                        name: name.clone(),
-                                        from: id,
-                                        to: id,
-                                    });
-                                }
-                            } else if w::quiet_button(ui, t("mcp.add")).clicked() {
-                                self.selected = name.clone();
+                            } else if self.column(ui, name, &[id], &hint, &mut action).is_none()
+                                && w::quiet_button(ui, t("mcp.add")).clicked()
+                            {
+                                clicked = Some(name.clone());
                                 let from = self
+                                    .state
                                     .files
                                     .values()
                                     .find(|f| {
@@ -1012,17 +1258,17 @@ impl Page {
                                     })
                                     .unwrap_or(source)
                                     .id;
-                                action = Some(Change {
+                                action = Some(Action::Copy(Change {
                                     name: name.clone(),
                                     from,
                                     to: id,
-                                });
+                                }));
                             }
                         });
                     }
                 });
                 if self.selected == *name {
-                    for f in self.files.values() {
+                    for f in self.state.files.values() {
                         if let Some(v) = f.entries.get(name) {
                             let state = t(if f.on(name) { "mcp.on" } else { "mcp.off" });
                             w::section(
@@ -1045,15 +1291,15 @@ impl Page {
                                             ui.label(t("mcp.to"));
                                             for to in ALL_PROVIDERS {
                                                 if to != f.id
-                                                    && self.files[&to].error.is_none()
+                                                    && self.state.files[&to].error.is_none()
                                                     && w::quiet_button(ui, to.display_name())
                                                         .clicked()
                                                 {
-                                                    action = Some(Change {
+                                                    action = Some(Action::Copy(Change {
                                                         name: name.clone(),
                                                         from: f.id,
                                                         to,
-                                                    });
+                                                    }));
                                                 }
                                             }
                                         });
@@ -1065,7 +1311,7 @@ impl Page {
                 }
             }
         }
-        for f in &self.older {
+        for f in &self.state.older {
             if !f.entries.is_empty() {
                 w::section_label(ui, t("mcp.older"));
                 if !private {
@@ -1082,17 +1328,37 @@ impl Page {
                 }
             }
         }
-        if let Some(c) = action {
-            self.message = None;
-            if c.toggle() && !managed(c.from, &self.files[&c.from].entries[&c.name]) {
-                self.message = self.apply(core, &c, false).err();
+        if let Some(name) = clicked {
+            self.selected = name;
+        }
+        if let Some(a) = self.dialog(ui.ctx(), private) {
+            action = Some(a);
+        } else if let Some(a) = action.take() {
+            // A copy, and a switch of a managed server, ask first.
+            let ask = match &a {
+                Action::Copy(_) => true,
+                Action::Set(set, _) => self
+                    .targets(set)
+                    .any(|f| managed(f.id, &f.entries[&set.name])),
+                _ => false,
+            };
+            if ask {
+                self.message = None;
+                self.pending = Some(match a {
+                    Action::Set(set, _) => Action::Set(set, true),
+                    other => other,
+                });
+                ui.ctx().request_repaint();
             } else {
-                self.pending = Some(c);
+                action = Some(a);
             }
         }
-        if let Some(c) = self.pending.clone() {
-            self.dialog(ui.ctx(), core, c);
+        if let Some(a) = action {
+            self.message = None;
+            self.queue.push_back(a);
+            ui.ctx().request_repaint();
         }
+        self.advance(ui.ctx(), core);
     }
 }
 #[cfg(test)]
@@ -1102,7 +1368,7 @@ impl Page {
         self.last_jobs = Some(Instant::now() + Duration::from_secs(60));
     }
     pub(super) fn seed(&mut self, core: &AppCore, copy: bool) {
-        if self.files.is_empty() {
+        if !self.loaded {
             fsutil::atomic_write(&core.codex.0.join("config.toml"),b"[mcp_servers.docs]\nurl='https://example.test'\nhttp_headers={Authorization='MCP_CANARY'}\n[mcp_servers.local]\ncommand='node'\nenabled=false\n").unwrap();
             fsutil::atomic_write(
                 &core.claude.global().unwrap(),
@@ -1114,17 +1380,17 @@ impl Page {
                 br#"{"mcpServers":{"local":{"command":"node"}}}"#,
             )
             .unwrap();
-            self.refresh(core);
+            self.state.refresh(&skills::paths(core));
+            self.loaded = true;
         }
-        self.pending = None;
         self.selected = "docs".into();
-        if copy {
-            self.pending = Some(Change {
+        self.pending = copy.then(|| {
+            Action::Copy(Change {
                 name: "docs".into(),
                 from: Cx,
                 to: Cc,
-            });
-        }
+            })
+        });
     }
 }
 
@@ -1133,13 +1399,13 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
-    fn fixture() -> (fsutil::TestDir, AppCore, Page) {
+    fn fixture() -> (fsutil::TestDir, AppPaths, State) {
         let dir = fsutil::TestDir::new();
         let (paths, _) = shots::fixture(&dir);
-        let core = AppCore::new(paths, Ok(Default::default()));
+        let core = AppCore::new(paths.clone(), Ok(Default::default()));
         let mut page = Page::default();
         page.seed(&core, false);
-        (dir, core, page)
+        (dir, paths, page.state)
     }
     fn change(from: ProviderId, to: ProviderId) -> Change {
         Change {
@@ -1148,10 +1414,20 @@ mod tests {
             to,
         }
     }
-
+    fn set(name: &str, ids: &[ProviderId], on: bool) -> Set {
+        Set {
+            name: name.into(),
+            ids: ids.to_vec(),
+            on,
+        }
+    }
+    fn flip(s: &mut State, p: &AppPaths, id: ProviderId, name: &str) -> Result<()> {
+        let on = !s.files[&id].on(name);
+        s.set(p, &set(name, &[id], on), false)
+    }
     #[test]
     fn toggle_round_trips_bom_crlf_comments_and_precision() {
-        let (_dir, core, mut p) = fixture();
+        let (_dir, paths, mut p) = fixture();
         for (id, text) in [
             (
                 Cx,
@@ -1177,8 +1453,8 @@ mod tests {
             let file = p.files[&id].path.clone();
             let original = format!("\u{feff}{text}");
             fs::write(&file, &original).unwrap();
-            p.refresh(&core);
-            p.apply(&core, &change(id, id), false).unwrap();
+            p.refresh(&paths);
+            flip(&mut p, &paths, id, "docs").unwrap();
             assert!(!p.files[&id].on("docs"));
             let edited = fs::read_to_string(&file).unwrap();
             assert!(edited.starts_with('\u{feff}'));
@@ -1188,38 +1464,38 @@ mod tests {
             if id == Cc {
                 assert!(edited.contains("123456789012345678901234567890"));
             }
-            p.apply(&core, &change(id, id), false).unwrap();
+            flip(&mut p, &paths, id, "docs").unwrap();
             assert_eq!(fs::read_to_string(file).unwrap(), original);
         }
     }
     #[test]
     fn stash_reload_merge_and_rollback() {
         use std::os::windows::fs::OpenOptionsExt;
-        let (_dir, core, mut p) = fixture();
-        let file = core.claude.global().unwrap();
+        let (_dir, paths, mut p) = fixture();
+        let file = p.files[&Cc].path.clone();
         let stash = p.files[&Cc].stash.clone().unwrap();
         let text =
             r#"{"mcpServers":{"docs":{"command":"node","args":["MCP_CANARY"]}},"account":1}"#;
         fs::write(&file, text).unwrap();
-        p.refresh(&core);
+        p.refresh(&paths);
         let lock = fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
             .open(&file)
             .unwrap();
-        assert!(p.apply(&core, &change(Cc, Cc), false).is_err());
+        assert!(flip(&mut p, &paths, Cc, "docs").is_err());
         assert!(!stash.exists());
         drop(lock);
         fs::write(&file, text.replace(":1}", ":2}")).unwrap();
-        p.apply(&core, &change(Cc, Cc), false).unwrap();
+        flip(&mut p, &paths, Cc, "docs").unwrap();
         assert!(!fs::read_to_string(&file).unwrap().contains("docs"));
         let sealed = fs::read(&stash).unwrap();
         assert!(!String::from_utf8_lossy(&sealed).contains("MCP_CANARY"));
         assert!(dpapi::open(&sealed).is_ok());
-        let mut p = Page::default();
-        p.refresh(&core);
+        let mut p = State::default();
+        p.refresh(&paths);
         assert!(!p.files[&Cc].on("docs"));
-        p.apply(&core, &change(Cc, Cc), false).unwrap();
+        flip(&mut p, &paths, Cc, "docs").unwrap();
         assert!(fs::read_to_string(file).unwrap() == text.replace(":1}", ":2}"));
         assert!(!stash.exists());
     }
@@ -1275,61 +1551,52 @@ mod tests {
     }
     #[test]
     fn codex_missing_file_creation_and_concurrent_edit() {
-        let (_dir, core, mut p) = fixture();
+        let (_dir, paths, mut p) = fixture();
         let file = p.files[&Cx].path.clone();
         fs::remove_file(&file).unwrap();
-        p.refresh(&core);
-        p.apply(&core, &change(Cc, Cx), true).unwrap();
+        p.refresh(&paths);
+        p.apply(&paths, &change(Cc, Cx), true).unwrap();
         assert_eq!(p.files[&Cx].entries["docs"]["url"], "https://other.test");
-        p.revert(&core).unwrap();
+        p.revert(&paths).unwrap();
         assert!(!file.exists());
         fs::write(
             &file,
             "[mcp_servers.docs]\ncommand='a'\n[mcp_servers.docs.tools.x]\ncustom='b'\n",
         )
         .unwrap();
-        p.refresh(&core);
+        p.refresh(&paths);
         fs::write(
             &file,
             "[mcp_servers.docs]\ncommand='a'\n[mcp_servers.docs.tools.x]\ncustom='c'\n",
         )
         .unwrap();
-        assert_eq!(p.apply(&core, &change(Cx, Cx), false), Err(CHANGED));
+        assert_eq!(flip(&mut p, &paths, Cx, "docs"), Err(CHANGED));
         fs::write(
             &file,
             "[mcp_servers.docs]\ncommand='a'\nenv={CODEX_HOME='MCP_CANARY'}\n",
         )
         .unwrap();
-        p.refresh(&core);
-        assert_eq!(p.apply(&core, &change(Cx, Cx), false), Err("mcp.confirm"));
-        assert_eq!(p.apply(&core, &change(Cx, Cc), true), Err("mcp.managed"));
-        p.apply(&core, &change(Cx, Cx), true).unwrap();
+        p.refresh(&paths);
+        assert_eq!(flip(&mut p, &paths, Cx, "docs"), Err("mcp.confirm"));
+        assert_eq!(p.apply(&paths, &change(Cx, Cc), true), Err("mcp.managed"));
+        p.set(&paths, &set("docs", &[Cx], false), true).unwrap();
         assert!(!p.files[&Cx].on("docs"));
     }
     #[test]
     fn older_files_inventory_and_multiple_hidden_members() {
-        let (dir, core, mut p) = fixture();
-        let legacy = core.agy.gemini.join("antigravity/mcp_config.json");
+        let (dir, paths, mut p) = fixture();
+        let legacy = paths.gemini_dir.join("antigravity/mcp_config.json");
         let data = br#"{"mcpServers":{"legacy":{"command":"node"}}}"#;
         fsutil::atomic_write(&legacy, data).unwrap();
         let original = r#"{"mcpServers":{ "one":{"command":"x"}, "two":{"command":"y"}, "three":{"command":"z"} }}"#;
-        let local = core.claude.config.join(".config.json");
+        let local = paths.claude_config.join(".config.json");
         fsutil::atomic_write(&local, original.as_bytes()).unwrap();
-        p.refresh(&core);
+        p.refresh(&paths);
         assert_eq!(p.files[&Cc].path, local);
         assert!(p.older[0].entries.contains_key("legacy"));
         assert!(!p.files[&Agy].entries.contains_key("legacy"));
         for name in ["two", "one", "two", "one"] {
-            p.apply(
-                &core,
-                &Change {
-                    name: name.into(),
-                    from: Cc,
-                    to: Cc,
-                },
-                false,
-            )
-            .unwrap();
+            flip(&mut p, &paths, Cc, name).unwrap();
         }
         assert_eq!(fs::read_to_string(local).unwrap(), original);
         assert_eq!(fs::read(legacy).unwrap(), data);
@@ -1343,32 +1610,150 @@ mod tests {
     }
     #[test]
     fn confirmation_undo_concurrent_and_broken() {
-        let (_dir, core, mut p) = fixture();
+        let (_dir, paths, mut p) = fixture();
         let c = change(Cx, Cc);
-        let file = core.claude.global().unwrap();
+        let file = p.files[&Cc].path.clone();
         let old = fs::read(&file).unwrap();
-        assert_eq!(p.apply(&core, &c, false), Err("mcp.confirm"));
+        assert_eq!(p.apply(&paths, &c, false), Err("mcp.confirm"));
         assert!(fs::read(&file).unwrap() == old);
         assert_eq!(p.copy_plan(&c).unwrap().diff, ["headers", "url"]);
-        p.apply(&core, &c, true).unwrap();
+        p.apply(&paths, &c, true).unwrap();
         assert!(p.files[&Cc].entries["docs"]["headers"]["Authorization"] == "MCP_CANARY");
-        p.revert(&core).unwrap();
+        p.revert(&paths).unwrap();
         assert!(fs::read(&file).unwrap() == old);
-        p.apply(&core, &c, true).unwrap();
+        p.apply(&paths, &c, true).unwrap();
         fs::write(&file, &old).unwrap();
-        assert_eq!(p.revert(&core), Err(CHANGED));
-        assert_eq!(p.apply(&core, &change(Cc, Cc), false), Err(CHANGED));
+        assert_eq!(p.revert(&paths), Err(CHANGED));
+        assert_eq!(flip(&mut p, &paths, Cc, "docs"), Err(CHANGED));
         fs::write(&file, b"{MCP_CANARY").unwrap();
-        p.refresh(&core);
+        p.refresh(&paths);
         assert_eq!(p.files[&Cc].error, Some(BAD));
         assert!(!format!("{:?}", p.files[&Cc].error).contains("MCP_CANARY"));
-        p.apply(&core, &change(Cx, Agy), true).unwrap();
+        p.apply(&paths, &change(Cx, Agy), true).unwrap();
         let c = Change {
             name: "local".into(),
             from: Agy,
             to: Cx,
         };
-        assert_eq!(p.apply(&core, &c, true), Err("mcp.same"));
+        assert_eq!(p.apply(&paths, &c, true), Err("mcp.same"));
+    }
+    // "docs" in all three tools, with flags left at their defaults.
+    fn three() -> (fsutil::TestDir, AppPaths, State, [PathBuf; 3]) {
+        let (dir, paths, mut p) = fixture();
+        let files = [Cx, Cc, Agy].map(|id| p.files[&id].path.clone());
+        let json = "{ \"mcpServers\": { \"docs\": {\"command\":\"node\"}, \"z\": {} } }\r\n";
+        fs::write(&files[0], "# head\r\n[mcp_servers.docs]\r\ncommand='node'\r\n").unwrap();
+        fs::write(&files[1], json).unwrap();
+        fs::write(&files[2], json).unwrap();
+        p.refresh(&paths);
+        (dir, paths, p, files)
+    }
+    fn read(files: &[PathBuf]) -> Vec<Vec<u8>> {
+        files.iter().map(|f| fs::read(f).unwrap()).collect()
+    }
+    fn on(p: &State) -> [bool; 3] {
+        [Cx, Cc, Agy].map(|id| p.files[&id].on("docs"))
+    }
+
+    #[test]
+    fn set_three_tools_off_on_and_undo() {
+        let (_dir, paths, mut p, files) = three();
+        let before = read(&files);
+        p.set(&paths, &set("docs", &ALL_PROVIDERS, false), false).unwrap();
+        assert_eq!(on(&p), [false; 3]);
+        assert_eq!(p.undo.len(), 3);
+        p.set(&paths, &set("docs", &ALL_PROVIDERS, true), false).unwrap();
+        assert_eq!(read(&files), before);
+        p.set(&paths, &set("docs", &ALL_PROVIDERS, false), false).unwrap();
+        p.revert(&paths).unwrap();
+        assert_eq!(read(&files), before);
+        assert!(p.undo.is_empty());
+        // One file edited elsewhere: nothing is undone.
+        p.set(&paths, &set("docs", &ALL_PROVIDERS, false), false).unwrap();
+        fs::write(&files[2], &before[2]).unwrap();
+        let now = read(&files);
+        assert_eq!(p.revert(&paths), Err(CHANGED));
+        assert_eq!(read(&files), now);
+    }
+    #[test]
+    fn second_file_failing_restores_the_first() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, paths, mut p, files) = three();
+        let before = read(&files);
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&files[1])
+            .unwrap();
+        assert!(p.set(&paths, &set("docs", &[Cx, Cc, Agy], false), false).is_err());
+        assert_eq!(read(&files), before);
+        assert!(p.undo.is_empty());
+    }
+    #[test]
+    fn managed_set_needs_one_confirm() {
+        let (_dir, paths, mut p, files) = three();
+        fs::write(
+            &files[0],
+            "[mcp_servers.docs]\ncommand='node'\nenv={CODEX_HOME='x'}\n",
+        )
+        .unwrap();
+        p.refresh(&paths);
+        let before = read(&files);
+        let off = set("docs", &ALL_PROVIDERS, false);
+        assert_eq!(p.set(&paths, &off, false), Err("mcp.confirm"));
+        assert_eq!(read(&files), before);
+        p.set(&paths, &off, true).unwrap();
+        assert_eq!(on(&p), [false; 3]);
+    }
+    fn draw(ctx: &egui::Context, page: &mut Page, core: &AppCore) -> String {
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    page.show(ui, core, &mut Default::default(), 0)
+                });
+            });
+        });
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>().join("\n")
+    }
+    #[test]
+    fn page_keeps_rows_and_runs_queued_sets_in_order() {
+        let (_dir, paths, state, files) = three();
+        let core = AppCore::new(paths, Ok(Default::default()));
+        let ctx = egui::Context::default();
+        configure_fonts_and_theme(&ctx);
+        let mut page = Page {
+            state,
+            loaded: true,
+            ..Default::default()
+        };
+        let before = read(&files);
+        let (_tx, rx) = mpsc::channel();
+        page.job = Some(Job {
+            rx,
+            since: Instant::now(),
+            action: Action::Set(set("docs", &ALL_PROVIDERS, false), false),
+        });
+        draw(&ctx, &mut page, &core);
+        assert!(draw(&ctx, &mut page, &core).contains("docs"));
+        assert!(!page.wished("docs", &page.state.files[&Cc]).0);
+        page.job = None;
+        assert!(page.wished("docs", &page.state.files[&Cc]).0);
+        page.queue.extend(
+            [false, true].map(|on| Action::Set(set("docs", &ALL_PROVIDERS, on), false)),
+        );
+        let started = Instant::now();
+        while page.job.is_some() || page.queued() {
+            // As the app does while another page is shown.
+            page.advance(&ctx, &core);
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(page.message, None);
+        assert_eq!(read(&files), before);
     }
 }
 
@@ -1572,34 +1957,50 @@ pub fn setup() {
         std::process::exit(1)
     }
 }
-impl Page {
-    fn register(&mut self, core: &AppCore, id: ProviderId, add: bool, confirmed: bool) {
-        let file = &self.files[&id];
-        if id == Cc && core.claude.global().ok().as_ref() != Some(&file.path) {
-            self.message = Some(CHANGED);
-            return;
+impl State {
+    fn register(&mut self, p: &AppPaths, id: ProviderId, add: bool, confirmed: bool) -> Result<()> {
+        if id == Cc {
+            self.same_claude(p)?;
         }
-        match file.register(&core.vault, &core.claude.home, add, confirmed) {
-            Ok(undo) => {
-                self.undo = undo;
-                self.refresh(core)
-            }
-            Err("mcp.server_conflict") => self.server_conflict = Some(id),
-            Err(e) => self.message = Some(e),
-        }
+        let vault = Vault::load(p.vault_root.clone()).map_err(|_| BAD)?;
+        let undo = self.files[&id].register(&vault, &p.user_home, add, confirmed)?;
+        self.undo = undo.into_iter().collect();
+        self.refresh(p);
+        Ok(())
     }
-    fn server(&mut self, ui: &mut egui::Ui, core: &AppCore, s: &mut jobs::Settings) {
+}
+impl Page {
+    fn server(
+        &mut self,
+        ui: &mut egui::Ui,
+        core: &AppCore,
+        s: &mut jobs::Settings,
+        owner: isize,
+        action: &mut Option<Action>,
+    ) {
         let home = &core.claude.home;
         let private = core.settings.privacy;
         w::section_label(ui, t("mcp.host_title"));
         ui.label(t("mcp.added"));
         for id in [Cc, Cx, Agy] {
-            let before = self.files[&id].added(home);
-            let mut added = before;
-            w::toggle_row(ui, &mut added, id.display_name(), None);
-            if before != added {
-                self.register(core, id, added, false)
-            }
+            let file = self.state.files.get(&id);
+            let wish = self
+                .actions()
+                .filter_map(|a| match a {
+                    Action::Register(i, add, _) if *i == id => Some(*add),
+                    _ => None,
+                })
+                .last();
+            let mut added = wish.unwrap_or_else(|| file.is_some_and(|f| f.added(home)));
+            let since = wish.and(self.job.as_ref().map(|j| j.since));
+            ui_theme::setting_row(ui, id.display_name(), None, |ui| {
+                ui.add_enabled_ui(file.is_some(), |ui| {
+                    if w::switch(ui, &mut added, id.display_name()).changed() {
+                        *action = Some(Action::Register(id, added, false));
+                    }
+                });
+                w::busy(ui, since);
+            });
         }
         if let Some(id) = self.server_conflict {
             let (mut ok, mut cancel) = (false, false);
@@ -1620,7 +2021,7 @@ impl Page {
                 self.server_conflict = None
             }
             if ok {
-                self.register(core, id, true, true)
+                *action = Some(Action::Register(id, true, true));
             }
         }
         w::toggle_row(ui, &mut s.enabled, t("mcp.handoff"), Some(t("mcp.warning")));
@@ -1631,15 +2032,17 @@ impl Page {
             }
         });
         ui_theme::setting_row(ui, t("mcp.folders"), None, |ui| {
-            if w::quiet_button(ui, t("desktop.browse")).clicked() && self.picker.is_none() {
-                self.picker = Some(session_ui::pick_folder(ui.ctx().clone()));
-            }
+            ui.add_enabled_ui(self.picker.is_none(), |ui| {
+                if w::quiet_button(ui, t("desktop.browse")).clicked() {
+                    self.picker = Some(session_ui::pick_folder(ui.ctx().clone(), owner));
+                }
+            });
         });
-        if let Some(rx) = &self.picker
-            && let Ok(picked) = rx.try_recv()
-        {
-            self.picker = None;
-            if let Some(path) = picked {
+        if let Some(picked) = session_ui::picked(&mut self.picker) {
+            if picked.is_err() {
+                self.message = Some("desktop.folder_error");
+            }
+            if let Ok(Some(path)) = picked {
                 match jobs::folder(&AppPaths::from_env(), Path::new(&path)) {
                     Ok(p) => {
                         let value = p.to_string_lossy().to_string();

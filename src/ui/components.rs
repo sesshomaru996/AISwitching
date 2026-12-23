@@ -787,6 +787,44 @@ pub fn notice_actions(
         });
     (clicked, dismissed)
 }
+// A notice floating at the bottom of the window, so it never moves the page.
+pub fn toast(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    tone: Tone,
+    text: &str,
+    action: Option<&str>,
+) -> (bool, bool) {
+    let ctx = ui.ctx().clone();
+    let width = (ctx.screen_rect().width() - 32.).clamp(1., 480.);
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, vec2(0., -16.))
+        .show(&ctx, |ui| {
+            ui.set_width(width);
+            egui::Frame::NONE
+                .fill(palette(ui).panel)
+                .corner_radius(RADIUS)
+                .show(ui, |ui| notice(ui, tone, text, action))
+                .inner
+        })
+        .inner
+}
+// A fixed slot, so nothing moves; short work never shows a spinner.
+pub fn busy(ui: &mut Ui, since: Option<std::time::Instant>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+    let Some(since) = since else { return };
+    let wait = std::time::Duration::from_millis(150).saturating_sub(since.elapsed());
+    if !wait.is_zero() {
+        ui.ctx().request_repaint_after(wait);
+    } else if ui.style().animation_time > 0. {
+        egui::Spinner::new().paint_at(ui, rect);
+    } else {
+        let color = palette(ui).text_muted;
+        ui.painter()
+            .circle_stroke(rect.center(), 6., Stroke::new(2_f32, color));
+    }
+}
 pub fn empty_state(ui: &mut Ui, title: &str, text: &str, action: impl FnOnce(&mut Ui)) {
     ui.vertical_centered(|ui| {
         section_label(ui, title);
