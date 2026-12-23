@@ -10,6 +10,8 @@ No body. Response: `{"providers":{"codex":[],"claude":[],"agy":[]},"running":0,"
 
 No body. Response: `{"codex":[{"id":"uuid","label":"Account","active":true,"plan":"Pro","quota_buckets":[{"label":"5 hour","remaining_percent":75.0,"reset_at":"2026-12-17T12:00:00Z","disabled":false}],"checked_at":"2026-12-17T11:00:00Z","stale":false,"error":null}],"claude":[],"agy":[]}`. Dates can be null. An absent cache has empty buckets and `stale: true`. Archived profiles are omitted.
 
+Each quota bucket may include a group name and a `counted` flag. Overview summaries skip buckets with `counted: false`; profile details still display them. Histories are separate per group.
+
 ## POST /api/quota/check
 
 JSON body `{"provider":"codex","profile_id":"uuid"}`; both fields are optional, and provider is `codex`, `claude` or `agy`. `202 {"accepted":1}` reports selected OAuth profiles; with no filters, `{"accepted":"eligible profiles"}` uses the desktop check-all selection; the existing worker may decline a request due to cooldown or an existing job. `400` indicates invalid input, `404` an unavailable selected profile.

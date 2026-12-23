@@ -98,7 +98,7 @@ impl Inventory {
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing(t("inv.title"), |ui| {
+        crate::ui_theme::section(ui, t("inv.title"), t("inv.title"), "", false, |ui| {
             if crate::ui_theme::button(ui, t("ui.refresh_now")).clicked() {
                 *self = Self::scan(&AppPaths::from_env());
             }
@@ -110,11 +110,11 @@ impl Inventory {
                 );
             }
             for ((kind, name), files) in &self.entries {
-                ui.collapsing(
-                    format!(
+                crate::ui_theme::section(ui, (kind, name),
+                    &format!(
                         "{kind} · {name}{}",
                         if files.len() > 1 { t("inv.repeat") } else { "" }
-                    ),
+                    ), &files.len().to_string(), false,
                     |ui| {
                         for path in files {
                             ui.label(path.display().to_string());

@@ -609,7 +609,7 @@ impl AppCore {
         model.attention=self.attention_count;
         model.warning=self.settings.tray_alert_icon && (self.attention_count>0 || active.into_iter().any(|(pid,id)|{
             self.quotas.get(pid,id).is_some_and(|e|e.error.is_none() && !quota::cache::stale(&e.report,Utc::now())
-                && matches!(&e.report.state,QuotaState::Ok{windows,limit_reached,..} if *limit_reached || windows.iter().any(|w|!w.disabled && w.remaining_percent<self.settings.threshold(id))))
+                && e.report.state.needs_attention(self.settings.threshold(id)))
         }));
         model
     }

@@ -874,7 +874,7 @@ impl App {
             t("sx.resume"),
             |ui| {
                 ui.label(t("sx.confirm_resume"));
-                ui.label(ds::mono(dir));
+                ds::key_value(ui, t("sx.folder"), dir);
                 self.affinity_ui(ui, s);
             },
             |ui| {
@@ -919,19 +919,18 @@ impl App {
         ];
         let max = counts.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
         for (name, n) in counts {
-            ui.label(crate::ui_theme::mono(format!("{name} · {n}")));
+            ui_theme::key_value(ui, name, &n.to_string());
             ui.add(egui::ProgressBar::new(n as f32 / max as f32).desired_height(7.));
         }
         ui.small(t("sx.overlap"));
         if let (Some(start), Some(end)) = (s.started, s.last_activity) {
             let seconds = (end - start).num_seconds().max(0);
-            ui.label(crate::ui_theme::mono(format!(
-                "{} · {}:{:02}:{:02}",
-                t("sx.elapsed"),
+            ui_theme::key_value(ui, t("sx.elapsed"), &format!(
+                "{}:{:02}:{:02}",
                 seconds / 3600,
                 (seconds / 60) % 60,
                 seconds % 60
-            )));
+            ));
         }
         let cost = s.log_path.as_ref().and_then(|p| {
             self.stats
@@ -950,10 +949,7 @@ impl App {
             (EventKind::User, t("stats.turns")),
             (EventKind::ToolCall, t("stats.calls")),
         ] {
-            ui.label(crate::ui_theme::mono(format!(
-                "{label} · {}",
-                events.iter().filter(|ev| ev.kind == kind).count()
-            )));
+            ui_theme::key_value(ui, label, &events.iter().filter(|ev| ev.kind == kind).count().to_string());
         }
         let mut times = events
             .iter()
@@ -1000,7 +996,7 @@ impl App {
         if s.origin.is_none() {
             self.affinity_ui(ui, s);
         }
-        ui.horizontal_wrapped(|ui| {
+        ui.scope(|ui| {
             if let Some(id) = s.profile_id {
                 let exists = self
                     .core
@@ -1010,21 +1006,10 @@ impl App {
                     .profiles()
                     .iter()
                     .any(|p| p.id == id && p.provider == s.tool);
-                if ui
-                    .add_enabled(
-                        exists,
-                        crate::ui_theme::button_widget(format!(
-                            "{} · {}",
-                            s.account_label.as_deref().unwrap_or(t("ui.unlinked")),
-                            if s.instance.is_some() {
-                                t("sx.launch_profile")
-                            } else {
-                                t("sx.estimated")
-                            }
-                        )),
-                    )
-                    .clicked()
-                {
+                let meta = t(if s.instance.is_some() { "sx.launch_profile" } else { "sx.estimated" });
+                if ui.add_enabled_ui(exists, |ui| {
+                    ui_theme::list_item(ui, s.account_label.as_deref().unwrap_or(t("ui.unlinked")), meta, s.tool.display_name())
+                }).inner.clicked() {
                     self.open_profile(s.tool, id);
                 }
             } else {
@@ -1037,19 +1022,15 @@ impl App {
             (t("sessions.last"), s.last_activity),
         ] {
             if let Some(ts) = value {
-                ui.label(crate::ui_theme::mono(format!(
-                    "{} · {}",
-                    name,
-                    format_local_dt(ts)
-                )));
+                ui_theme::key_value(ui, name, &format_local_dt(ts));
             }
         }
-        ui.label(&s.id);
+        ui_theme::key_value(ui, t("sx.id"), &s.id);
         if let Some(model) = &s.model {
-            ui.label(model);
+            ui_theme::key_value(ui, t("sx.model_name"), model);
         }
         if let Some(dir) = s.project_dir.as_deref() {
-            ui.add(egui::Label::new(dir).wrap());
+            ui_theme::key_value(ui, t("sx.folder"), dir);
             let local = local_project(s, dir);
             if local {
                 self.launch_project(ui, s.tool, dir);
@@ -1633,9 +1614,7 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
     };
     if context || ev.kind == EventKind::Thinking {
         let title = if context { t("sx.context") } else { label };
-        egui::CollapsingHeader::new(ui_theme::mono(format!("{title}   {stamp}")).color(accent))
-            .id_salt(ui.next_auto_id())
-            .show(ui, |ui| original_input(ui, body));
+        ui_theme::section(ui, ui.next_auto_id(), title, &stamp, false, |ui| original_input(ui, body));
         return;
     }
     let prompt = ev.kind == EventKind::User && !matches!(display, Some(Task { .. }));
@@ -1673,25 +1652,15 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
                 if (prompt && body.chars().nth(1500).is_some()) || body.len() > 64 * 1024 {
                     let preview: String = body.chars().take(280).collect();
                     ui.add(egui::Label::new(format!("{preview}…")).wrap());
-                    egui::CollapsingHeader::new(t("sx.full"))
-                        .id_salt(ui.next_auto_id())
-                        .show(ui, render);
+                    ui_theme::section(ui, ui.next_auto_id(), t("sx.full"), "", false, render);
                 } else {
                     render(ui);
                 }
                 if display.is_some() {
-                    egui::CollapsingHeader::new(t("sx.original"))
-                        .id_salt(ui.next_auto_id())
-                        .show(ui, |ui| original_input(ui, &ev.text));
+                    ui_theme::section(ui, ui.next_auto_id(), t("sx.original"), "", false, |ui| original_input(ui, &ev.text));
                 }
                 if let Some(citations) = citations {
-                    egui::CollapsingHeader::new(format!(
-                        "{} ({})",
-                        t("sx.sources"),
-                        citations.entries.len()
-                    ))
-                    .id_salt(ui.next_auto_id())
-                    .show(ui, |ui| {
+                    ui_theme::section(ui, ui.next_auto_id(), t("sx.sources"), &citations.entries.len().to_string(), false, |ui| {
                         for entry in citations.entries {
                             ui.add(
                                 egui::Label::new(RichText::new(entry.source).monospace()).wrap(),

@@ -2,7 +2,7 @@ use super::*;
 use crate::i18n::t as translate;
 use crate::{
     AppCore,
-    quota::{QuotaReport, QuotaState},
+    quota::QuotaReport,
 };
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, Ui};
@@ -670,20 +670,19 @@ impl Dashboard {
         }
     }
     pub fn quota(&self, ui: &mut Ui, id: Uuid, report: &QuotaReport) {
-        let QuotaState::Ok { windows, .. } = &report.state else { return };
         let Some(points) = self.data.quota.get(&id) else { return };
         let now = Utc::now();
-        for w in windows {
+        for w in report.state.counted_windows() {
             let Some(end) = w.reset_at else { continue };
-            let hours = if crate::quota::is_five_hour_label(&w.label) {
+            let hours = if w.kind() == crate::quota::WindowKind::FiveHour {
                 5
-            } else if crate::quota::is_seven_day_label(&w.label) {
+            } else if w.kind() == crate::quota::WindowKind::Weekly {
                 168
             } else {
                 continue;
             };
             let start = end - Duration::hours(hours);
-            if w.disabled || now < start || now >= end {
+            if now < start || now >= end {
                 continue;
             }
             let mut n = Counts::default();

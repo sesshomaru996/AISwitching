@@ -182,6 +182,13 @@ fn parse_window(
         });
 
     Some(QuotaWindow {
+        group: None,
+        description: None,
+        kind: match obj.get("limit_window_seconds").and_then(Value::as_i64) {
+            Some(18000) => Some(super::WindowKind::FiveHour),
+            Some(604800) => Some(super::WindowKind::Weekly),
+            _ => None,
+        },
         label,
         remaining_percent,
         reset_at,

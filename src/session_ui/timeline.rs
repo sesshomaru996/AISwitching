@@ -828,10 +828,7 @@ fn marked_label(ui: &egui::Ui, row: &Row, ev: &SessionEvent) -> String {
 fn activity(ui: &mut egui::Ui, row: &Row, events: &[SessionEvent], open: bool) {
     let ev = &events[row.event];
     let label = marked_label(ui, row, ev);
-    egui::CollapsingHeader::new(RichText::new(label).color(accent(ui, row)))
-        .id_salt(row.event)
-        .default_open(open)
-        .show(ui, |ui| inspector(ui, row, events));
+    crate::ui_theme::section(ui, row.event, &label, "", open, |ui| inspector(ui, row, events));
 }
 
 fn inspector(ui: &mut egui::Ui, row: &Row, events: &[SessionEvent]) {

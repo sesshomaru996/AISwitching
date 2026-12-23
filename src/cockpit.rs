@@ -460,7 +460,7 @@ impl App {
                 "confirm_quota".into(),
                 pid.display_name(),
                 |ui| {
-                    ui.label(ui_theme::mono(text));
+                    ui_theme::key_value(ui, t("seven.routing"), &text);
                 },
                 |ui| {
                     switch = ui.add(ui_theme::primary_button(t("ui.switch"))).clicked();
@@ -504,18 +504,10 @@ impl App {
             .into_iter()
             .flatten()
             {
-                ui.label(v);
+                ui_theme::key_value(ui, t("seven.identity"), v);
             }
         }
-        ui.label(
-            crate::ui_theme::mono(format!(
-                "{} · {} · {}",
-                p.info.auth_kind,
-                t("desk.created"),
-                format_local_dt(p.created_at)
-            ))
-            .small(),
-        );
+        ui_theme::key_value(ui, t("desk.created"), &format!("{} · {}", p.info.auth_kind, format_local_dt(p.created_at)));
         if let Some(origin) = p.info.origin.as_deref() {
             let source = match origin {
                 "local" => t("desk.local"),
@@ -524,7 +516,7 @@ impl App {
                 "backup" => t("ui.import_action"),
                 _ => t("desk.unverified"),
             };
-            ui.small(format!("{}: {source}", t("desk.source")));
+            ui_theme::key_value(ui, t("desk.source"), source);
         }
         let links = self
             .sessions_state
@@ -534,27 +526,25 @@ impl App {
             .iter()
             .filter(|s| s.profile_id == Some(id))
             .count();
-        ui.label(crate::ui_theme::mono(format!("{}: {links}", t("desk.sessions"))).small());
+        ui_theme::key_value(ui, t("desk.sessions"), &links.to_string());
         if let Some(dt) = discovery::expiry(&p.info) {
-            ui.label(crate::ui_theme::mono(format!(
-                "{}: {} · {}",
-                t("desk.expiry"),
+            ui_theme::key_value(ui, t("desk.expiry"), &format!(
+                "{} · {}",
                 format_local_dt(dt),
                 if dt <= Utc::now() {
                     t("desk.expired").into()
                 } else {
                     quota::history::countdown(dt)
                 }
-            )));
+            ));
         }
         if let Some(n) = self.stats.profile_tokens(id) {
-            ui.label(ui_theme::mono(format!(
-                "{}: {} / {} / {}",
-                t("desk.usage"),
+            ui_theme::key_value(ui, t("desk.usage"), &format!(
+                "{} / {} / {}",
                 sessions::format_token_count(n[0]),
                 sessions::format_token_count(n[1]),
                 sessions::format_token_count(n[2])
-            )));
+            ));
         }
         let history: Vec<_> = self
             .core
@@ -569,10 +559,7 @@ impl App {
             .map(|h| format_local_dt(h.from))
             .collect();
         if !history.is_empty() {
-            ui.label(
-                crate::ui_theme::mono(format!("{}: {}", t("desk.switches"), history.join(" · ")))
-                    .small(),
-            );
+            ui_theme::key_value(ui, t("desk.switches"), &history.join(" · "));
         }
         if let Some(e) = entry {
             quota::history::show(ui, e);

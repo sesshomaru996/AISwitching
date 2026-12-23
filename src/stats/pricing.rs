@@ -170,7 +170,7 @@ impl Pricing {
                 time = catalog.fetched_at.with_timezone(&Local).format("%Y-%m-%d %H:%M"),
                 count = catalog.models.len()
             ));
-            ui.collapsing(t("stats.catalog_edit"), |ui| {
+            crate::ui_theme::section(ui, t("stats.catalog_edit"), t("stats.catalog_edit"), "", false, |ui| {
                 ui.add(crate::ui_theme::input(ui, &mut self.filter).hint_text(t("ep.search")));
                 let query = self.filter.trim().to_lowercase();
                 egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {

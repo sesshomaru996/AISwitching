@@ -252,11 +252,11 @@
       block.append(node('strong', '', (names[provider] || provider) + (active ? ' · ' + active.label : '')));
       let hasQuota = false;
       for (const bucket of active?.quota_buckets || []) {
-        if (bucket.disabled || !Number.isFinite(bucket.remaining_percent)) continue;
+        if (bucket.counted === false || bucket.disabled || !Number.isFinite(bucket.remaining_percent)) continue;
         hasQuota = true;
         const value = Math.round(bucket.remaining_percent);
         const line = node('div','quota-head');
-        const pct = node('strong', value < threshold ? 'alert-value' : '', value + '%');
+        const pct = node('strong', bucket.remaining_percent < threshold ? 'alert-value' : '', value + '%');
         line.append(node('span', '', bucket.label), pct);
         block.append(line);
         const points = (bucket.history || []).filter(p => Number.isFinite(p[1]));

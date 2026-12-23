@@ -348,6 +348,189 @@ pub fn state_row(
     }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+pub fn section(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    title: &str,
+    summary: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(id);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), CONTROL), Sense::click());
+    if r.clicked()
+        || r.has_focus()
+            && ui.input(|i| {
+                i.key_pressed(if state.is_open() {
+                    egui::Key::ArrowLeft
+                } else {
+                    egui::Key::ArrowRight
+                })
+            })
+    {
+        state.toggle(ui);
+    }
+    let open = state.is_open();
+    state.store(ui.ctx());
+    r.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::CollapsingHeader,
+            ui.is_enabled(),
+            open,
+            format!(
+                "{title} {summary} {}",
+                t(if open {
+                    "section.expanded"
+                } else {
+                    "section.collapsed"
+                })
+            ),
+        )
+    });
+    let p = palette(ui);
+    let paint = ui.painter();
+    paint.hline(rect.x_range(), rect.top(), Stroke::new(1_f32, p.divider));
+    if r.hovered() || r.has_focus() {
+        paint.rect_filled(rect, RADIUS, p.row_selected);
+    }
+    let center = rect.right_center() - vec2(MD, 0.);
+    let v = egui::Vec2::angled(state.openness(ui.ctx()) * std::f32::consts::FRAC_PI_2) * 4.;
+    for sign in [-1., 1.] {
+        paint.line_segment(
+            [center - v * 0.5 + v.rot90() * sign, center + v * 0.5],
+            Stroke::new(1.6_f32, p.text_muted),
+        );
+    }
+    let mut area = rect;
+    area.max.x -= XL;
+    if !summary.is_empty() {
+        let font = FontId::proportional(SECONDARY);
+        let width = paint
+            .layout_no_wrap(summary.into(), font.clone(), p.text_muted)
+            .size()
+            .x;
+        let mut tail = area;
+        tail.min.x = area.right() - width.min(area.width() * 0.4);
+        cell(
+            ui,
+            tail,
+            summary,
+            font,
+            p.text_muted,
+            egui::Align2::RIGHT_CENTER,
+        );
+        area.max.x = tail.left() - SM;
+    }
+    cell(
+        ui,
+        area,
+        title,
+        FontId::new(BODY, named("semibold")),
+        p.text,
+        egui::Align2::LEFT_CENTER,
+    );
+    r.on_hover_text(format!("{title} {summary}"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if open {
+        ui.add_space((SM - ui.spacing().item_spacing.y).max(0.));
+        ui.push_id(id, body);
+        ui.add_space((SM - ui.spacing().item_spacing.y).max(0.));
+    }
+}
+
+fn pair(ui: &mut Ui, label: &str, value: &str, color: Color32, numeric: bool) {
+    let muted = palette(ui).text_muted;
+    let label_font = FontId::proportional(SECONDARY);
+    let font = if numeric {
+        FontId::monospace(BODY)
+    } else {
+        FontId::proportional(BODY)
+    };
+    let w = |text: &str, font| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font, color)
+            .size()
+            .x
+    };
+    let inline = !label.contains('\n')
+        && !value.contains('\n')
+        && w(label, label_font.clone()) + MD + w(value, font.clone()) <= ui.available_width();
+    let left = RichText::new(label).font(label_font).color(muted);
+    let right = RichText::new(value).font(font).color(color);
+    if inline {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 20.;
+            ui.label(left);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(right);
+            });
+        });
+    } else {
+        ui.add(egui::Label::new(left).wrap());
+        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            ui.add(egui::Label::new(right).wrap());
+        });
+    }
+}
+
+pub fn key_value(ui: &mut Ui, label: &str, value: &str) {
+    pair(
+        ui,
+        label,
+        value,
+        palette(ui).text,
+        value.chars().any(|c| c.is_ascii_digit()),
+    );
+}
+
+pub fn meter(ui: &Ui, rect: Rect, percent: f32, color: Color32) {
+    ui.painter().rect_filled(rect, 2., palette(ui).divider);
+    let width = rect.width() * (percent / 100.).clamp(0., 1.);
+    if width > 0. {
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, vec2(width, rect.height())),
+            2.,
+            color,
+        );
+    }
+}
+
+pub fn meter_row(
+    ui: &mut Ui,
+    label: &str,
+    percent: Option<f32>,
+    reset: &str,
+    threshold: Option<f32>,
+) {
+    let p = palette(ui);
+    let color = match (percent, threshold) {
+        (Some(n), Some(low)) if n < low => p.warning,
+        (Some(_), Some(_)) => p.bar_active,
+        _ => p.text_muted,
+    };
+    let value = percent.map_or_else(|| t("seven.disabled").into(), |n| format!("{n:.0}%"));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = XS;
+        pair(ui, label, &value, color, true);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), XS), Sense::hover());
+        meter(ui, rect, percent.unwrap_or_default(), color);
+        if !reset.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(reset).size(SECONDARY).color(p.text_muted)).wrap(),
+            );
+        }
+    });
+}
+
+pub fn list_item(ui: &mut Ui, title: &str, meta: &str, badge: &str) -> Response {
+    list_row(ui, false, title, badge, meta).on_hover_text(format!("{title}\n{meta} {badge}"))
+}
+
 pub fn section_label(ui: &mut Ui, title: &str) {
     ui.label(semibold(title).size(SECTION));
 }
@@ -407,7 +590,13 @@ pub fn check(ui: &mut Ui, value: &mut bool, label: impl Into<egui::WidgetText>) 
     // The button radius would make a small box look like a radio button.
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
-        for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        for state in [
+            &mut w.noninteractive,
+            &mut w.inactive,
+            &mut w.hovered,
+            &mut w.active,
+            &mut w.open,
+        ] {
             state.corner_radius = 4.into();
         }
         ui.checkbox(value, label)

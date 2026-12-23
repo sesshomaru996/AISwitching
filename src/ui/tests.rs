@@ -394,6 +394,7 @@ fn desktop_controls_are_shared() {
             return;
         }
 
+        assert!(!compact.contains(concat!("Collapsing", "Header")), "{path}");
         for item in [
             "Window", "Modal", "Button", "ComboBox", "TextEdit", "Checkbox",
         ] {
@@ -404,6 +405,7 @@ fn desktop_controls_are_shared() {
             );
         }
         for item in [
+            "collapsing",
             "checkbox",
             "button",
             "text_edit_singleline",
@@ -412,4 +414,81 @@ fn desktop_controls_are_shared() {
             assert!(!compact.contains(&format!(".{item}(")), "{}: {item}", path);
         }
     });
+}
+
+#[test]
+fn narrow_detail_rows_wrap_without_clipping_or_overlap() {
+    let ctx = test_context();
+    for vi in [false, true] {
+        crate::i18n::TEST_VI.set(vi);
+        for scale in [1., 1.5] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280., 900.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let label = crate::i18n::t("seven.group_hint");
+            let value = "long-unbroken-value-0123456789012345678901234567890123456789";
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        key_value(ui, label, value);
+                        key_value(ui, crate::i18n::t("seven.reset"), "15:30");
+                        meter_row(ui, label, Some(11.), "15:30", Some(15.));
+                        meter_row(ui, label, None, "", None);
+                    });
+            });
+            let mut rects: Vec<Rect> = vec![];
+            for shape in out.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    let r = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(
+                        !text.galley.elided && r.left() >= -0.5 && r.right() <= 280.5,
+                        "{r:?}"
+                    );
+                    assert!(
+                        rects.iter().all(|other| !other.intersects(r.shrink(0.5))),
+                        "{r:?} {rects:?}"
+                    );
+                    rects.push(r);
+                }
+            }
+            assert_eq!(rects.len(), 9);
+        }
+    }
+    crate::i18n::TEST_VI.set(false);
+}
+
+#[test]
+fn focused_section_toggles_and_remembers_its_state() {
+    let ctx = test_context();
+    let frame = |key: Option<egui::Key>| {
+        let mut open = false;
+        let mut input = egui::RawInput::default();
+        if let Some(key) = key {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
+                section(ui, "test", "Title", "2", false, |_| open = true);
+            });
+        });
+        open
+    };
+    assert!(!frame(None));
+    assert!(frame(Some(egui::Key::Enter)));
+    assert!(frame(None));
+    assert!(!frame(Some(egui::Key::ArrowLeft)));
 }

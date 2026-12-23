@@ -47,6 +47,8 @@ Statistics starts with seven days. Select total tokens, sessions or API equivale
 
 ## Start from Quota
 
+**Quota** shows 5-hour and weekly allowances side by side. The seven-day axis marks weekly resets. For Antigravity, only enabled limits in the first group with buckets affect alerts, forecasts and switching. Other groups are shown for reference in account details. Check again to refresh older, ungrouped reports.
+
 - **Quota → Import accounts on this PC** reads the current Codex, Claude Code and Antigravity logins once, without prompts. It adds or updates identified OAuth accounts, even if expired, and queues quota checks for added, updated and unchanged accounts, subject to provider pauses. Archived profiles stay archived. Stale fallback files and unknown identities are skipped. Use **Save current account** for API keys and endpoints.
 - **Quota → Import accounts on this PC → Review local logins** checks the three configured CLI homes. Select new accounts to import. **Add account** offers supported CLI login, local capture, endpoints and backups. Explicitly saving OAuth logins can trigger a quota check even with scheduling off.
 - **Settings → Accounts → Local logins** defaults to **Auto import** on new installations. Existing settings keep their detection choice (or **Detect & ask** if missing). Ignored or deleted logins stay skipped across restarts. Choose **Import anyway** to restore one. **Detect & ask** can synchronize a matching login without adding new accounts. **Auto import** also saves new identified OAuth logins after two stable reads, excluding known expired and stale fallback data. **Off** stops periodic detection.

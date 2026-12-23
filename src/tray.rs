@@ -1,10 +1,7 @@
 use crate::{
     instance::WM_APP_ACTIVATE,
     providers::{ALL_PROVIDERS, ProviderId},
-    quota::{
-        cache::{Entry, QuotaCache, stale},
-        is_five_hour_label,
-    },
+    quota::cache::{Entry, QuotaCache, stale},
     store::Profile,
 };
 use chrono::{DateTime, Utc};
@@ -131,9 +128,7 @@ pub fn build_tray_model(
         .filter_map(|p| {
             quotas.get(p.provider, p.id).map(|e| {
                 let text = match &e.report.state {
-                    crate::quota::QuotaState::Ok { windows, .. } => windows
-                        .iter()
-                        .filter(|w| !w.disabled)
+                    crate::quota::QuotaState::Ok { .. } => e.report.state.counted_windows()
                         .map(|w| format!("{:.0}%", w.remaining_percent))
                         .collect::<Vec<_>>()
                         .join(" / "),
@@ -202,7 +197,7 @@ impl TrayModel {
             let mut suffix = String::new();
             let mut line = crate::i18n::t("tray.unchecked").to_owned();
             if let Some(entry) = &tool.quota {
-                if let Some(w) = entry.window().filter(|w| is_five_hour_label(&w.label)) {
+                if let Some(w) = entry.window().filter(|w| w.kind() == crate::quota::WindowKind::FiveHour) {
                     suffix = tr!("tray.percent", percent = format!("{:.0}", w.remaining_percent));
                     if entry.error.is_some() || stale(&entry.report, now) {
                         suffix.push_str(crate::i18n::t("tray.stale"));
@@ -734,6 +729,7 @@ mod tests {
                     plan: None,
                     limit_reached: false,
                     windows: vec![QuotaWindow {
+                        group: None, description: None, kind: None,
                         label: "5h".into(),
                         remaining_percent: 90.,
                         reset_at: Some(now),

@@ -1,4 +1,4 @@
-use super::{QuotaReport, QuotaState, QuotaWindow, is_five_hour_label, select_five_hour_window};
+use super::{QuotaReport, QuotaState, QuotaWindow, select_five_hour_window};
 use crate::{fsutil, logs::mask_secrets, providers::ProviderId};
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -62,8 +62,13 @@ impl QuotaCache {
             Some(bytes) => {
                 let mut cache: Self = serde_json::from_slice(&bytes)?;
                 for entry in cache.0.get_mut(&ProviderId::Agy).into_iter().flat_map(|m| m.values_mut()) {
-                    if !entry.cli_plan && let QuotaState::Ok { plan, .. } = &mut entry.report.state {
-                        *plan = None;
+                    if let QuotaState::Ok { plan, windows, limit_reached } = &mut entry.report.state {
+                        if !entry.cli_plan { *plan = None; }
+                        // Legacy agy reports flattened all groups. Keep history but don't act on them.
+                        if windows.iter().any(|w| w.group.is_none()) {
+                            windows.clear();
+                            *limit_reached = false;
+                        }
                     }
                 }
                 Ok(cache)
@@ -102,6 +107,8 @@ impl QuotaCache {
                 }
                 for w in windows {
                     w.label = mask_secrets(&w.label);
+                    w.group = w.group.as_deref().map(mask_secrets);
+                    w.description = w.description.as_deref().map(mask_secrets);
                 }
             }
             QuotaState::Message(s) | QuotaState::Warning(s) | QuotaState::Error(s) | QuotaState::RateLimited(s) => {
@@ -123,8 +130,7 @@ impl QuotaCache {
 
 pub fn stale(report: &QuotaReport, now: DateTime<Utc>) -> bool {
     now - report.fetched_at > Duration::hours(1)
-        || matches!(&report.state, QuotaState::Ok { windows, .. }
-            if windows.iter().any(|w| w.reset_at.is_some_and(|reset| reset <= now)))
+        || report.state.counted_windows().any(|w| w.reset_at.is_some_and(|reset| reset <= now))
 }
 
 fn age(report: &QuotaReport, now: DateTime<Utc>) -> String {
@@ -143,10 +149,7 @@ fn age(report: &QuotaReport, now: DateTime<Utc>) -> String {
 
 impl Entry {
     pub fn window(&self) -> Option<&QuotaWindow> {
-        match &self.report.state {
-            QuotaState::Ok { windows, .. } => select_five_hour_window(windows).filter(|w| !w.disabled),
-            _ => None,
-        }
+        select_five_hour_window(self.report.state.primary_windows())
     }
 
     pub fn age(&self, now: DateTime<Utc>) -> String {
@@ -159,7 +162,7 @@ impl Entry {
 
     pub fn summary(&self, pid: ProviderId) -> String {
         if let Some(w) = self.window() {
-            let label = if is_five_hour_label(&w.label) { crate::i18n::t("quota.cache.short").to_owned() } else { crate::i18n::relocalize(&w.label) };
+            let label = if w.kind() == crate::quota::WindowKind::FiveHour { crate::i18n::t("quota.cache.short").to_owned() } else { crate::i18n::relocalize(&w.label) };
             let mut text = format!("{}: {:.0}%", label, w.remaining_percent);
             if let Some(reset) = w.reset_at {
                 text.push_str(&tr!("quota.cache.reset", time = reset.with_timezone(&Local).format("%H:%M")));
@@ -191,6 +194,7 @@ mod tests {
             plan: None,
             limit_reached: false,
             windows: vec![QuotaWindow {
+                group: None, description: None, kind: None,
                 label: crate::i18n::t("quota.claude.five_hours").into(),
                 remaining_percent: 90.,
                 reset_at: Some(Utc::now() + Duration::minutes(15)),
@@ -200,12 +204,16 @@ mod tests {
     }
 
     #[test]
-    fn migration_discards_only_unverified_antigravity_plans() {
+    fn migration_keeps_verified_plans_and_ignores_ungrouped_antigravity_limits() {
         let dir = fsutil::TestDir::new();
         let mut cache = QuotaCache::default();
         let id = Uuid::new_v4();
         let mut report = sample();
-        if let QuotaState::Ok { plan, .. } = &mut report.state { *plan = Some("FREE".into()); }
+        if let QuotaState::Ok { plan, windows, limit_reached } = &mut report.state {
+            *plan = Some("FREE".into());
+            windows[0].remaining_percent = 0.;
+            *limit_reached = true;
+        }
         for verified in [false, true] {
             cache.record(ProviderId::Agy, id, report.clone());
             cache.0.get_mut(&ProviderId::Agy).unwrap().get_mut(&id).unwrap().cli_plan = verified;
@@ -214,7 +222,10 @@ mod tests {
             let QuotaState::Ok { plan, windows, .. } = &loaded.get(ProviderId::Agy, id).unwrap().report.state
                 else { panic!() };
             assert_eq!(plan.is_some(), verified);
-            assert_eq!(windows.len(), 1);
+            assert!(windows.is_empty());
+            let entry = loaded.get(ProviderId::Agy, id).unwrap();
+            assert!(!entry.report.state.needs_attention(15.));
+            assert!(entry.window().is_none());
         }
     }
 

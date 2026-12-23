@@ -261,13 +261,13 @@ impl Dashboard {
             }
         }
         if !self.privacy {
-            ui.collapsing(tr!("stats.marks", count = r.marks.len()), |ui| {
+            crate::ui_theme::section(ui, "marks", &tr!("stats.marks", count = r.marks.len()), "", false, |ui| {
                 for (_, s) in &r.marks {
                     ui.label(s);
                 }
             });
         }
-        ui.collapsing(translate("stats.notes"), |ui| {
+        crate::ui_theme::section(ui, translate("stats.notes"), translate("stats.notes"), "", false, |ui| {
             ui.label(
                 crate::ui_theme::mono(tr!(
                     "stats.avg",
@@ -357,7 +357,7 @@ impl Dashboard {
                     });
                     ui.add(egui::ProgressBar::new(fraction as f32).desired_height(6.).fill(chart_color(ui)));
                     if self.page != 0 {
-                        ui.collapsing(translate("stats.detail"), |ui| details(ui, s));
+                        crate::ui_theme::section(ui, translate("stats.detail"), translate("stats.detail"), "", false, |ui| details(ui, s));
                     }
                     ui.add_space(5.);
                 });
@@ -398,7 +398,7 @@ impl Dashboard {
                     }
                 }
             });
-            ui.push_id(id, |ui| ui.collapsing(translate("stats.detail"), |ui| details(ui, sum)));
+            ui.push_id(id, |ui| crate::ui_theme::section(ui, translate("stats.detail"), translate("stats.detail"), "", false, |ui| details(ui, sum)));
         }
     }
 }
@@ -530,11 +530,9 @@ fn sessions_link(ui: &mut Ui, sum: &Sum, action: &mut Option<Action>) {
 }
 
 fn details(ui: &mut Ui, sum: &Sum) {
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in metrics().iter().enumerate() {
-            ui.label(crate::ui_theme::mono(format!("{label}: {}", sum.label(i))));
-        }
-    });
+    for (i, label) in metrics().iter().enumerate() {
+        ui_theme::key_value(ui, label, &sum.label(i));
+    }
 }
 
 fn delta(current: Option<f64>, previous: Option<f64>) -> String {
@@ -653,7 +651,7 @@ fn totals(ui: &mut Ui, r: &Report, action: &mut Option<Action>) {
             );
         }
     });
-    ui.collapsing(translate("stats.detail"), |ui| details(ui, &r.total));
+    crate::ui_theme::section(ui, translate("stats.detail"), translate("stats.detail"), "", false, |ui| details(ui, &r.total));
 }
 
 fn daily(
@@ -973,8 +971,8 @@ fn trend(ui: &mut Ui, r: &Report, m: usize, privacy: bool, action: &mut Option<A
             let label = |s: Option<&Sum>| s.map_or("—".into(), |s| s.label(m));
             resp.clone().on_hover_ui(|ui| {
                 ui.label(crate::ui_theme::semibold(format!("{key} · {}", metrics()[m])));
-                ui.label(crate::ui_theme::mono(format!("{}: {}", translate("stats.previous"), label(prior))));
-                ui.label(crate::ui_theme::mono(format!("{}: {}", translate("stats.current"), label(now))));
+                ui_theme::key_value(ui, translate("stats.previous"), &label(prior));
+                ui_theme::key_value(ui, translate("stats.current"), &label(now));
                 if !privacy {
                     let count = r.marks.iter().filter(|(period, _)| period == key).count();
                     if count > 0 { ui.label(crate::ui_theme::mono(tr!("stats.marks", count = count))); }
@@ -997,7 +995,7 @@ fn trend(ui: &mut Ui, r: &Report, m: usize, privacy: bool, action: &mut Option<A
             key, egui::FontId::monospace(12.), p.text_muted);
     }
     ui.add_space(6.);
-    ui.collapsing(translate("stats.period_table"), |ui| {
+    crate::ui_theme::section(ui, translate("stats.period_table"), translate("stats.period_table"), "", false, |ui| {
         for &key in keys {
             ui.horizontal_wrapped(|ui| {
                 ui.label(key);
@@ -1110,7 +1108,7 @@ fn activity(ui: &mut Ui, r: &Report, m: usize, range: (NaiveDate, NaiveDate), ac
             }
         });
     }
-    ui.collapsing(translate("stats.period_table"), |ui| {
+    crate::ui_theme::section(ui, translate("stats.period_table"), translate("stats.period_table"), "", false, |ui| {
         for (date, s) in r.days.range(start..=end) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::ui_theme::mono(format!("{date} · {}", s.label(m))));

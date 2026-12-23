@@ -135,7 +135,7 @@ impl App {
         let mut forget = false;
         let mut save = false;
         let mut launch = false;
-        ui.collapsing(t("desk.launch"), |ui| {
+        crate::ui_theme::section(ui, t("desk.launch"), t("desk.launch"), "", false, |ui| {
             ui.small(path);
             ui.small(t("desk.isolation"));
             crate::ui_theme::combo(&key)
@@ -214,8 +214,8 @@ impl App {
                 let Some(id) = id.filter(|v| Some(*v) != current) else { continue };
                 let account = name(Some(id));
                 let quota = c.quotas.get(pid, id).and_then(|entry| match &entry.report.state {
-                    QuotaState::Ok { windows, .. } if entry.error.is_none() && !quota::cache::stale(&entry.report, Utc::now()) =>
-                        Some(windows.iter().filter(|w| !w.disabled).map(|w| format!("{} {:.0}%",w.label,w.remaining_percent)).collect::<Vec<_>>().join(" · ")),
+                    QuotaState::Ok { .. } if entry.error.is_none() && !quota::cache::stale(&entry.report, Utc::now()) =>
+                        Some(entry.report.state.counted_windows().map(|w| format!("{} {:.0}%",w.label,w.remaining_percent)).collect::<Vec<_>>().join(" · ")),
                     _ => None,
                 });
                 ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {} {}", t(label), account.as_deref().unwrap_or(t("ui.unlinked")), quota.unwrap_or_default()));

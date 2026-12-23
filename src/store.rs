@@ -789,14 +789,13 @@ pub fn quota_remaining_score(report: Option<&QuotaReport>) -> Option<f32> {
     let report = report?;
     match &report.state {
         QuotaState::Ok {
-            windows,
             limit_reached,
             ..
         } => {
             if *limit_reached {
                 Some(0.0)
             } else {
-                select_five_hour_window(windows).map(|w| w.remaining_percent.clamp(0.0, 100.0))
+                select_five_hour_window(report.state.primary_windows()).map(|w| w.remaining_percent.clamp(0.0, 100.0))
             }
         }
         QuotaState::Message(_) | QuotaState::Warning(_) | QuotaState::RateLimited(_) | QuotaState::Error(_) => None,
@@ -859,7 +858,7 @@ pub fn filter_and_sort_profiles<'a>(
         }
         ProfileSort::ResetAsc => list.sort_by_key(|p| {
             let at=quotas.get(&p.id).and_then(|r|match &r.state {
-                QuotaState::Ok{windows,..}=>windows.iter().filter(|w|!w.disabled).filter_map(|w|w.reset_at).min(),
+                state @ QuotaState::Ok{..}=>state.counted_windows().filter_map(|w|w.reset_at).min(),
                 _=>None,
             });
             (at.is_none(),at)
@@ -1218,6 +1217,7 @@ mod tests {
             QuotaReport::now(QuotaState::Ok {
                 plan: None,
                 windows: vec![QuotaWindow {
+                    group: None, description: None, kind: None,
                     label: crate::i18n::t("quota.claude.five_hours").into(),
                     remaining_percent: 85.0,
                     reset_at: None,
@@ -1231,6 +1231,7 @@ mod tests {
             QuotaReport::now(QuotaState::Ok {
                 plan: None,
                 windows: vec![QuotaWindow {
+                    group: None, description: None, kind: None,
                     label: crate::i18n::t("quota.claude.five_hours").into(),
                     remaining_percent: 25.0,
                     reset_at: None,

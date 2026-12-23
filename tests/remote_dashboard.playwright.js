@@ -17,7 +17,8 @@ async page => {
   });
   const providers = {codex:[{id:'demo', label:'Workspace', active:true, plan:'Pro',health:['HTTP 401'],
     eligible:true, checking:false, checked_at:now, quota_buckets:[{label:'5h', remaining_percent:42,
-      history:[[1700000000,61],[1700000060,42]], disabled:false}]}], claude:[], agy:[]};
+      history:[[1700000000,61],[1700000060,42]], disabled:false},
+      {label:'Weekly', group:'Display only', counted:false, remaining_percent:0, disabled:false}]}], claude:[], agy:[]};
   const session = {tool:'codex', id:'fixture', title:'Check appearance', status:'Running',
     activity:'Tool', execution:'Live · cargo test', at:now, project_dir:'D:/projects', can_send:true};
   const cap = {model:true, effort:['low','medium','high','xhigh'],

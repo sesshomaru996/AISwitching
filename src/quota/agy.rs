@@ -312,12 +312,17 @@ pub fn parse_usage(raw: &str) -> QuotaState {
     };
 
     let mut windows = Vec::new();
-    for group in groups {
+    for (index, group) in groups.iter().enumerate() {
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
+        let group_name = group["name"].as_str().filter(|s| !s.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| format!("{} {}", crate::i18n::t("quota.agy.bucket"), index + 1));
+        let description = group["description"].as_str().map(str::to_owned);
+        let primary = windows.is_empty() && !buckets.is_empty();
         for bucket in buckets {
-            let Some(frac) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+            let disabled = bucket["disabled"].as_bool().unwrap_or(false);
+            let Some(frac) = bucket["remaining_fraction"].as_f64().or(disabled.then_some(0.)) else {
                 continue;
             };
             let remaining_percent = (frac * 100.0).clamp(0.0, 100.0) as f32;
@@ -333,8 +338,16 @@ pub fn parse_usage(raw: &str) -> QuotaState {
                 _ => name.to_owned(),
             };
             let reset_at = bucket.get("reset_time").and_then(parse_reset_time);
-            let disabled = bucket.get("disabled").and_then(Value::as_bool).unwrap_or(false);
-            windows.push(QuotaWindow { label, remaining_percent, reset_at, disabled });
+            let kind = window.into_iter().chain(bucket["id"].as_str())
+                .map(super::WindowKind::parse).find(|k| *k != super::WindowKind::Other)
+                .or_else(|| window.map(|_| super::WindowKind::Other));
+            windows.push(QuotaWindow {
+                group: Some(group_name.clone()), description: description.clone(), kind,
+                label, remaining_percent, reset_at, disabled,
+            });
+        }
+        if primary && windows.is_empty() {
+            break;
         }
     }
 
@@ -342,16 +355,20 @@ pub fn parse_usage(raw: &str) -> QuotaState {
         return QuotaState::Error(crate::i18n::t("quota.agy.read").into());
     }
 
-    let limit_reached = windows.iter().any(|w| !w.disabled && w.remaining_percent <= 0.0);
-    QuotaState::Ok {
+    let mut state = QuotaState::Ok {
         plan: value
             .pointer("/command/data")
             .and_then(tier)
             .or_else(|| value.get("data").and_then(tier))
             .or_else(|| tier(&value)),
         windows,
-        limit_reached,
+        limit_reached: false,
+    };
+    let reached = state.counted_windows().any(|w| w.remaining_percent == 0.);
+    if let QuotaState::Ok { limit_reached, .. } = &mut state {
+        *limit_reached = reached;
     }
+    state
 }
 
 fn parse_reset_time(val: &Value) -> Option<DateTime<Utc>> {

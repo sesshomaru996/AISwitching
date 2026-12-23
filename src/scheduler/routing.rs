@@ -128,11 +128,18 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
     if !groups.is_empty() {
         ui.add_space(6.0);
         ui.scope(|ui| {
-            ui.collapsing(t("route.groups"), |ui| {
-                for name in groups {
-                    group_controls(ui, policy, name, settings.low_quota_threshold_percent);
-                }
-            });
+            crate::ui_theme::section(
+                ui,
+                "route.groups",
+                t("route.groups"),
+                &groups.len().to_string(),
+                false,
+                |ui| {
+                    for name in groups {
+                        group_controls(ui, policy, name, settings.low_quota_threshold_percent);
+                    }
+                },
+            );
         });
     }
     let auto = policy.mode == SwitchMode::Automatic
@@ -146,18 +153,25 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             ui,
             crate::ui_theme::Tone::Info,
             t("scheduler.optin"),
-            None,None);
+            None,
+            None,
+        );
     }
     ui.add_space(6.0);
     ui.scope(|ui| {
-        egui::CollapsingHeader::new(t("route.order"))
-            .default_open(auto)
-            .show(ui, |ui| {
+        crate::ui_theme::section(
+            ui,
+            "order",
+            t("route.order"),
+            &oauth.clone().count().to_string(),
+            auto,
+            |ui| {
                 ui.small(t("route.order_hint"));
                 for profile in oauth {
                     profile_controls(ui, policy, profile, auto);
                 }
-            });
+            },
+        );
     });
 }
 
@@ -173,7 +187,7 @@ fn fresh<'a>(
     p: &Profile,
     quotas: &'a QuotaCache,
     now: DateTime<Utc>,
-) -> Result<(&'a [QuotaWindow], bool), &'static str> {
+) -> Result<(Vec<&'a QuotaWindow>, bool), &'static str> {
     if crate::discovery::expiry(&p.info).is_some_and(|at| at <= now) {
         return Err("desk.expired");
     }
@@ -188,28 +202,28 @@ fn fresh<'a>(
 
 fn rank(
     strategy: Strategy,
-    windows: &[QuotaWindow],
+    windows: &[&QuotaWindow],
     average: f32,
     now: DateTime<Utc>,
     priority: u8,
     offset: usize,
 ) -> f64 {
-    let enabled = windows.iter().filter(|w| !w.disabled);
+    let enabled = windows.iter();
     match strategy {
         Strategy::Balanced => 0.,
         Strategy::SmartReset => {
             // A short rolling window must not outrank an expiring weekly allowance.
             let weekly = enabled
                 .clone()
-                .any(|w| crate::quota::is_seven_day_label(&w.label));
+                .any(|w| w.kind() == crate::quota::WindowKind::Weekly);
             enabled
-                .filter(|w| !weekly || crate::quota::is_seven_day_label(&w.label))
+                .filter(|w| !weekly || w.kind() == crate::quota::WindowKind::Weekly)
                 .filter_map(|w| w.reset_at)
                 .min()
                 .map_or(f64::NEG_INFINITY, |at| -(at - now).num_seconds() as f64)
         }
         Strategy::Pace => enabled
-            .filter(|w| crate::quota::is_seven_day_label(&w.label))
+            .filter(|w| w.kind() == crate::quota::WindowKind::Weekly)
             .filter_map(|w| {
                 Some(
                     f64::from(w.remaining_percent) * 3600.
@@ -262,7 +276,6 @@ pub(super) fn evaluate(
     let threshold = settings.threshold(active);
     let remaining = source
         .iter()
-        .filter(|w| !w.disabled)
         .map(|w| w.remaining_percent)
         .reduce(f32::min)
         .unwrap();
@@ -291,10 +304,11 @@ pub(super) fn evaluate(
             if exhausted {
                 return Err("route.empty");
             }
-            if source.iter().filter(|w| !w.disabled).any(|w| {
+            if source.iter().any(|w| {
                 !windows.iter().any(|other| {
-                    !other.disabled
-                        && (w.label == other.label
+                    w.group == other.group
+                        && w.kind() == other.kind()
+                        && (w.kind() != crate::quota::WindowKind::Other
                             || crate::i18n::relocalize(&other.label)
                                 == crate::i18n::relocalize(&w.label))
                 })
@@ -304,7 +318,7 @@ pub(super) fn evaluate(
             let mut minimum = 100_f32;
             let mut total = 0.;
             let mut n = 0;
-            for window in windows.iter().filter(|w| !w.disabled) {
+            for window in windows.iter() {
                 minimum = minimum.min(window.remaining_percent);
                 total += window.remaining_percent;
                 n += 1;
@@ -316,7 +330,7 @@ pub(super) fn evaluate(
             let priority = policy.priorities.get(&id).copied().unwrap_or(50);
             let score = rank(
                 settings.strategy(active),
-                windows,
+                &windows,
                 average,
                 now,
                 priority,
@@ -403,35 +417,34 @@ pub struct Pool {
 
 impl Pool {
     pub fn show(&self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_theme::semibold(t("route.pool")));
-            ui.label(crate::ui_theme::mono(&self.summary));
-        });
+        crate::ui_theme::key_value(ui, t("route.pool"), &self.summary);
         if let Some(reset) = self.resets.first() {
-            ui.label(crate::ui_theme::mono(format!("{} · {reset}", t("route.next"))).small());
+            crate::ui_theme::key_value(ui, t("route.next"), reset);
         }
-        ui.collapsing(t("route.preview"), |ui| {
-            ui.label(crate::ui_theme::semibold(&self.decision));
-            for line in &self.accounts {
-                ui.label(crate::ui_theme::mono(line));
-            }
-            if !self.averages.is_empty() {
-                ui.small(t("route.average"));
-                for line in &self.averages {
-                    ui.label(crate::ui_theme::mono(line));
+        crate::ui_theme::section(
+            ui,
+            t("route.preview"),
+            t("route.preview"),
+            "",
+            false,
+            |ui| {
+                ui.label(crate::ui_theme::semibold(&self.decision));
+                for (heading, lines) in [
+                    ("", &self.accounts),
+                    (t("route.average"), &self.averages),
+                    (t("route.upcoming"), &self.resets),
+                    (t("route.history"), &self.history),
+                ] {
+                    if !lines.is_empty() && !heading.is_empty() {
+                        ui.label(crate::ui_theme::semibold(heading));
+                    }
+                    for line in lines {
+                        let (label, value) = line.split_once(" · ").unwrap_or((heading, line));
+                        crate::ui_theme::key_value(ui, label, value);
+                    }
                 }
-            }
-            if !self.resets.is_empty() {
-                ui.small(t("route.upcoming"));
-                for line in &self.resets {
-                    ui.label(crate::ui_theme::mono(line));
-                }
-            }
-            ui.small(t("route.history"));
-            for line in &self.history {
-                ui.label(crate::ui_theme::mono(line));
-            }
-        });
+            },
+        );
     }
 }
 
@@ -474,9 +487,13 @@ pub fn pool(core: &AppCore, pid: ProviderId) -> Option<Pool> {
                 let entry = core.quotas.get(pid, p.id);
                 let plan = crate::logs::mask_secrets(cockpit::plan_label(p, entry));
                 let mut minimum = 100_f32;
-                for w in windows.iter().filter(|w| !w.disabled) {
+                for w in windows.iter() {
                     minimum = minimum.min(w.remaining_percent);
-                    let key = crate::logs::mask_secrets(&crate::i18n::relocalize(&w.label));
+                    let label = crate::i18n::relocalize(&w.label);
+                    let key = crate::logs::mask_secrets(&match &w.group {
+                        Some(group) => format!("{group} · {label}"),
+                        None => label,
+                    });
                     values.push(format!("{key} {:.0}%", w.remaining_percent));
                     if let Some(estimate) = entry.and_then(|e| e.history.estimate(w, now)) {
                         values.push(estimate);
@@ -631,6 +648,7 @@ fn group_controls(ui: &mut egui::Ui, policy: &mut super::Policy, name: &String, 
 }
 fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Profile, auto: bool) {
     ui.push_id(profile.id, |ui| {
+        crate::ui_theme::key_value(ui, profile.provider.display_name(), profile.display_name());
         ui.horizontal_wrapped(|ui| {
             let id = profile.id;
             let mut priority = policy.priorities.get(&id).copied().unwrap_or(50);
@@ -655,9 +673,7 @@ fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Pro
             }
             if auto && profile.provider != ProviderId::Agy && !manual {
                 let mut selected = policy.allowed.contains(&id);
-                if crate::ui_theme::check(ui, &mut selected, t("scheduler.automatic"))
-                    .changed()
-                {
+                if crate::ui_theme::check(ui, &mut selected, t("scheduler.automatic")).changed() {
                     if selected {
                         policy.allowed.insert(id);
                     } else {
@@ -665,11 +681,6 @@ fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Pro
                     }
                 }
             }
-            ui.label(format!(
-                "{} · {}",
-                profile.provider.display_name(),
-                profile.display_name()
-            ));
         });
     });
 }

@@ -17,6 +17,12 @@ pub const TIMEOUT_SECS: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuotaWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WindowKind>,
     pub label: String,
     pub remaining_percent: f32,
     pub reset_at: Option<DateTime<Utc>>,
@@ -42,6 +48,52 @@ pub struct QuotaReport {
     pub fetched_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WindowKind { FiveHour, Weekly, Other }
+
+impl WindowKind {
+    fn parse(value: &str) -> Self {
+        let lower = value.to_ascii_lowercase();
+        if is_five_hour_label(value) || lower.contains("five hour") {
+            Self::FiveHour
+        } else if is_seven_day_label(value) || lower.contains("seven_day")
+            || lower.starts_with("7 day") || lower.contains("(7 day")
+            || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| matches!(s, "weekly" | "week" | "7d" | "168h")) {
+            Self::Weekly
+        } else {
+            Self::Other
+        }
+    }
+}
+
+impl QuotaWindow {
+    pub fn kind(&self) -> WindowKind {
+        self.kind.unwrap_or_else(|| WindowKind::parse(&self.label))
+    }
+}
+
+impl QuotaState {
+    pub fn primary_windows(&self) -> &[QuotaWindow] {
+        let Self::Ok { windows, .. } = self else { return &[] };
+        let Some(first) = windows.first() else { return &[] };
+        let end = windows.iter().position(|w| w.group != first.group).unwrap_or(windows.len());
+        &windows[..end]
+    }
+
+    pub fn counts(&self, window: &QuotaWindow) -> bool {
+        self.counted_windows().any(|w| std::ptr::eq(w, window))
+    }
+
+    pub fn counted_windows(&self) -> impl Iterator<Item = &QuotaWindow> + Clone {
+        self.primary_windows().iter().filter(|w| !w.disabled)
+    }
+
+    pub fn needs_attention(&self, threshold: f32) -> bool {
+        matches!(self, Self::Ok { limit_reached: true, .. })
+            || self.counted_windows().any(|w| w.remaining_percent < threshold)
+    }
 }
 
 impl QuotaReport {
@@ -126,9 +178,8 @@ pub fn is_snapshot_token_expired(snapshot: &Snapshot, now: DateTime<Utc>) -> boo
 pub fn select_five_hour_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
     windows
         .iter()
-        .find(|w| !w.disabled && is_five_hour_label(&w.label))
+        .find(|w| !w.disabled && w.kind() == WindowKind::FiveHour)
         .or_else(|| windows.iter().find(|w| !w.disabled))
-        .or_else(|| windows.first())
 }
 
 pub fn is_seven_day_label(label: &str) -> bool {
@@ -250,12 +301,14 @@ mod tests {
     fn selects_five_hour_window_with_fallback() {
         let windows = vec![
             QuotaWindow {
+                group: None, description: None, kind: None,
                 label: crate::i18n::t("quota.codex.weekly").into(),
                 remaining_percent: 40.0,
                 reset_at: None,
                 disabled: false,
             },
             QuotaWindow {
+                group: None, description: None, kind: None,
                 label: crate::i18n::t("quota.claude.five_hours").into(),
                 remaining_percent: 72.0,
                 reset_at: None,
@@ -266,12 +319,14 @@ mod tests {
 
         let agy_windows = vec![
             QuotaWindow {
+                group: None, description: None, kind: None,
                 label: "Disabled (5h)".into(),
                 remaining_percent: 0.0,
                 reset_at: None,
                 disabled: true,
             },
             QuotaWindow {
+                group: None, description: None, kind: None,
                 label: "Gemini Pro (5h)".into(),
                 remaining_percent: 85.0,
                 reset_at: None,
@@ -284,6 +339,7 @@ mod tests {
         );
 
         let fallback_windows = vec![QuotaWindow {
+            group: None, description: None, kind: None,
             label: crate::i18n::t("quota.claude.seven_days").into(),
             remaining_percent: 60.0,
             reset_at: None,

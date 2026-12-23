@@ -81,13 +81,14 @@ pub struct Suggestion {
 fn usable_windows(
     entry: &cache::Entry,
     now: DateTime<Utc>,
-) -> Option<(&[crate::quota::QuotaWindow], bool)> {
+) -> Option<(Vec<&crate::quota::QuotaWindow>, bool)> {
     if entry.error.is_some() || entry.report.fetched_at > now || cache::stale(&entry.report, now) {
         return None;
     }
-    let QuotaState::Ok { windows, limit_reached, .. } = &entry.report.state else { return None };
-    if !windows.iter().any(|w| !w.disabled)
-        || windows.iter().any(|w| !w.disabled && !(0.0..=100.0).contains(&w.remaining_percent))
+    let QuotaState::Ok { limit_reached, .. } = &entry.report.state else { return None };
+    let windows: Vec<_> = entry.report.state.counted_windows().collect();
+    if windows.is_empty()
+        || windows.iter().any(|w| !(0.0..=100.0).contains(&w.remaining_percent))
     {
         return None;
     }
@@ -108,7 +109,7 @@ pub fn recommend(
 pub struct SchedulerState {
     decisions: VecDeque<routing::Record>,
     pub providers: HashMap<ProviderId, ProviderScheduleState>,
-    pub alerted_low_windows: HashMap<(Uuid, String), Option<DateTime<Utc>>>,
+    pub alerted_low_windows: HashMap<(Uuid, Option<String>, String), Option<DateTime<Utc>>>,
     profiles: HashMap<Uuid, ProviderScheduleState>,
     queues: HashMap<ProviderId, VecDeque<(Uuid, bool)>>,
     pub pending: HashMap<ProviderId, (Uuid, SwitchMode)>,
@@ -184,16 +185,11 @@ impl SchedulerState {
         }
         let mut minutes = i64::from(settings.quota_interval_minutes);
         if settings.quota_policy.adaptive {
-            if let QuotaState::Ok { windows, .. } = &latest.state {
-                if windows
-                    .iter()
-                    .any(|w| !w.disabled && w.reset_at.is_some_and(|at| at > last && at <= now))
-                {
+            if let QuotaState::Ok { .. } = &latest.state {
+                if latest.state.counted_windows().any(|w| w.reset_at.is_some_and(|at| at > last && at <= now)) {
                     return true;
                 }
-                let low = windows.iter().any(|w| {
-                    !w.disabled && w.remaining_percent < settings.threshold(profile.id)
-                });
+                let low = latest.state.counted_windows().any(|w| w.remaining_percent < settings.threshold(profile.id));
                 minutes = if !active {
                     minutes.max(60)
                 } else if !running {
@@ -240,17 +236,10 @@ impl SchedulerState {
         if !settings.low_quota_alert_enabled || settings.muted(profile.id) {
             return Vec::new();
         }
-        let QuotaState::Ok { windows, .. } = &report.state else {
-            return Vec::new();
-        };
         let threshold = settings.threshold(profile.id);
         let mut alerts = Vec::new();
-
-        for window in windows {
-            if window.disabled {
-                continue;
-            }
-            let key = (profile.id, window.label.clone());
+        for window in report.state.counted_windows() {
+            let key = (profile.id, window.group.clone(), window.label.clone());
             if window.remaining_percent < threshold {
                 let already_alerted = self
                     .alerted_low_windows
@@ -353,6 +342,7 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(i, &remaining_percent)| QuotaWindow {
+                        group: None, description: None, kind: None,
                         label: i.to_string(),
                         remaining_percent,
                         reset_at: Some(at + Duration::hours(5)),
@@ -362,6 +352,45 @@ mod tests {
                 limit_reached: false,
             })
         }
+    }
+
+    #[test]
+    fn agy_only_first_nonempty_group_drives_alerts_and_routing() {
+        let profiles = ["A", "B"].map(|n| make_profile(ProviderId::Agy, n, "oauth"));
+        let a = &profiles[0];
+        let settings = AppSettings {
+            low_quota_alert_enabled: true, low_quota_threshold_percent: 15, ..Default::default()
+        };
+        let mut scheduler = SchedulerState::default();
+        let mut cache = QuotaCache::default();
+        let now = Utc::now();
+        let sample = |weekly: f32, name: &str| QuotaReport {
+            fetched_at: now,
+            ..QuotaReport::now(crate::quota::agy::parse_usage(&serde_json::json!({
+                "command":{"data":{"groups":[{"buckets":[]},
+                    {"name":name,"buckets":[
+                        {"id":"gemini-weekly","name":"Weekly","remaining_fraction":weekly},
+                        {"window":"5h","name":"Rolling","remaining_fraction":0.9},
+                        {"disabled":true,"remaining_fraction":0}]},
+                    {"name":"Claude and GPT models","buckets":[
+                        {"window":"weekly","name":"Weekly","remaining_fraction":0},
+                        {"window":"5h","disabled":true}]}]}}
+            }).to_string()))
+        };
+        for (weekly, low) in [(0.11, true), (0.5, false)] {
+            let r = sample(weekly, "Gemini Models");
+            assert!(matches!(r.state, QuotaState::Ok { limit_reached: false, .. }));
+            assert_eq!(r.state.needs_attention(15.), low);
+            let alerts = scheduler.evaluate_low_quota_alerts(a, &r, &settings);
+            assert_eq!(alerts.len(), usize::from(low));
+            if low { assert_eq!(alerts[0].remaining_percent, 11.); }
+            cache.record(a.provider, a.id, r);
+            for group in ["Different", "Gemini Models"] {
+                cache.record(a.provider, profiles[1].id, sample(0.7, group));
+                assert_eq!(recommend(&profiles, &cache, a.id, &settings, now).is_some(), low && group == "Gemini Models");
+            }
+        }
+        assert!(matches!(sample(0., "Gemini Models").state, QuotaState::Ok { limit_reached: true, .. }));
     }
 
     #[test]
@@ -604,6 +633,7 @@ mod tests {
         let low_report = QuotaReport::now(QuotaState::Ok {
             plan: Some("plus".into()),
             windows: vec![QuotaWindow {
+                group: None, description: None, kind: None,
                 label: "5h".into(),
                 remaining_percent: 12.0,
                 reset_at: Some(reset_1),
@@ -627,6 +657,7 @@ mod tests {
         let ok_report = QuotaReport::now(QuotaState::Ok {
             plan: Some("plus".into()),
             windows: vec![QuotaWindow {
+                group: None, description: None, kind: None,
                 label: "5h".into(),
                 remaining_percent: 80.0,
                 reset_at: Some(reset_1),

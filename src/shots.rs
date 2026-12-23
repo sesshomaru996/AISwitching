@@ -27,6 +27,10 @@ fn scenes() -> Vec<Scene> {
     let quota = |app: &mut App| app.page = ActivePage::Quota;
     let mut all = vec![];
     for (name, size, dark, scale) in [
+        ("quota-en-1500", [1500., 900.], false, 1.),
+        ("quota-agy-dark", [1400., 1000.], true, 1.),
+        ("quota-agy-light", [1400., 1000.], false, 1.),
+        ("quota-sections", [1500., 1800.], true, 1.),
         ("dark", [1400., 880.], true, 1.),
         ("light", [1400., 880.], false, 1.),
         ("dark-150", [1240., 760.], true, 1.5),
@@ -295,6 +299,17 @@ fn prepare(app: &mut App, scene: &Scene) {
     app.session_workspace.send_confirm = false;
     app.desk.palette = false;
     app.desk.schedule.overlay = false;
+    app.desk.schedule.expand_sections = scene.name == "quota-sections";
+    if scene.name.starts_with("quota-agy") || app.desk.schedule.expand_sections {
+        let pid = if app.desk.schedule.expand_sections {
+            ProviderId::Claude
+        } else {
+            ProviderId::Agy
+        };
+        app.desk.detail = app.core.lock().unwrap().displayed_active_id(pid);
+    } else if scene.name == "dark" {
+        app.desk.detail = None;
+    }
     if scene.name.starts_with("settings") {
         app.page = ActivePage::Settings;
     }
@@ -348,6 +363,9 @@ pub(super) fn seed(app: &App, profiles: &[Profile]) {
     let now = Utc::now();
     let hours = chrono::Duration::hours;
     let window = |label: &str, left: f32, reset: i64| QuotaWindow {
+        group: None,
+        description: None,
+        kind: None,
         label: label.into(),
         remaining_percent: left,
         reset_at: Some(now + hours(reset)),
@@ -360,15 +378,51 @@ pub(super) fn seed(app: &App, profiles: &[Profile]) {
         (1.6, 41., 130),
         (0., 88., 30),
         (0.4, 57., 90),
-        (2.4, 9., 70),
+        (2.4, 11., 70),
         (0., 76., 190),
     ]) {
         for minutes in [180, 120, 60, 0] {
             let used = rate * minutes as f32 / 60.;
-            let label = if p.provider == ProviderId::Agy {
-                "Gemini weekly"
+            let windows = if p.provider == ProviderId::Agy {
+                let grouped =
+                    |group: &str, models: &str, label, pct, hours, disabled| QuotaWindow {
+                        group: Some(group.into()),
+                        description: Some(models.into()),
+                        disabled,
+                        ..window(label, pct, hours)
+                    };
+                vec![
+                    grouped(
+                        "Gemini Models",
+                        "Gemini Neon, Gemini Flash, Gemini Pro",
+                        "weekly",
+                        left + used,
+                        reset,
+                        false,
+                    ),
+                    grouped(
+                        "Gemini Models",
+                        "Gemini Neon, Gemini Flash, Gemini Pro",
+                        "5h",
+                        90.,
+                        3,
+                        false,
+                    ),
+                    grouped(
+                        "Claude and GPT models",
+                        "Claude, GPT",
+                        "weekly",
+                        0.,
+                        60,
+                        false,
+                    ),
+                    grouped("Claude and GPT models", "Claude, GPT", "5h", 0., 1, true),
+                ]
             } else {
-                t("quota.claude.seven_days")
+                vec![
+                    window(t("quota.claude.five_hours"), 72., 3),
+                    window(t("quota.claude.seven_days"), left + used, reset),
+                ]
             };
             c.quotas.record(
                 p.provider,
@@ -379,10 +433,7 @@ pub(super) fn seed(app: &App, profiles: &[Profile]) {
                     state: QuotaState::Ok {
                         plan: p.plan.clone(),
                         limit_reached: false,
-                        windows: vec![
-                            window(t("quota.claude.five_hours"), 72., 3),
-                            window(label, left + used, reset),
-                        ],
+                        windows,
                     },
                 },
             );
@@ -554,6 +605,8 @@ impl eframe::App for Shots {
             return;
         };
         if self.frames == 0 {
+            i18n::TEST_VI
+                .set(scene.name != "quota-en-1500" && env::var_os("AI_CENTER_SHOTS_EN").is_none());
             ctx.set_theme(if scene.dark {
                 egui::Theme::Dark
             } else {
@@ -847,6 +900,98 @@ fn session_layout_matrix() {
                         let after = frame(&mut app, vec![back]);
                         assert!(!app.session_workspace.detail_open);
                         assert_eq!(first(&before).unwrap().0, first(&after).unwrap().0);
+                    }
+                }
+            }
+        }
+    }
+    i18n::TEST_VI.set(false);
+}
+
+#[test]
+fn quota_panel_scenes() {
+    let dir = fsutil::TestDir::new();
+    let (paths, profiles) = fixture(&dir);
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        paths,
+        MIN_WINDOW_SIZE,
+        Ok(AppSettings {
+            auto_suggestion_dismissed: true,
+            ..Default::default()
+        }),
+    );
+    seed(&app, &profiles);
+    for scene in scenes().iter().take(4) {
+        ctx.set_theme(if scene.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        prepare(&mut app, scene);
+        for vi in [false, true] {
+            i18n::TEST_VI.set(vi);
+            for scale in [1., 1.5] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(scene.size[0], 3200.),
+                    )),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut render = || ctx.run(input.clone(), |ctx| app.render_desktop(ctx));
+                render();
+                let mut labels: Vec<(String, egui::Rect)> = vec![];
+                for shape in render().shapes {
+                    if let egui::Shape::Text(text) = shape.shape {
+                        let r = text
+                            .galley
+                            .rect
+                            .translate(text.pos.to_vec2())
+                            .intersect(shape.clip_rect);
+                        if !r.is_positive() || r.left() < scene.size[0] - 300. {
+                            continue;
+                        }
+                        for (other, rect) in &labels {
+                            let overlap = r.intersect(*rect);
+                            assert!(
+                                overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                                "{} {} {r:?} overlaps {other} {rect:?}",
+                                scene.name,
+                                text.galley.text()
+                            );
+                        }
+                        labels.push((text.galley.text().into(), r));
+                    }
+                }
+                let shown = |label: &str| labels.iter().any(|(s, _)| s == label);
+                if scene.name.starts_with("quota-agy") {
+                    for label in [
+                        "Gemini Models",
+                        "Claude and GPT models",
+                        "11%",
+                        "90%",
+                        "0%",
+                        t("seven.disabled"),
+                        t("seven.shown"),
+                    ] {
+                        assert!(shown(label), "{}: {label}", scene.name);
+                    }
+                    assert!(!shown(t("main.limit")));
+                } else if scene.name == "quota-sections" {
+                    for label in [
+                        line(0),
+                        t("route.pool"),
+                        t("desk.created"),
+                        t("scheduler.manual"),
+                    ] {
+                        assert!(shown(label), "missing {label}");
                     }
                 }
             }

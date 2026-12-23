@@ -4,6 +4,10 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Count only enabled limits in the first nonempty Antigravity group for alerts, forecasts, switching and summaries. Keep group histories separate.
+- Show 5-hour and weekly limits together on Quota, with reset times and a seven-day axis.
+- Redesign account details and share keyboard-operated sections, meters and wrapping detail rows across desktop pages and dialogs.
+
 - Redesign desktop Statistics with selectable seven-day metrics, tool and project rankings and period comparisons. Group Settings into five sections; move routing to a sub-page and activity and prices to dialogs.
 - Group Ctrl+K results with keyboard navigation. Pair devices from Remote access and manage runner timeout and allowed roots.
 - Fix session dividers, time-proportional activity segments, Markdown code panels and control alignment.

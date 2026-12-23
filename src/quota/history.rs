@@ -15,8 +15,8 @@ impl Sample {
     fn find(&self, window: &QuotaWindow, label: &str) -> Option<&QuotaWindow> {
         self.windows
             .iter()
-            .find(|w| w.label == window.label)
-            .or_else(|| self.windows.iter().find(|w| relocalize(&w.label) == label))
+            .find(|w| w.group == window.group && w.label == window.label)
+            .or_else(|| self.windows.iter().find(|w| w.group == window.group && relocalize(&w.label) == label))
     }
 }
 
@@ -133,11 +133,16 @@ pub fn countdown(reset: DateTime<Utc>) -> String {
 }
 
 pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
-    let QuotaState::Ok { windows, .. } = &entry.report.state else { return };
     let now = Utc::now();
+    let QuotaState::Ok { windows, .. } = &entry.report.state else { return };
     for window in windows.iter().filter(|w| !w.disabled) {
         let points = entry.history.series(window);
-        ui.label(crate::ui_theme::semibold(relocalize(&window.label)));
+        let label = relocalize(&window.label);
+        if let Some(group) = &window.group {
+            crate::ui_theme::key_value(ui, group, &label);
+        } else {
+            ui.label(crate::ui_theme::semibold(label));
+        }
         if let (Some(&(first, _)), Some(&(last, _))) = (points.first(), points.last()) {
             if first < last {
                 let (rect, response) =
@@ -176,6 +181,7 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
                 )).small());
             }
         }
+        if !entry.report.state.counts(window) { continue; }
         if entry.error.is_none() && !cache::stale(&entry.report, now) {
             if let Some(estimate) = entry.history.estimate(window, now) {
                 ui.label(crate::ui_theme::mono(estimate));
@@ -189,6 +195,22 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_label_different_groups_and_legacy_samples_stay_separate() {
+        let mut history = History::default();
+        let state = crate::quota::agy::parse_usage(r#"{"data":{"groups":[
+            {"name":"Gemini","buckets":[{"window":"weekly","name":"Weekly","remaining_fraction":0.11}]},
+            {"name":"Claude","buckets":[{"window":"weekly","name":"Weekly","remaining_fraction":0}]}
+        ]}}"#);
+        history.record(&QuotaReport::now(state));
+        let windows = &history.0[0].windows;
+        assert_eq!(history.series(&windows[0])[0].1, 11.);
+        assert_eq!(history.series(&windows[1])[0].1, 0.);
+        let mut legacy = windows[0].clone();
+        legacy.group = None;
+        assert!(history.series(&legacy).is_empty());
+    }
 
     #[test]
     fn coalesces_duplicate_checks_bounds_age_and_skips_errors() {
@@ -214,6 +236,7 @@ mod tests {
         let now = Utc::now();
         let mut history = History::default();
         let mut window = QuotaWindow {
+            group: None, description: None, kind: None,
             label: "5h".into(),
             reset_at: Some(now + Duration::hours(1)),
             remaining_percent: 0.,

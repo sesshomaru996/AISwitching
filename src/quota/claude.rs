@@ -111,6 +111,13 @@ pub fn parse_usage(raw: &str) -> QuotaState {
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.with_timezone(&Utc));
                 windows.push(QuotaWindow {
+                    group: None,
+                    description: None,
+                    kind: Some(match key {
+                        "five_hour" => super::WindowKind::FiveHour,
+                        "seven_day" => super::WindowKind::Weekly,
+                        _ => super::WindowKind::Other,
+                    }),
                     label: label.to_owned(),
                     remaining_percent,
                     reset_at,

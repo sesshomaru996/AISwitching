@@ -39,6 +39,8 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 
 ## Điều hướng
 
+**Hạn mức** hiển thị song song hạn mức 5 giờ và hạn mức tuần. Trục 7 ngày đánh dấu lúc đặt lại hạn mức tuần. Với Antigravity, ứng dụng chỉ dùng các hạn mức đang bật trong nhóm đầu tiên có dữ liệu để cảnh báo, dự báo và đề xuất chuyển tài khoản. Các nhóm khác chỉ để tham khảo trong phần chi tiết. Hãy kiểm tra lại nếu dữ liệu cũ chưa phân nhóm.
+
 Thanh bên mở Hạn mức, Phiên, Thống kê, Truy cập từ xa và Cài đặt. Chọn tài khoản để xem chi tiết và mở menu **Thêm**. Nhấn Alt+← để quay lại. Trong Ctrl+K, dùng ↑/↓ để chọn, Enter để thực hiện và Esc để đóng.
 
 Trong Cài đặt, **Chung** có chế độ riêng tư và thu gọn; **Hạn mức và lịch → Quy tắc chuyển tài khoản** có chiến lược và danh sách cho phép; **Thông báo** có cảnh báo phiên; **Dữ liệu** có nhật ký hoạt động, bản sao lưu và giá API.

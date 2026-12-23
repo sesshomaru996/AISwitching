@@ -275,6 +275,7 @@ fn native_pages_render_at_minimum_size_and_privacy_hides_identity() {
                 plan: None,
                 limit_reached: false,
                 windows: vec![QuotaWindow {
+                    group: None, description: None, kind: None,
                     label: "5h".into(),
                     remaining_percent: 65.,
                     reset_at: Some(Utc::now() + chrono::Duration::hours(2)),
@@ -368,6 +369,7 @@ fn automatic_switch_rechecks_external_logins_and_terminal_ownership() {
                 plan: None,
                 limit_reached: false,
                 windows: vec![QuotaWindow {
+                    group: None, description: None, kind: None,
                     label: "5h".into(),
                     remaining_percent,
                     reset_at: Some(Utc::now() + chrono::Duration::hours(1)),
@@ -756,6 +758,13 @@ fn seven_day_shell_matrix() {
                     plan: None,
                     limit_reached: false,
                     windows: vec![QuotaWindow {
+                        group: None, description: None, kind: None,
+                        label: "5h".into(),
+                        remaining_percent: 90.,
+                        reset_at: Some(now + chrono::Duration::hours(3)),
+                        disabled: false,
+                    }, QuotaWindow {
+                        group: None, description: None, kind: None,
                         label: "seven_day".into(),
                         remaining_percent: 67.,
                         reset_at: Some(
@@ -778,7 +787,7 @@ fn seven_day_shell_matrix() {
             for scale in [1., 1.5] {
                 ui_theme::apply_style(&ctx, scale > 1.);
                 app.core.lock().unwrap().settings.compact = scale > 1.;
-                for width in [820., 1099., 1100., 1400.] {
+                for width in [820., 1099., 1100., 1240., 1400., 1500.] {
                     let render = |app: &mut App| {
                         let mut raw = egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
@@ -801,7 +810,7 @@ fn seven_day_shell_matrix() {
                             .filter_map(|s| match s.shape {
                                 egui::Shape::Text(text) => Some((
                                     text.galley.text().to_owned(),
-                                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                                    text.galley.rect.translate(text.pos.to_vec2()),
                                     s.clip_rect,
                                 )),
                                 _ => None,
@@ -818,7 +827,7 @@ fn seven_day_shell_matrix() {
                         "import.pc",
                         "ui.add_account",
                         "seven.account",
-                        "seven.left",
+                        "seven.short", "seven.weekly",
                         "seven.reset",
                     ] {
                         assert!(shown(key), "{key}: {width} {labels:?}");
@@ -853,23 +862,26 @@ fn seven_day_shell_matrix() {
                             assert!(r.left() >= 80. && r.right() <= 291., "{r:?}");
                             visible += 1;
                         }
-                        if text == "67%" {
-                            assert!((r.right() - 366.).abs() <= 1., "{width} {r:?}");
-                            assert!(clip.width() <= 65.);
-                        }
-                        if text.contains(':') && r.left() < edge && r.left() > 366. {
-                            assert!(
-                                r.left() >= 377. && r.right() <= edge + 1.,
-                                "{text} {r:?} {edge}"
-                            );
+                        if matches!(text.as_str(), "67%" | "90%") && r.left() < edge {
+                            assert!(clip.width() <= 85.);
                         }
                     }
-                    let rows: Vec<_> = labels.iter().filter(|(s, _, _)| s == "67%").collect();
+                    for (i, (a, r, clip)) in labels.iter().enumerate() {
+                        let rect = r.intersect(*clip);
+                        for (b, other, bounds) in &labels[..i] {
+                            let overlap = rect.intersect(other.intersect(*bounds));
+                            assert!(overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                                "{width} {scale} {vi} {a} {r:?} overlaps {b} {other:?}");
+                        }
+                    }
+                    let column = |value: &str| labels.iter().filter(|(s,r,_)| s == value && r.left() < edge).collect::<Vec<_>>();
+                    let rows = column("67%");
+                    assert_eq!(column("90%").len(), visible);
                     assert_eq!(rows.len(), visible);
                     for pair in rows.windows(2) {
                         assert!(
                             ((pair[1].1.top() - pair[0].1.top())
-                                - if scale > 1. { 40. } else { 48. })
+                                - if scale > 1. { 44. } else { 48. })
                             .abs()
                                 <= 1.
                         );
@@ -881,7 +893,7 @@ fn seven_day_shell_matrix() {
                                 text.contains(':')
                                     && r.left() > percent.right()
                                     && r.right() <= edge + 1.
-                                    && (r.center().y - percent.center().y).abs() < 14.
+                                    && (r.center().y - percent.center().y).abs() < 18.
                             })
                             .count();
                         assert_eq!(

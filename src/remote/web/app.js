@@ -3094,7 +3094,7 @@
 
         const qLabel = document.createElement('span');
         qLabel.className = 'quota-label';
-        qLabel.textContent = b.label || tr('Hạn mức', 'Quota');
+        qLabel.textContent = [b.group, b.label].filter(Boolean).join(' · ') || tr('Hạn mức', 'Quota');
 
         const rawPct = Number(b.remaining_percent);
         const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
@@ -3112,8 +3112,8 @@
 
         const fill = document.createElement('div');
         let level = 'high';
-        if (b.disabled) level = 'disabled';
-        else if (clampedPct < 20) level = 'low';
+        if (b.disabled || b.counted === false) level = 'disabled';
+        else if (clampedPct < (profile.threshold ?? 20)) level = 'low';
         else if (clampedPct < 50) level = 'mid';
         fill.className = 'quota-fill ' + level;
         fill.style.width = (b.disabled ? 0 : clampedPct) + '%';
