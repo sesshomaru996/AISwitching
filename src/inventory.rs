@@ -19,6 +19,7 @@ impl Inventory {
         let Some(bytes) = fsutil::read(path)? else {
             return Ok(());
         };
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
         if path.extension().is_some_and(|e| e == "toml") {
             let doc = std::str::from_utf8(&bytes)?.parse::<toml_edit::DocumentMut>()?;
             if let Some(servers) = doc.get("mcp_servers").and_then(|s| s.as_table_like()) {
@@ -41,7 +42,9 @@ impl Inventory {
         let mut result = Self::default();
         for file in [
             paths.codex_home.join("config.toml"),
-            paths.user_home.join(".claude.json"),
+            Claude { config: paths.claude_config.clone(), home: paths.user_home.clone() }
+                .global().unwrap_or_else(|_| paths.user_home.join(".claude.json")),
+            paths.gemini_dir.join("config/mcp_config.json"),
             paths.claude_config.join("settings.json"),
             paths.gemini_dir.join("settings.json"),
             paths.gemini_dir.join("antigravity/mcp_config.json"),

@@ -8,6 +8,7 @@ pub(super) enum SettingsZone {
     Accounts,
     Quota,
     Notifications,
+    Mcp,
     Data,
 }
 
@@ -29,6 +30,7 @@ pub(super) struct Desk {
     pub root_draft: String,
     pub cursor: usize,
     pub settings_zone: SettingsZone,
+    pub mcp: mcp::Page,
     pub(super) palette: bool,
     pub(super) query: String,
     theme: Option<(Theme, bool)>,
@@ -38,7 +40,7 @@ pub(super) struct Desk {
 
 impl Desk {
     pub(super) fn busy(&self) -> bool {
-        self.review.is_some() || self.prompt.is_some() || self.palette
+        self.review.is_some() || self.prompt.is_some() || self.palette || self.mcp.confirming()
     }
 }
 
@@ -140,7 +142,7 @@ impl App {
         if privacy {
             self.desk.review = None;
         }
-        if self.modal.is_none()
+        if self.modal.is_none() && !self.desk.mcp.confirming()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K))
         {
             self.desk.schedule.overlay = false;
@@ -288,6 +290,7 @@ impl App {
         if self.desk.palette {
             enum Action {
                 Page(ActivePage),
+                Mcp,
                 Switch(ProviderId, Uuid),
                 Session(ProviderId, String),
                 Refresh,
@@ -301,6 +304,7 @@ impl App {
                 .map(|&(page, _, key)| (t(key).to_owned(), Action::Page(page)))
                 .collect();
             actions.extend([
+                (t("settings.zone.mcp").into(), Action::Mcp),
                 (t("seven.check_all").into(), Action::Refresh),
                 (t("main.backup").into(), Action::Backup),
                 (t("desk.privacy").into(), Action::Privacy),
@@ -425,6 +429,11 @@ impl App {
                     } else {
                         self.go(ActivePage::Quota);
                     }
+                }
+                Some(Action::Mcp) => {
+                    self.go(ActivePage::Settings);
+                    self.desk.settings_zone = SettingsZone::Mcp;
+                    self.desk.routing = false;
                 }
                 Some(Action::Page(page)) => self.go(page),
                 Some(Action::Switch(pid, id)) => self.action_request_switch(pid, id, ctx),

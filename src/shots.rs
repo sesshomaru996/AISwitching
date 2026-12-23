@@ -100,6 +100,10 @@ fn scenes() -> Vec<Scene> {
         ("stats-820", true, |app| app.page = ActivePage::Stats),
         ("stats-dark", true, |app| app.page = ActivePage::Stats),
         ("stats-light", false, |app| app.page = ActivePage::Stats),
+        ("mcp-dark", true, |_| {}),
+        ("mcp-light", false, |_| {}),
+        ("mcp-820", true, |_| {}),
+        ("mcp-copy", true, |_| {}),
         ("settings-dark", true, |app| app.page = ActivePage::Settings),
         ("settings-light", false, |app| {
             app.page = ActivePage::Settings
@@ -351,6 +355,11 @@ fn prepare(app: &mut App, scene: &Scene) {
         app.session_workspace.tab = 0;
         let mut state = app.sessions_state.lock().unwrap();
         state.selected_key = Some(state.sessions[0].key());
+    }
+    if scene.name.starts_with("mcp-") {
+        app.page = ActivePage::Settings;
+        app.desk.settings_zone = cockpit::SettingsZone::Mcp;
+        app.desk.mcp.seed(&app.core.lock().unwrap(), scene.name == "mcp-copy");
     }
     (scene.set)(app);
 }
@@ -947,7 +956,7 @@ fn quota_panel_scenes() {
     seed(&app, &profiles);
     for scene in scenes().iter().filter(|s| {
         matches!(s.name, "quota-en-1500" | "quota-sections" | "api-key-panel" | "settings-routing")
-            || s.name.starts_with("quota-agy") || s.name.starts_with("switch-list")
+            || s.name.starts_with("mcp-") || s.name.starts_with("quota-agy") || s.name.starts_with("switch-list")
     }) {
         ctx.set_theme(if scene.dark {
             egui::Theme::Dark
@@ -974,6 +983,22 @@ fn quota_panel_scenes() {
                 render();
                 let mut labels: Vec<(String, egui::Rect)> = vec![];
                 let output = render();
+                if scene.name.starts_with("mcp-") {
+                    let mut seen = false;
+                    for shape in &output.shapes {
+                        if let egui::Shape::Text(text) = &shape.shape {
+                            let label = text.galley.text();
+                            assert!(!label.contains("MCP_CANARY"));
+                            let r = text.galley.rect.translate(text.pos.to_vec2());
+                            if label == "docs" || label == t("mcp.secret") || label == t("mcp.add") {
+                                assert!(r.right() <= scene.size[0]+1., "{} {label} {r:?}",scene.name);
+                            }
+                            seen |= label == if scene.name == "mcp-copy" { t("mcp.secret") } else { "docs" };
+                        }
+                    }
+                    assert!(seen, "{}", scene.name);
+                    continue;
+                }
                 if scene.name.starts_with("switch-list") {
                     for key in ["ui.proc_cli", "ui.helpers", "ui.proc_desktop", "ui.cannot_close"] {
                         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
@@ -1096,7 +1121,8 @@ fn desktop_scene_matrix() {
                         prepare(&mut app, scene);
                         let dialog = !scene.name.starts_with("settings")
                             && !scene.name.starts_with("stats")
-                            && !scene.name.starts_with("remote");
+                            && !scene.name.starts_with("remote")
+                            && (!scene.name.starts_with("mcp-") || scene.name == "mcp-copy");
                         let mut render = || {
                             ctx.run(input.clone(), |ctx| {
                                 ctx.data_mut(|d| d.remove::<(egui::Rect, egui::Rect)>(bounds));

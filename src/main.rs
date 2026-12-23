@@ -34,6 +34,7 @@ mod session_ui;
 mod settings;
 mod recovery;
 mod inventory;
+mod mcp;
 mod stats;
 mod store;
 mod tray;
@@ -1677,6 +1678,7 @@ impl App {
             (Quota, "settings.zone.quota"),
             (Accounts, "settings.zone.accounts"),
             (Notifications, "settings.zone.notifications"),
+            (Mcp, "settings.zone.mcp"),
             (Data, "settings.zone.data"),
         ];
         let width = if ui.available_width() < 850. {
@@ -1735,6 +1737,7 @@ impl App {
                         ui.set_max_width(ui.available_width().min(720.));
                         let p = ui_theme::palette(ui);
                         match zone {
+                            Mcp => self.desk.mcp.show(ui, &self.core.lock().unwrap()),
                             General => {
                                 ui_theme::setting_row(
                                     ui,

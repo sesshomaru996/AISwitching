@@ -527,6 +527,7 @@ fn settings_zones_and_remote_render_in_both_themes_at_minimum_size() {
             cockpit::SettingsZone::Accounts,
             cockpit::SettingsZone::Quota,
             cockpit::SettingsZone::Notifications,
+            cockpit::SettingsZone::Mcp,
             cockpit::SettingsZone::Data,
         ] {
             app.desk.settings_zone = zone;
