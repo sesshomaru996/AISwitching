@@ -8,13 +8,13 @@ mod list;
 mod markdown;
 mod timeline;
 
-/// `Ok(None)` is a cancelled dialog, `Err` one that could not open.
-pub(super) type Picked = Result<Option<String>, ()>;
+/// The chosen folders; none is a cancelled dialog, `Err` one that could not open.
+pub(super) type Picked = Result<Vec<String>, ()>;
 
-pub(super) fn pick_folder(ctx: egui::Context, owner: isize) -> Receiver<Picked> {
+pub(super) fn pick_folder(ctx: egui::Context, owner: isize, many: bool) -> Receiver<Picked> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(folder_dialog(owner));
+        let _ = tx.send(folder_dialog(owner, many));
         ctx.request_repaint();
     });
     rx
@@ -38,32 +38,34 @@ unsafe fn method(object: *mut c_void, index: usize) -> *const c_void {
     unsafe { *(*(object as *const *const *const c_void)).add(index) }
 }
 
-/// The Windows folder picker, owned by the main window so it opens in front of it.
-fn folder_dialog(owner: isize) -> Picked {
-    use std::mem::transmute;
-    use windows_sys::{Win32::System::Com::*, core::GUID};
+/// # Safety
+/// `object` must be a live COM object; it must not be used afterwards.
+unsafe fn release(object: *mut c_void) {
     type Release = unsafe extern "system" fn(*mut c_void) -> u32;
-    type Show = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
-    type SetOptions = unsafe extern "system" fn(*mut c_void, u32) -> i32;
-    type GetOptions = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-    type GetResult = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    unsafe { std::mem::transmute::<*const c_void, Release>(method(object, 2))(object) };
+}
+
+/// The file system path of every item in an `IShellItemArray`.
+///
+/// # Safety
+/// `items` must be a live `IShellItemArray`; the caller still releases it.
+unsafe fn paths_of(items: *mut c_void) -> Picked {
+    use std::{mem::transmute, ptr::null_mut};
+    type GetCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type GetItemAt = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
     type GetName = unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32;
-    const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
-    const IID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
-    // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
-    const OPTIONS: u32 = 0x20 | 0x40 | 0x8;
-    const CANCELLED: i32 = 0x800704C7_u32 as i32;
     const FILE_SYSTEM_PATH: i32 = 0x80058000_u32 as i32;
-    unsafe fn release(object: *mut c_void) {
-        unsafe { transmute::<*const c_void, Release>(method(object, 2))(object) };
-    }
-    unsafe fn path_of(dialog: *mut c_void) -> Picked {
-        unsafe {
-            let mut item = std::ptr::null_mut();
-            if transmute::<*const c_void, GetResult>(method(dialog, 20))(dialog, &mut item) < 0 {
+    unsafe {
+        let mut count = 0;
+        if transmute::<*const c_void, GetCount>(method(items, 7))(items, &mut count) < 0 {
+            return Err(());
+        }
+        let path = |i| {
+            let mut item = null_mut();
+            if transmute::<*const c_void, GetItemAt>(method(items, 8))(items, i, &mut item) < 0 {
                 return Err(());
             }
-            let mut name: *mut u16 = std::ptr::null_mut();
+            let mut name: *mut u16 = null_mut();
             let result = transmute::<*const c_void, GetName>(method(item, 5))(
                 item,
                 FILE_SYSTEM_PATH,
@@ -75,10 +77,27 @@ fn folder_dialog(owner: isize) -> Picked {
             }
             let length = (0..).take_while(|&i| *name.add(i) != 0).count();
             let path = String::from_utf16(std::slice::from_raw_parts(name, length));
-            CoTaskMemFree(name.cast());
-            path.map(Some).map_err(|_| ())
-        }
+            windows_sys::Win32::System::Com::CoTaskMemFree(name.cast());
+            path.map_err(|_| ())
+        };
+        (0..count).map(path).collect()
     }
+}
+
+/// The Windows folder picker, owned by the main window so it opens in front of it.
+fn folder_dialog(owner: isize, many: bool) -> Picked {
+    use std::mem::transmute;
+    use windows_sys::{Win32::System::Com::*, core::GUID};
+    type Show = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+    type SetOptions = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type GetOptions = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type GetResults = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
+    const IID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
+    // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+    const OPTIONS: u32 = 0x20 | 0x40 | 0x8;
+    const ALLOW_MULTISELECT: u32 = 0x200;
+    const CANCELLED: i32 = 0x800704C7_u32 as i32;
     unsafe {
         if CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {
             return Err(());
@@ -92,21 +111,34 @@ fn folder_dialog(owner: isize) -> Picked {
             &mut dialog,
         );
         let mut answer = Err(());
+        let wanted = OPTIONS | if many { ALLOW_MULTISELECT } else { 0 };
         if created >= 0 {
             let mut options = 0;
             if transmute::<*const c_void, GetOptions>(method(dialog, 10))(dialog, &mut options) >= 0
                 && transmute::<*const c_void, SetOptions>(method(dialog, 9))(
                     dialog,
-                    options | OPTIONS,
+                    options | wanted,
                 ) >= 0
             {
                 answer = match transmute::<*const c_void, Show>(method(dialog, 3))(
                     dialog,
                     owner as *mut c_void,
                 ) {
-                    CANCELLED => Ok(None),
+                    CANCELLED => Ok(vec![]),
                     shown if shown < 0 => Err(()),
-                    _ => path_of(dialog),
+                    _ => {
+                        let mut items = std::ptr::null_mut();
+                        if transmute::<*const c_void, GetResults>(method(dialog, 27))(
+                            dialog, &mut items,
+                        ) < 0
+                        {
+                            Err(())
+                        } else {
+                            let paths = paths_of(items);
+                            release(items);
+                            paths
+                        }
+                    }
                 };
             }
             release(dialog);
@@ -120,8 +152,53 @@ fn folder_dialog(owner: isize) -> Picked {
 #[test]
 #[ignore = "opens the real Windows folder picker"]
 fn real_folder_dialog() {
-    let picked = folder_dialog(0);
-    assert!(picked.is_ok(), "{picked:?}");
+    for many in [false, true] {
+        let picked = folder_dialog(0, many);
+        assert!(picked.is_ok(), "{picked:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reads_every_path_of_a_shell_item_array() {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::System::Com::*;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(path: *const u16) -> *mut c_void;
+        fn ILFree(id: *mut c_void);
+        fn SHCreateShellItemArrayFromIDLists(
+            count: u32,
+            ids: *const *mut c_void,
+            items: *mut *mut c_void,
+        ) -> i32;
+    }
+    let dir = fsutil::TestDir::new();
+    let folders = ["one", "two words", "three"].map(|name| dir.0.join(name));
+    unsafe {
+        assert!(CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0);
+        let ids = folders.each_ref().map(|folder| {
+            std::fs::create_dir(folder).unwrap();
+            let name: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+            let id = ILCreateFromPathW(name.as_ptr());
+            assert!(!id.is_null());
+            id
+        });
+        let mut items = null_mut();
+        let result = SHCreateShellItemArrayFromIDLists(
+            ids.len() as u32,
+            ids.as_ptr(),
+            &mut items,
+        );
+        assert!(result >= 0);
+        let paths = paths_of(items);
+        release(items);
+        for id in ids {
+            ILFree(id);
+        }
+        CoUninitialize();
+        assert_eq!(paths.unwrap(), folders.map(|f| f.to_string_lossy().into_owned()));
+    }
 }
 
 type Key = (ProviderId, String);
@@ -1506,9 +1583,13 @@ impl App {
         let owner = self.main_hwnd.load(Ordering::SeqCst);
         let ws = &mut self.session_workspace;
         match picked(&mut ws.folder_rx) {
-            Some(Ok(Some(path))) => ws.new_dir = path,
+            Some(Ok(paths)) => {
+                if let Some(path) = paths.into_iter().next() {
+                    ws.new_dir = path;
+                }
+            }
             Some(Err(())) => ws.run_error = Some(t("desktop.folder_error").into()),
-            _ => (),
+            None => (),
         }
         if !ws.new_open {
             return;
@@ -1554,7 +1635,7 @@ impl App {
                 ui.add(ds::input(ui, &mut ws.new_dir).hint_text(t("desktop.folder")));
                 ui.horizontal(|ui| {
                 if ui.add_enabled(ws.folder_rx.is_none(), crate::ui_theme::button_widget(t("desktop.browse"))).clicked() {
-                    ws.folder_rx = Some(pick_folder(ctx.clone(), owner));
+                    ws.folder_rx = Some(pick_folder(ctx.clone(), owner, false));
                 }
             });
                 ui.add(

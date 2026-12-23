@@ -672,6 +672,9 @@ pub(super) struct Page {
     server_conflict: Option<ProviderId>,
     jobs: Vec<jobs::Record>,
     last_jobs: Option<Instant>,
+    // The listed folders and what their rows say, checked with the jobs.
+    places: (Vec<String>, Vec<Place>),
+    added: Option<std::result::Result<Added, ()>>,
     result: Option<Uuid>,
     query: String,
     selected: String,
@@ -1363,6 +1366,18 @@ impl Page {
 }
 #[cfg(test)]
 impl Page {
+    /// Made-up folders with the last one missing; the third lies in the first.
+    pub(super) fn seed_folders(&mut self, folders: &[String], notice: bool) {
+        let state = [Place::Fine, Place::Fine, Place::In(0), Place::Missing];
+        self.places = (folders.to_vec(), state[..folders.len()].to_vec());
+        self.added = notice.then(|| {
+            Ok(Added {
+                new: 3,
+                known: 1,
+                rejected: vec![".git".into(), "Windows".into()],
+            })
+        });
+    }
     pub(super) fn seed_jobs(&mut self, server: bool) {
         self.jobs = if server { jobs::samples() } else { Vec::new() };
         self.last_jobs = Some(Instant::now() + Duration::from_secs(60));
@@ -1719,6 +1734,169 @@ mod tests {
         });
         texts.collect::<Vec<_>>().join("\n")
     }
+    fn made(paths: &AppPaths, name: &str) -> String {
+        let dir = paths.user_home.join("work").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into()
+    }
+    fn names(folders: &[String]) -> Vec<&str> {
+        folders.iter().map(|p| folder_name(p)).collect()
+    }
+    #[test]
+    fn adds_batches_without_covered_or_private_folders() {
+        let (_dir, paths, _) = fixture();
+        let [atlas, child, twin, bolt] =
+            ["Atlas", "Atlas/api", "Atlasshop", "Bolt"].map(|n| made(&paths, n));
+        let git = made(&paths, "Bolt/.git");
+        let home = paths.user_home.to_string_lossy().to_string();
+        let add = |folders: &mut Vec<String>, picked: &[&String]| {
+            let picked: Vec<_> = picked.iter().map(|p| p.to_string()).collect();
+            let out = add_folders(&paths, folders, &picked);
+            (out.new, out.known, out.rejected)
+        };
+        let mut list = vec![];
+        let picked = [&git, &atlas, &twin, &home, &bolt];
+        let bad = vec![".git".to_string(), folder_name(&home).into()];
+        assert_eq!(add(&mut list, &picked), (3, 0, bad));
+        assert_eq!(names(&list), ["Atlas", "Atlasshop", "Bolt"]);
+        // Again, in another case, and a folder inside an allowed one.
+        let upper = atlas.to_uppercase();
+        assert_eq!(add(&mut list, &[&upper, &atlas, &child]), (0, 3, vec![]));
+        assert_eq!(list.len(), 3);
+        for picked in [[&atlas, &child], [&child, &atlas]] {
+            let mut list = vec![];
+            assert_eq!(add(&mut list, &picked), (1, 1, vec![]));
+            assert_eq!(names(&list), ["Atlas"]);
+        }
+        // A parent added later keeps the child the user listed.
+        let mut list = vec![];
+        add(&mut list, &[&child]);
+        assert_eq!(add(&mut list, &[&atlas]), (1, 0, vec![]));
+        assert_eq!(names(&list), ["api", "Atlas"]);
+        assert_eq!(places(&paths, &list), [Place::In(1), Place::Fine]);
+        let gone = paths.user_home.join("gone").to_string_lossy().into();
+        let list = [atlas.clone(), atlas.to_uppercase(), gone, twin];
+        let expected = [Place::Fine, Place::In(0), Place::Missing, Place::Fine];
+        assert_eq!(places(&paths, &list), expected);
+        assert_eq!(folder_name(r"\\?\C:\"), r"C:\");
+        assert_eq!(folder_name(""), "");
+    }
+    #[test]
+    fn added_notice_reads_right() {
+        let notice = |new, known, rejected: &[&str], private| {
+            let rejected = rejected.iter().map(|s| s.to_string()).collect();
+            Added { new, known, rejected }.notice(private).1
+        };
+        assert_eq!(notice(1, 0, &[], false), "Added 1 folder.");
+        assert_eq!(notice(3, 1, &[], false), "Added 3 folders. 1 already allowed.");
+        assert!(notice(0, 0, &["a", "b"], false).contains(": a, b. Choose"));
+        assert!(notice(0, 0, &["a", "b"], true).contains(": •••, •••. Choose"));
+    }
+    #[test]
+    fn folder_rows_hide_names_and_remove_the_right_one() {
+        let (_dir, paths, state) = fixture();
+        let mut folders: Vec<_> = ["Zebra", "Zebra/Quokka", "Walrus"]
+            .map(|n| made(&paths, n))
+            .into();
+        folders.push(r"C:\Missing\Yak".into());
+        let mut core = AppCore::new(paths, Ok(Default::default()));
+        core.settings.privacy = true;
+        let mut page = Page { state, loaded: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        configure_fonts_and_theme(&ctx);
+        let run = |page: &mut Page, core: &AppCore, folders: &mut Vec<String>, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500., 2000.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                // Tooltips show at once.
+                ctx.style_mut(|s| s.interaction.tooltip_delay = 0.);
+                egui::CentralPanel::default().show(ctx, |ui| page.folders(ui, core, folders, 0));
+            });
+            let mut seen: String = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) => Some(format!("{}\n", text.galley.text())),
+                    _ => None,
+                })
+                .collect();
+            // A focused button reports its accessible label.
+            seen += &format!("{:?}", out.platform_output.events);
+            let rows = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text().starts_with(HIDDEN)
+                        || names(folders).contains(&text.galley.text()) =>
+                {
+                    Some(egui::pos2(460., text.pos.y))
+                }
+                _ => None,
+            });
+            let buttons: Vec<_> = rows.collect();
+            (seen, buttons)
+        };
+        let secret = ["Zebra", "Quokka", "Walrus", "Yak", "Missing", "work"];
+        page.added = Some(Ok(Added { new: 1, known: 0, rejected: vec!["Yak".into()] }));
+        let (_, buttons) = run(&mut page, &core, &mut folders, vec![]);
+        assert_eq!(buttons.len(), 4);
+        for at in &buttons {
+            for x in [at.x, at.x - 60., 100.] {
+                let moved = egui::Event::PointerMoved(egui::pos2(x, at.y));
+                let mut seen = String::new();
+                for events in [vec![moved], vec![], vec![]] {
+                    seen += &run(&mut page, &core, &mut folders, events).0;
+                }
+                assert!(seen.contains("In ••• 1") && seen.contains("Not found"), "{seen}");
+                for name in secret {
+                    assert!(!seen.contains(name), "{name}: {seen}");
+                }
+            }
+        }
+        let tab = |pressed| egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let mut focused = |core: &AppCore| {
+            let step = |_| run(&mut page, core, &mut folders, vec![tab(true), tab(false)]).0;
+            (0..8).map(step).collect::<String>()
+        };
+        let seen = focused(&core);
+        for i in 1..=4 {
+            assert!(seen.contains(&format!("Remove ••• {i}")), "{seen}");
+        }
+        assert!(!secret.iter().any(|name| seen.contains(name)), "{seen}");
+        core.settings.privacy = false;
+        assert!(focused(&core).contains("Remove Quokka"));
+        let (seen, buttons) = run(&mut page, &core, &mut folders, vec![]);
+        for name in ["Quokka", "In Zebra", r"C:\Missing\Yak"] {
+            assert!(seen.contains(name), "{name}: {seen}");
+        }
+        let click = |pressed| egui::Event::PointerButton {
+            pos: buttons[1],
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(buttons[1])],
+            vec![click(true)],
+            vec![click(false)],
+        ] {
+            run(&mut page, &core, &mut folders, events);
+        }
+        assert_eq!(names(&folders), ["Zebra", "Walrus", "Yak"]);
+        assert!(page.added.is_none());
+        let (seen, _) = run(&mut page, &core, &mut vec![], vec![]);
+        assert!(seen.contains(t("mcp.folders_empty_hint")));
+    }
     #[test]
     fn page_keeps_rows_and_runs_queued_sets_in_order() {
         let (_dir, paths, state, files) = three();
@@ -1969,7 +2147,250 @@ impl State {
         Ok(())
     }
 }
+/// What a listed folder's row has to say about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Fine,
+    Missing,
+    /// Covered by the folder at this index.
+    In(usize),
+}
+fn places(paths: &AppPaths, folders: &[String]) -> Vec<Place> {
+    let real: Vec<_> = folders
+        .iter()
+        .map(|p| jobs::folder(paths, Path::new(p)).ok())
+        .collect();
+    let covers = |i: usize, j: usize| match (&real[i], &real[j]) {
+        // Of two spellings of one folder, only the later is covered.
+        (Some(a), Some(b)) => i != j && jobs::within(b, a) && (i < j || !jobs::within(a, b)),
+        _ => false,
+    };
+    (0..real.len())
+        .map(|j| match &real[j] {
+            None => Place::Missing,
+            Some(_) => (0..real.len())
+                .filter(|&i| covers(i, j))
+                .max_by_key(|&i| real[i].iter().flat_map(|p| p.iter()).count())
+                .map_or(Place::Fine, Place::In),
+        })
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Added {
+    new: usize,
+    known: usize,
+    rejected: Vec<String>,
+}
+/// Allows the picked folders that pass `jobs::folder` and are not covered yet.
+fn add_folders(paths: &AppPaths, folders: &mut Vec<String>, picked: &[String]) -> Added {
+    let mut out = Added::default();
+    let check = |p: &String| jobs::folder(paths, Path::new(p));
+    let mut allowed: Vec<_> = folders.iter().filter_map(|p| check(p).ok()).collect();
+    let mut valid = Vec::new();
+    for p in picked {
+        match check(p) {
+            Ok(p) => valid.push(p),
+            Err(_) => out.rejected.push(folder_name(p).into()),
+        }
+    }
+    // Parents first, so they cover their children in the same batch.
+    valid.sort_by_key(|p| p.components().count());
+    for p in valid {
+        if allowed.iter().any(|a| jobs::within(&p, a)) {
+            out.known += 1;
+        } else {
+            folders.push(p.to_string_lossy().into());
+            allowed.push(p);
+            out.new += 1;
+        }
+    }
+    out
+}
+fn folder_path(p: &str) -> &str {
+    p.trim_start_matches(r"\\?\")
+}
+impl Added {
+    fn notice(&self, private: bool) -> (w::Tone, String) {
+        let mut parts = Vec::new();
+        match self.new {
+            0 => (),
+            1 => parts.push(t("mcp.folders_added_one").into()),
+            n => parts.push(tr!("mcp.folders_added", count = n)),
+        }
+        if self.known > 0 {
+            parts.push(tr!("mcp.folders_known", count = self.known));
+        }
+        if !self.rejected.is_empty() {
+            let names: Vec<_> = self
+                .rejected
+                .iter()
+                .map(|name| if private { HIDDEN } else { name })
+                .collect();
+            parts.push(tr!("mcp.folders_rejected", names = names.join(", ")));
+            parts.push(t("mcp.invalid_folder").into());
+        }
+        let tone = if !self.rejected.is_empty() {
+            w::Tone::Warning
+        } else if self.new > 0 {
+            w::Tone::Success
+        } else {
+            w::Tone::Info
+        };
+        (tone, parts.join(" "))
+    }
+}
+const HIDDEN: &str = "•••";
+/// The last part of a path, or all of a drive root.
+fn folder_name(p: &str) -> &str {
+    let p = folder_path(p);
+    Path::new(p)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(p)
+}
+/// Draws one folder; true when its remove button was clicked.
+fn folder_row(
+    ui: &mut egui::Ui,
+    folders: &[String],
+    i: usize,
+    place: Place,
+    private: bool,
+) -> bool {
+    use egui::{Align, Align2, FontId, Layout, Rect, pos2, vec2};
+    let p = w::palette(ui);
+    let name = |i: usize| {
+        if private {
+            format!("{HIDDEN} {}", i + 1)
+        } else {
+            folder_name(&folders[i]).to_owned()
+        }
+    };
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), egui::Sense::hover());
+    if i > 0 {
+        ui.painter()
+            .hline(row.x_range(), row.top(), egui::Stroke::new(1_f32, p.divider));
+    }
+    let icon = Rect::from_center_size(row.left_center() + vec2(w::LG + 10., 0.), vec2(20., 20.));
+    w::draw_icon(ui, icon, w::Icon::Folder, p.text_muted);
+    // The pill gets at most 40% of the row, so the name keeps the rest.
+    let mut end = row.shrink2(vec2(w::SM, 0.));
+    end.min.x = end.right() - row.width() * 0.4 - ui.spacing().interact_size.y;
+    let layout = Layout::right_to_left(Align::Center);
+    let mut end = ui.new_child(egui::UiBuilder::new().max_rect(end).layout(layout));
+    let label = tr!("mcp.remove", name = name(i));
+    let removed = w::icon_button(&mut end, w::Icon::Close, &label).clicked();
+    let status = match place {
+        Place::Fine => String::new(),
+        Place::Missing => t("mcp.folder_missing").into(),
+        Place::In(parent) => tr!("mcp.folder_in", name = name(parent)),
+    };
+    if !status.is_empty() {
+        let tone = if place == Place::Missing {
+            w::Tone::Warning
+        } else {
+            w::Tone::Neutral
+        };
+        w::status_pill(&mut end, tone, &status);
+    }
+    let text = Rect::from_min_max(
+        pos2(icon.right() + w::MD, row.top()),
+        pos2(end.min_rect().left() - w::MD, row.bottom()),
+    );
+    let path = if private { "" } else { folder_path(&folders[i]) };
+    let line = |dy: f32, s: &str, font, color| {
+        let r = Rect::from_center_size(text.center() + vec2(0., dy), vec2(text.width(), 22.));
+        w::cell(ui, r, s, font, color, Align2::LEFT_CENTER);
+    };
+    let dy = if private { 0. } else { 10. };
+    line(-dy, &name(i), FontId::new(w::BODY, w::named("semibold")), p.text);
+    line(dy, path, FontId::proportional(w::SECONDARY), p.text_muted);
+    let hover = ui.interact(text, ui.id().with("text"), egui::Sense::hover());
+    hover.widget_info(|| {
+        let label = format!("{} {path}", name(i));
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label.trim_end())
+    });
+    if !private {
+        hover.on_hover_text(path);
+    }
+    removed
+}
+
 impl Page {
+    fn folders(
+        &mut self,
+        ui: &mut egui::Ui,
+        core: &AppCore,
+        folders: &mut Vec<String>,
+        owner: isize,
+    ) {
+        let private = core.settings.privacy;
+        ui_theme::setting_row(ui, t("mcp.folders"), Some(t("mcp.folders_hint")), |ui| {
+            ui.add_enabled_ui(self.picker.is_none(), |ui| {
+                if w::button(ui, t("mcp.folders_add")).clicked() {
+                    self.picker = Some(session_ui::pick_folder(ui.ctx().clone(), owner, true));
+                }
+            });
+        });
+        match session_ui::picked(&mut self.picker) {
+            Some(Ok(picked)) if picked.is_empty() => (),
+            Some(answer) => {
+                self.added =
+                    Some(answer.map(|list| add_folders(&skills::paths(core), folders, &list)))
+            }
+            None => (),
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let due = self
+            .last_jobs
+            .is_none_or(|time| time.elapsed() >= Duration::from_secs(1));
+        if due {
+            self.jobs = jobs::recent(&core.claude.home);
+            self.last_jobs = Some(Instant::now());
+        }
+        if due || self.places.0 != *folders {
+            self.places = (folders.clone(), places(&skills::paths(core), folders));
+        }
+        let p = w::palette(ui);
+        let mut remove = None;
+        egui::Frame::NONE
+            .fill(p.panel)
+            .stroke(egui::Stroke::new(1_f32, p.border))
+            .corner_radius(w::RADIUS)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if folders.is_empty() {
+                    ui.add_space(w::XL);
+                    ui.vertical_centered(|ui| {
+                        let (icon, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(20.), egui::Sense::hover());
+                        w::draw_icon(ui, icon, w::Icon::Folder, p.text_muted);
+                    });
+                    w::empty_state(ui, t("mcp.folders_empty"), t("mcp.folders_empty_hint"), |_| {});
+                    ui.add_space(w::LG);
+                }
+                ui.spacing_mut().item_spacing.y = 0.;
+                for (i, place) in self.places.1.iter().enumerate() {
+                    if ui.push_id(i, |ui| folder_row(ui, folders, i, *place, private)).inner {
+                        remove = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = remove {
+            folders.remove(i);
+            self.added = None;
+        }
+        if let Some(added) = &self.added {
+            let (tone, text) = match added {
+                Ok(added) => added.notice(private),
+                Err(()) => (w::Tone::Danger, t("desktop.folder_error").into()),
+            };
+            if w::wrapped_notice(ui, tone, &text) {
+                self.added = None;
+            }
+        }
+        ui.add_space(w::SM);
+    }
     fn server(
         &mut self,
         ui: &mut egui::Ui,
@@ -2031,52 +2452,8 @@ impl Page {
                 w::segment(ui, &mut s.limit, n, &n.to_string());
             }
         });
-        ui_theme::setting_row(ui, t("mcp.folders"), None, |ui| {
-            ui.add_enabled_ui(self.picker.is_none(), |ui| {
-                if w::quiet_button(ui, t("desktop.browse")).clicked() {
-                    self.picker = Some(session_ui::pick_folder(ui.ctx().clone(), owner));
-                }
-            });
-        });
-        if let Some(picked) = session_ui::picked(&mut self.picker) {
-            if picked.is_err() {
-                self.message = Some("desktop.folder_error");
-            }
-            if let Ok(Some(path)) = picked {
-                match jobs::folder(&AppPaths::from_env(), Path::new(&path)) {
-                    Ok(p) => {
-                        let value = p.to_string_lossy().to_string();
-                        if !s.folders.contains(&value) {
-                            s.folders.push(value)
-                        }
-                    }
-                    Err(_) => self.message = Some("mcp.invalid_folder"),
-                }
-            }
-        }
-        s.folders.retain(|p| {
-            ui.push_id(p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(if private {
-                        "•••"
-                    } else {
-                        p.trim_start_matches(r"\\?\")
-                    });
-                    !w::quiet_button(ui, t("mcp.remove")).clicked()
-                })
-                .inner
-            })
-            .inner
-        });
+        self.folders(ui, core, &mut s.folders, owner);
         w::section_label(ui, t("mcp.jobs"));
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
-        if self
-            .last_jobs
-            .is_none_or(|time| time.elapsed() >= Duration::from_secs(1))
-        {
-            self.jobs = jobs::recent(home);
-            self.last_jobs = Some(Instant::now());
-        }
         if self.jobs.is_empty() {
             ui.label(t("mcp.no_jobs"));
         }

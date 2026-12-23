@@ -4,6 +4,7 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Add several allowed folders at once in Settings → MCP. The new list shows each folder's name and path, and marks folders that are missing or already covered by another one.
 - Browse now opens the Windows folder picker in front of AI Center, and says so if it cannot open.
 - Skills page no longer flashes when switching. One switch now covers every copy in a tool, a new "All three" column covers all tools, and quick clicks are queued.
 - MCP page no longer freezes or flashes: files are read and written in the background, with loading indicators, queued clicks and an "All three" switch.

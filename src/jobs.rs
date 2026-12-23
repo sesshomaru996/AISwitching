@@ -255,6 +255,10 @@ fn local(p: &Path) -> bool {
 fn key(p: &Path) -> PathBuf {
     PathBuf::from(p.to_string_lossy().to_lowercase())
 }
+/// Whether `p` is `parent` or lies in it. Both must come from [`folder`].
+pub fn within(p: &Path, parent: &Path) -> bool {
+    key(p).starts_with(key(parent))
+}
 pub fn folder(paths: &AppPaths, p: &Path) -> Result<PathBuf> {
     ensure!(local(p), "local drive required");
     let p = p.canonicalize()?;
@@ -316,7 +320,7 @@ fn validate(paths: &AppPaths, s: &Settings, p: &Path) -> Result<(PathBuf, PathBu
     ensure!(
         s.folders
             .iter()
-            .any(|a| folder(paths, Path::new(a)).is_ok_and(|a| key(&p).starts_with(key(&a)))),
+            .any(|a| folder(paths, Path::new(a)).is_ok_and(|a| within(&p, &a))),
         "not allowed"
     );
     let tree = String::from_utf8(git(&p, &["rev-parse", "--show-toplevel"])?)?;
