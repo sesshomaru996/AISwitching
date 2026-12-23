@@ -25,7 +25,7 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DispatchMessageW, EnumThreadWindows, GW_OWNER, GWLP_USERDATA,
-            GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, HICON, HMENU, IsIconic,
+            GetMessageW, GetWindow, GetWindowLongPtrW, HICON, HMENU, IsIconic,
             IsWindowVisible, KillTimer, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
             PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SW_SHOW,
             SW_SHOWNA, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
@@ -35,6 +35,8 @@ use windows_sys::Win32::{
         },
     },
 };
+
+mod panel;
 
 pub const TRAY_WINDOW_CLASS: &str = "AISwitchingTrayHostWindow";
 
@@ -66,6 +68,8 @@ pub struct TrayModel {
     pub running: usize,
     pub attention: usize,
     pub warning: bool,
+    theme: crate::settings::Theme,
+    meters: HashMap<Uuid, panel::Meters>,
     summaries: HashMap<Uuid, String>,
     tooltip: String,
     tools: Vec<Tool>,
@@ -148,6 +152,8 @@ pub fn build_tray_model(
         running: 0,
         attention: 0,
         warning: false,
+        theme: Default::default(),
+        meters: HashMap::new(),
         summaries,
         tooltip: truncate_utf16_str(&tooltip, 127),
         tools,
@@ -336,6 +342,8 @@ struct TrayWindowState {
     queue: Arc<Mutex<VecDeque<TrayUpdate>>>,
     hicon: HICON,
     taskbar_created_msg: u32,
+    popup: HWND,
+    version4: bool,
     skip_up: bool,
 }
 
@@ -346,6 +354,7 @@ fn run_tray_thread(
     ready_tx: Sender<Option<isize>>,
 ) {
     unsafe {
+        panel::init_dpi();
         let hinstance = GetModuleHandleW(ptr::null());
         let class_name = wide(TRAY_WINDOW_CLASS);
         let title = wide(crate::i18n::t("tray.host"));
@@ -386,6 +395,8 @@ fn run_tray_thread(
         let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
 
         let state = Box::new(TrayWindowState {
+            version4: add_tray_icon(hwnd, hicon, &initial_model.tooltip),
+            popup: panel::create(hwnd, action_tx.clone()),
             model: initial_model.clone(),
             action_tx,
             queue,
@@ -395,8 +406,6 @@ fn run_tray_thread(
         });
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-
-        add_tray_icon(hwnd, hicon, &initial_model.tooltip);
 
         let _ = ready_tx.send(Some(hwnd as isize));
 
@@ -408,6 +417,7 @@ fn run_tray_thread(
 
         remove_tray_icon(hwnd);
         let state_box = Box::from_raw(state_ptr);
+        panel::destroy(state_box.popup);
         DestroyIcon(state_box.hicon);
     }
 }
@@ -425,7 +435,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 unsafe { DestroyIcon(std::mem::replace(&mut state.hicon, icon)) };
             }
             if recreated {
-                unsafe { add_tray_icon(hwnd, state.hicon, &state.model.tooltip) };
+                state.version4 = unsafe { add_tray_icon(hwnd, state.hicon, &state.model.tooltip) };
             } else {
                 unsafe { update_tray_tooltip(hwnd, state.hicon, &state.model.tooltip) };
             }
@@ -436,14 +446,29 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_TIMER if wparam == 101 => {
                 unsafe {
                     KillTimer(hwnd, 101);
-                    show_context_menu(hwnd, state, true);
+                    panel::toggle(hwnd, state);
                 }
+                return 0;
+            }
+            panel::MENU => {
+                unsafe { show_context_menu(hwnd, state, false) };
                 return 0;
             }
             WM_APP_TRAY_ICON => {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
-                if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
-                    unsafe { show_context_menu(hwnd, state, false) };
+                // Version 4 sends WM_CONTEXTMENU in addition to the raw right-button events.
+                if matches!(mouse_msg, WM_CONTEXTMENU | panel::KEY_SELECT)
+                    || (!state.version4 && mouse_msg == WM_RBUTTONUP)
+                {
+                    unsafe {
+                        KillTimer(hwnd, 101);
+                        if panel::shift_down() {
+                            panel::hide(state.popup);
+                            show_context_menu(hwnd, state, false);
+                        } else {
+                            panel::toggle(hwnd, state);
+                        }
+                    }
                 } else if mouse_msg == WM_LBUTTONUP {
                     if !std::mem::take(&mut state.skip_up) {
                         unsafe {
@@ -454,6 +479,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     state.skip_up = true;
                     unsafe {
                         KillTimer(hwnd, 101);
+                        panel::hide(state.popup);
                     }
                     let _ = state.action_tx.send(TrayAction::OpenWindow);
                 }
@@ -474,6 +500,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 }
                             }
                             state.model = model;
+                            unsafe { panel::refresh(state.popup, &state.model) };
                             unsafe { update_tray_tooltip(hwnd, state.hicon, &state.model.tooltip) };
                         }
                         TrayUpdate::Balloon { title, body, is_warning } => {
@@ -546,8 +573,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState, mini: bool) {
     let tx = state.action_tx.clone();
     unsafe { append_items(root_menu, &rows, &mut actions) };
 
-    let mut pt = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut pt) };
+    let pt = unsafe { panel::icon_point(hwnd) };
     unsafe { SetForegroundWindow(hwnd) };
     let selected = unsafe {
         TrackPopupMenu(
@@ -581,18 +607,23 @@ unsafe fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) {
+unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
     let mut nid = unsafe { base_nid(hwnd) };
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | windows_sys::Win32::UI::Shell::NIF_SHOWTIP;
     nid.uCallbackMessage = WM_APP_TRAY_ICON;
     nid.hIcon = hicon;
     copy_wide_into(&mut nid.szTip, tooltip);
-    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    unsafe {
+        use windows_sys::Win32::UI::Shell::{NIM_SETVERSION, NOTIFYICON_VERSION_4};
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid) != 0
+    }
 }
 
 unsafe fn update_tray_tooltip(hwnd: HWND, hicon: HICON, tooltip: &str) {
     let mut nid = unsafe { base_nid(hwnd) };
-    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.uFlags = NIF_ICON | NIF_TIP | windows_sys::Win32::UI::Shell::NIF_SHOWTIP;
     nid.hIcon = hicon;
     copy_wide_into(&mut nid.szTip, tooltip);
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
@@ -621,6 +652,12 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 fn create_tray_icon(warning: bool) -> HICON {
     unsafe {
         let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        sized_icon(px, warning)
+    }
+}
+
+fn sized_icon(px: i32, warning: bool) -> HICON {
+    unsafe {
         let png = crate::branding::tray_png(px, warning);
         // Windows accepts a PNG directly as an RT_ICON payload.
         CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x30000, px, px, 0)
@@ -685,7 +722,7 @@ mod tests {
         quota::{QuotaReport, QuotaState, QuotaWindow},
     };
 
-    fn make_profile(provider: ProviderId, name: &str) -> Profile {
+    pub(super) fn make_profile(provider: ProviderId, name: &str) -> Profile {
         let now = Utc::now();
         Profile {
             id: Uuid::new_v4(),

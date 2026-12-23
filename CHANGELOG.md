@@ -4,6 +4,7 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Open a themed, keyboard-friendly tray panel for quota checks and account switching without opening the main window.
 - Verify saved API keys through a balance or protected catalog, not a public model list. Show check details separately from the table status.
 - Compact status badges and account details, order limits consistently, and clarify quota history and switching rules.
 - Group running processes in the switch dialog and keep actions visible while scrolling. Add API, routing and switch-list layout coverage.

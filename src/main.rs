@@ -402,7 +402,7 @@ enum Modal {
 struct AppCore {
     discovery: discovery::State,
     switches: HashMap<ProviderId, switching::SwitchNotice>,
-    tray_switch: Option<(ProviderId, Uuid)>,
+    tray_switch: Option<(ProviderId, Uuid, Option<String>)>,
     vault_root: PathBuf,
     vault: Vault,
     codex: Codex,
@@ -605,6 +605,7 @@ impl AppCore {
         }
         let active=self.active_map();
         let mut model=tray::build_tray_model(&profiles,&active,&self.quotas);
+        model.configure(&profiles, &self.quotas, &self.settings);
         model.running=self.running_count;
         model.attention=self.attention_count;
         model.warning=self.settings.tray_alert_icon && (self.attention_count>0 || active.into_iter().any(|(pid,id)|{
@@ -982,8 +983,12 @@ impl App {
     fn poll_background_events(&mut self, ctx: &egui::Context) {
         if self.pre_switch_rx.is_none() && self.modal.is_none() && !self.desk.busy() {
             let pending = self.core.lock().unwrap().tray_switch.take();
-            if let Some((pid, id)) = pending {
-                self.action_request_switch(pid, id, ctx);
+            if let Some((pid, id, signature)) = pending {
+                if let Some(signature) = signature {
+                    self.modal = Some(Modal::Unsaved { pid, id, signature });
+                } else {
+                    self.action_request_switch(pid, id, ctx);
+                }
             }
         }
         if let Some(rx) = &self.pre_switch_rx {
@@ -2960,7 +2965,29 @@ fn run_controller(
                     provider,
                     profile_id,
                 } => {
-                    core.lock().unwrap().tray_switch = Some((provider, profile_id));
+                    let mut guard = core.lock().unwrap();
+                    let signature = if guard.settings.switch_policy == Policy::Now {
+                        match guard.switch_profile(provider, profile_id, SwitchIntent::Manual) {
+                            Ok(switching::SwitchOutcome::Unsaved(signature)) => Some(signature),
+                            result => {
+                                let model = guard.tray_model();
+                                let private = guard.settings.privacy;
+                                drop(guard);
+                                sync_tray_model(&tray, model);
+                                if let Ok(switching::SwitchOutcome::Switched(mut name)) = result {
+                                    if private { name = cockpit::alias(profile_id); }
+                                    let (title, body) = format_switch_notification(provider, &name);
+                                    show_tray_balloon(&tray, &title, &body, false);
+                                    quota_worker::after_switch(&core, &tray, &ctx, provider, profile_id);
+                                } else {
+                                    show_tray_balloon(&tray, t("main.failed"), t("desk.unverified"), true);
+                                }
+                                continue;
+                            }
+                        }
+                    } else { None };
+                    guard.tray_switch = Some((provider, profile_id, signature));
+                    drop(guard);
                     tray::show_window_native(main_hwnd.load(Ordering::SeqCst));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
