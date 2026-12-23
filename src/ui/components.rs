@@ -13,6 +13,7 @@ pub enum Icon {
     Refresh,
     Search,
     Close,
+    Folder,
 }
 pub struct RailItem<'a> {
     pub icon: Icon,
@@ -20,7 +21,7 @@ pub struct RailItem<'a> {
     pub badge: Option<u32>,
 }
 
-fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
+pub fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
     let paint = ui.painter();
     let pt = |x: f32, y: f32| r.center() + vec2(x - 12., y - 12.) * (20. / 24.);
     let stroke = Stroke::new(1.7_f32 * 20. / 24., color);
@@ -91,6 +92,17 @@ fn draw_icon(ui: &Ui, r: Rect, icon: Icon, color: Color32) {
         Icon::Close => {
             line(&[(6., 6.), (18., 18.)]);
             line(&[(6., 18.), (18., 6.)]);
+        }
+        Icon::Folder => {
+            line(&[
+                (3., 19.),
+                (3., 5.),
+                (9., 5.),
+                (12., 8.),
+                (21., 8.),
+                (21., 19.),
+                (3., 19.),
+            ]);
         }
     }
 }
@@ -786,6 +798,29 @@ pub fn notice_actions(
             });
         });
     (clicked, dismissed)
+}
+/// A dismissible notice that shows its whole text, on as many lines as it needs.
+pub fn wrapped_notice(ui: &mut Ui, tone: Tone, text: &str) -> bool {
+    let (fill, border, fg) = palette(ui).tone(tone);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1_f32, border))
+        .corner_radius(RADIUS)
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            let (width, button) = (ui.available_width(), ui.spacing().interact_size.y);
+            let room = width - button - ui.spacing().item_spacing.x;
+            let text = ui.painter().layout(text.into(), FontId::proportional(BODY), fg, room);
+            let size = vec2(width, button.max(text.size().y + 2. * XS));
+            let layout = Layout::right_to_left(Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                let closed = icon_button(ui, Icon::Close, t("ui.close")).clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(text));
+                closed
+            })
+            .inner
+        })
+        .inner
 }
 // A notice floating at the bottom of the window, so it never moves the page.
 pub fn toast(

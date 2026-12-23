@@ -6,7 +6,7 @@ AI Center can show another AI your **cached** quotas without opening a window or
 
 1. In **Settings → MCP → AI Center as MCP server**, turn on Claude Code, Codex or Antigravity under **Add to tools**. If there is already a different entry named `ai-center`, check it before agreeing to replace it. The app backs up the configuration and offers Undo.
 2. Start a new session in that client. Ask “What quota is left?” The data is only as recent as the last check in AI Center.
-3. Optional: **Let AI tools hand over work** is off by default. To use it, enable it and browse to a folder you trust. Prefer a single project to a broad parent directory. Choose the maximum number of simultaneous jobs (default 2, range 1–4). Only allow clients you trust: they can request writes, not just reviews.
+3. Optional: **Let AI tools hand over work** is off by default. To use it, enable it and choose **Add folders…** under **Allowed folders**. You can select several folders at once; subfolders are included. Only add folders you trust, and prefer single projects to a broad parent directory. Choose the maximum number of simultaneous jobs (default 2, range 1–4). Only allow clients you trust: they can request writes, not just reviews.
 
 For scripts, use one of the following in place of those switches. Setup prints one line and fails rather than replacing a conflicting entry.
 

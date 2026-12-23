@@ -106,6 +106,8 @@ fn scenes() -> Vec<Scene> {
         ("skills-copy", true, |_| {}),
         ("mcp-server-dark", true, |_| {}),
         ("mcp-server-820", true, |_| {}),
+        ("mcp-server-light", false, |_| {}),
+        ("mcp-server-empty", true, |_| {}),
         ("mcp-dark", true, |_| {}),
         ("mcp-light", false, |_| {}),
         ("mcp-820", true, |_| {}),
@@ -242,7 +244,9 @@ fn scenes() -> Vec<Scene> {
             })
         }),
     ] {
-        let size = if name.ends_with("820") {
+        let size = if name.starts_with("mcp-server") {
+            [if name.ends_with("820") { 820. } else { 1400. }, 1160.]
+        } else if name.ends_with("820") {
             [820., 560.]
         } else if name == "quota-overlay" {
             [1000., 700.]
@@ -368,7 +372,19 @@ fn prepare(app: &mut App, scene: &Scene) {
         let server=scene.name.starts_with("mcp-server");
         let mut core=app.core.lock().unwrap();
         core.settings.handoff.enabled=server;
-        core.settings.handoff.folders=if server{vec![r"C:\Projects\Atlas".into()]}else{vec![]};
+        core.settings.handoff.folders = if server && scene.name != "mcp-server-empty" {
+            [
+                r"\\?\C:\Projects\Atlas",
+                r"\\?\D:\Clients\Northwind Trading\2026\Storefront redesign\packages\checkout-web",
+                r"\\?\C:\Projects\Atlas\services\billing",
+                r"\\?\D:\Archive\Orion",
+            ]
+            .map(String::from)
+            .into()
+        } else {
+            vec![]
+        };
+        app.desk.mcp.seed_folders(&core.settings.handoff.folders, scene.name == "mcp-server-820");
         app.desk.mcp.seed(&core, scene.name == "mcp-copy");
         app.desk.mcp.seed_jobs(server);
     }
