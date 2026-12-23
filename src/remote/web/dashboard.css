@@ -42,12 +42,6 @@
 .stats-content .kpi-value { font-size:var(--stat-number); font-weight:500; overflow-wrap:anywhere; }
 .stats-bar-col, .stats-hbar-row { background:none; padding:var(--xs); border:none; border-radius:var(--radius); }
 .stats-bar-col:hover, .stats-hbar-row:hover { background:var(--border); }
-.stats-bar-col { flex:1 0 auto; min-width:55px; }
-.stats-bar-fill { display:block; }
-.stats-hbars { max-height:380px; overflow:auto; }
-.stats-hbar-row { text-align:left; flex-shrink:0; }
-.stats-hbar-head { overflow-wrap:anywhere; }
-.stats-hbar-head strong { white-space:nowrap; }
 .stats-hbar-row .quota-fill { display:block; }
 .page-body { overscroll-behavior-y:contain; }
 @media (max-width:560px) {

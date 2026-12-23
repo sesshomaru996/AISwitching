@@ -168,7 +168,7 @@ impl Pricing {
             ui.small(tr!(
                 "stats.prices_last",
                 time = catalog.fetched_at.with_timezone(&Local).format("%Y-%m-%d %H:%M"),
-                count = catalog.models.len()
+                count = crate::numbers::integer(catalog.models.len())
             ));
             crate::ui_theme::section(ui, t("stats.catalog_edit"), t("stats.catalog_edit"), "", false, |ui| {
                 ui.add(crate::ui_theme::input(ui, &mut self.filter).hint_text(t("ep.search")));
@@ -177,7 +177,7 @@ impl Pricing {
                     for (name, prices) in &catalog.models {
                         if !name.to_lowercase().contains(&query) { continue; }
                         let exists = rates.iter().any(|r| r.catalog_missing.is_some() && r.prefix == *name);
-                        let values = prices.map(|v| v.map_or_else(|| "—".into(), |p| p.to_string()));
+                        let values = prices.map(|v| v.map_or_else(|| "—".into(), |p| crate::numbers::integer(p)));
                         if ui.add_enabled(!exists, crate::ui_theme::button_widget(format!("{name}   {}", values.join(" / ")))).clicked() {
                             rates.push(catalog.copy_rate(name));
                         }

@@ -483,7 +483,7 @@ pub fn key_value(ui: &mut Ui, label: &str, value: &str) {
         value,
         palette(ui).text,
         value.chars().any(|c| c.is_ascii_digit())
-            && value.trim_end_matches(" ms").chars().all(|c| c.is_ascii_digit() || " :/.,%$≈→·-+".contains(c)),
+            && value.trim_end_matches(" USD").trim_end_matches(" ms").chars().all(|c| c.is_ascii_digit() || " :/.,%$≈→·-+".contains(c)),
     );
 }
 

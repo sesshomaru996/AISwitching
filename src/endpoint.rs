@@ -257,9 +257,9 @@ impl Balance {
         match *self {
             Self::Unlimited => t("ep.unlimited").into(),
             Self::Amount { left, unit, .. } => match unit {
-                Unit::Quota => format!("{left:.2}"),
-                Unit::EstimatedUsd => format!("≈${left:.2}"),
-                _ => format!("${left:.2}"),
+                Unit::Quota => crate::numbers::decimal(left, 2),
+                Unit::EstimatedUsd => format!("≈${}", crate::numbers::decimal(left, 2)),
+                _ => format!("${}", crate::numbers::decimal(left, 2)),
             }
         }
     }
@@ -434,7 +434,7 @@ impl Check {
             else if !r.partial { parts.push(t("ep.not_found").into()); }
         }
         if self.samples.len() > 1 {
-            let trend = self.samples.iter().map(|http| http.map(|ms| ms.to_string()).unwrap_or_else(|| "×".into())).collect::<Vec<_>>();
+            let trend = self.samples.iter().map(|http| http.map(|ms| crate::numbers::integer(ms)).unwrap_or_else(|| "×".into())).collect::<Vec<_>>();
             let failures = self.samples.iter().rev().take_while(|http| http.is_none()).count();
             parts.push(format!("{}: {} ms · {}: {failures}", t("health.latency"), trend.join(" → "), t("health.failed")));
         }
@@ -454,7 +454,7 @@ impl Check {
             }
             if self.updated.is_some() { return; }
             if let Some((code, ms)) = report.http {
-                ui.label(format!("{} · HTTP {code} · {ms} ms", t("ep.live")));
+                ui.label(format!("{} · HTTP {code} · {} ms", t("ep.live"), crate::numbers::integer(ms)));
             }
             ui.label(crate::ui_theme::mono(format_local_short(report.time)).small());
         });
@@ -613,7 +613,7 @@ impl App {
         ds::key_value(ui, t("ep.balance"), balance.as_deref().unwrap_or("–"));
         let http = result.and_then(|r| r.http);
         ds::key_value(ui, t("ep.http"), &http.map_or_else(|| "–".into(), |(code, _)| code.to_string()));
-        ds::key_value(ui, t("ep.duration"), &http.map_or_else(|| "–".into(), |(_, ms)| format!("{ms} ms")));
+        ds::key_value(ui, t("ep.duration"), &http.map_or_else(|| "–".into(), |(_, ms)| format!("{} ms", crate::numbers::integer(ms))));
         let address = p.info.base_url.as_deref().or_else(|| {
             (p.provider == ProviderId::Codex && p.info.auth_kind == "apikey").then_some(CODEX_API)
         });
@@ -884,6 +884,7 @@ mod tests {
 
     #[test]
     fn plain_key_and_defensive_balances() {
+        assert_eq!(sub_usage(&serde_json::json!({"balance":1234.56})).unwrap().column(), "$1,234.56");
         let plain = Snapshot::Codex(br#"{"OPENAI_API_KEY":"fixture-key"}"#.to_vec());
         let target = Target::saved(&plain).unwrap();
         assert!(target.key.as_str() == "fixture-key");

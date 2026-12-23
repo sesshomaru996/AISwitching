@@ -30,7 +30,7 @@ impl App {
             (SessionTab::Done, t("sx.done"), counts.done),
             (SessionTab::All, t("sx.all"), counts.all),
         ];
-        let labels = choices.map(|(_, name, n)| format!("{name} {n}"));
+        let labels = choices.map(|(_, name, n)| format!("{name} {}", crate::numbers::integer(n)));
         let mut current = choices
             .iter()
             .position(|(tab, _, _)| f.view == View::Tab(*tab))
@@ -204,7 +204,7 @@ impl App {
                         if !ws.checked.is_empty()
                             && crate::ui_theme::button(
                                 ui,
-                                format!("{} ({})", t("sx.preview"), ws.checked.len()),
+                                format!("{} ({})", t("sx.preview"), crate::numbers::integer(ws.checked.len())),
                             )
                             .clicked()
                         {
@@ -492,7 +492,7 @@ impl Workspace {
                 }
                 let mut tip = format!(
                     "{title}\n{second} · {state} · {}",
-                    format_token_count(s.tokens.effective_total())
+                    crate::numbers::integer(s.tokens.effective_total())
                 );
                 if !private && let Some(note) = note {
                     tip.push_str(&format!("\n{}", note.tags));

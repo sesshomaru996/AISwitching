@@ -376,15 +376,15 @@ impl Budgets {
             if s.period == Window::Subscription {
                 ui.label(crate::ui_theme::mono(tr!(
                     "stats.fee",
-                    fee = format!("{:.2}", s.amount),
-                    value = format!("{:.4}", s.known),
-                    ratio = if s.incomplete { "—".into() } else { format!("{ratio:.2}×") }
+                    fee = decimal(s.amount, 2),
+                    value = decimal(s.known, 4),
+                    ratio = if s.incomplete { "—".into() } else { format!("{}×", decimal(ratio, 2)) }
                 )));
             } else {
                 ui.add(egui::ProgressBar::new(ratio.min(1.) as f32).text(format!(
-                    "${:.4} / ${:.2}  ·  {:.1}%",
-                    s.known,
-                    s.amount,
+                    "${} / ${}  ·  {:.1}%",
+                    decimal(s.known, 4),
+                    decimal(s.amount, 2),
                     ratio * 100.
                 )));
             }
@@ -402,7 +402,7 @@ impl Budgets {
                     ui.small(translate("stats.incomplete"));
                 }
                 if let Some(projected) = s.projected {
-                    ui.label(crate::ui_theme::mono(tr!("stats.projection", cost = format!("{projected:.2}"))).small());
+                    ui.label(crate::ui_theme::mono(tr!("stats.projection", cost = decimal(projected, 2))).small());
                 }
             });
         }

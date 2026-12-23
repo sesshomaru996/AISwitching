@@ -1,5 +1,5 @@
 use super::*;
-use crate::sessions::{SessionCounts, SessionTab, format_token_count};
+use crate::sessions::{SessionCounts, SessionTab};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, os::windows::process::CommandExt};
 
@@ -194,18 +194,21 @@ fn project_row(
         title.add(egui::Label::new(RichText::new(path).small()).truncate());
     }
     let ink = ds::palette(ui).text_strong;
+    let exact = crate::numbers::integer(tokens);
+    let font = egui::FontId::monospace(ds::BODY);
+    let fits = ui.painter().layout_no_wrap(exact.clone(), font.clone(), ink).size().x <= col - ds::SM;
     for (i, (label, value, color)) in [
-        (t("stats.sessions"), count.to_string(), ink),
+        (t("stats.sessions"), crate::numbers::integer(count), ink),
         (
             t("desk.running"),
-            running.to_string(),
+            crate::numbers::integer(running),
             if running > 0 {
                 ds::palette(ui).active_dot
             } else {
                 ink
             },
         ),
-        (t("stats.tokens"), format_token_count(tokens), ink),
+        (t("stats.tokens"), if fits { exact.clone() } else { crate::numbers::compact(tokens) }, ink),
     ]
     .into_iter()
     .enumerate()
@@ -226,14 +229,15 @@ fn project_row(
             ui,
             bounds(10.),
             &value,
-            egui::FontId::monospace(ds::BODY),
+            font.clone(),
             color,
-            egui::Align2::CENTER_CENTER,
+            egui::Align2::RIGHT_CENTER,
         );
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, path));
+    let tip = format!("{path} · {}", tr!("ui.tokens_total", count = exact));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
     response
-        .on_hover_text(path)
+        .on_hover_text(tip)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -509,17 +513,17 @@ impl App {
             list.set_clip_rect(rect);
             let summary = format!(
                 "{} · {} · {} · {}\n{}\n{}",
-                tr!("ui.running_sessions", count = totals.working),
-                tr!("ui.idle_sessions", count = totals.open),
-                tr!("ui.total_sessions", count = all.len()),
-                tr!("ui.tokens_total", count = format_token_count(total)),
+                tr!("ui.running_sessions", count = crate::numbers::integer(totals.working)),
+                tr!("ui.idle_sessions", count = crate::numbers::integer(totals.open)),
+                tr!("ui.total_sessions", count = crate::numbers::integer(all.len())),
+                tr!("ui.tokens_total", count = crate::numbers::integer(total)),
                 last.map(format_local_short)
                     .unwrap_or_else(|| t("ui.scanning").into()),
                 t("sx.sampled")
             );
             clear = self.list_controls(&mut list, &all, private, counts, &summary);
             if !wide && !runs.is_empty() {
-                list.menu_button(format!("{} ({})", t("desktop.runs"), runs.len()), |ui| {
+                list.menu_button(format!("{} ({})", t("desktop.runs"), crate::numbers::integer(runs.len())), |ui| {
                     ui.set_width(460.);
                     egui::ScrollArea::vertical()
                         .max_height(300.)
@@ -587,7 +591,7 @@ impl App {
                     let run_tab = if pending == 0 {
                         t("desktop.runs").to_owned()
                     } else {
-                        format!("{} ({pending})", t("desktop.runs"))
+                        format!("{} ({})", t("desktop.runs"), crate::numbers::integer(pending))
                     };
                     ds::tabs(
                         ui,
@@ -702,7 +706,7 @@ impl App {
             "sx.meta",
             tool = s.tool.display_name(),
             account = account,
-            n = format_token_count(s.tokens.effective_total())
+            n = crate::numbers::integer(s.tokens.effective_total())
         );
         ui.horizontal_top(|ui| {
             if ui.ctx().screen_rect().width() < 1100.
@@ -738,7 +742,7 @@ impl App {
                     }
                     if !s.agents.is_empty() {
                         ui.menu_button(
-                            format!("{} ({})", t("sx.activity.agent"), s.agents.len()),
+                            format!("{} ({})", t("sx.activity.agent"), crate::numbers::integer(s.agents.len())),
                             |ui| {
                                 ui.set_max_width(320.);
                                 egui::ScrollArea::vertical()
@@ -905,7 +909,7 @@ impl App {
             if total == 0 {
                 t("stats.unknown").into()
             } else {
-                format_token_count(total)
+                crate::numbers::integer(total)
             }
         )));
         if s.file_size > sessions::SUMMARY_HEAD_BYTES as u64 + sessions::SUMMARY_TAIL_BYTES {
@@ -919,7 +923,7 @@ impl App {
         ];
         let max = counts.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
         for (name, n) in counts {
-            ui_theme::key_value(ui, name, &n.to_string());
+            ui_theme::key_value(ui, name, &crate::numbers::integer(n));
             ui.add(egui::ProgressBar::new(n as f32 / max as f32).desired_height(7.));
         }
         ui.small(t("sx.overlap"));
@@ -927,7 +931,7 @@ impl App {
             let seconds = (end - start).num_seconds().max(0);
             ui_theme::key_value(ui, t("sx.elapsed"), &format!(
                 "{}:{:02}:{:02}",
-                seconds / 3600,
+                crate::numbers::integer(seconds / 3600),
                 (seconds / 60) % 60,
                 seconds % 60
             ));
@@ -939,7 +943,7 @@ impl App {
         ui.label(crate::ui_theme::mono(format!(
             "{} · {}",
             t("sx.cost"),
-            cost.map(|c| format!("USD {c:.4}"))
+            cost.map(|c| format!("USD {}", crate::numbers::decimal(c, 4)))
                 .unwrap_or_else(|| t("stats.unknown").into())
         )))
         .on_hover_text(t("stats.estimate"));
@@ -949,7 +953,7 @@ impl App {
             (EventKind::User, t("stats.turns")),
             (EventKind::ToolCall, t("stats.calls")),
         ] {
-            ui_theme::key_value(ui, label, &events.iter().filter(|ev| ev.kind == kind).count().to_string());
+            ui_theme::key_value(ui, label, &crate::numbers::integer(events.iter().filter(|ev| ev.kind == kind).count()));
         }
         let mut times = events
             .iter()
@@ -986,7 +990,7 @@ impl App {
                     ui.id().with(idx),
                     egui::Sense::hover(),
                 )
-                .on_hover_text(format!("{time} · {n}"));
+                .on_hover_text(format!("{time} · {}", crate::numbers::integer(n)));
             }
             ui.small(t("sx.events"));
         }
@@ -1518,7 +1522,7 @@ impl App {
                 save = ui_theme::enabled_primary(
                     ui,
                     count > 0,
-                    &format!("{} ({count})", t("ui.export_markdown")),
+                    &format!("{} ({})", t("ui.export_markdown"), crate::numbers::integer(count)),
                 )
                 .clicked();
             },
@@ -1660,7 +1664,7 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
                     ui_theme::section(ui, ui.next_auto_id(), t("sx.original"), "", false, |ui| original_input(ui, &ev.text));
                 }
                 if let Some(citations) = citations {
-                    ui_theme::section(ui, ui.next_auto_id(), t("sx.sources"), &citations.entries.len().to_string(), false, |ui| {
+                    ui_theme::section(ui, ui.next_auto_id(), t("sx.sources"), &crate::numbers::integer(citations.entries.len()), false, |ui| {
                         for entry in citations.entries {
                             ui.add(
                                 egui::Label::new(RichText::new(entry.source).monospace()).wrap(),

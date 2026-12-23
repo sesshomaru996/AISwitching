@@ -67,7 +67,7 @@ fn elapsed(ms: i64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
     } else {
-        format!("{:.1} s", ms as f64 / 1000.)
+        format!("{} s", crate::numbers::decimal(ms as f64 / 1000., 1))
     }
 }
 
@@ -445,9 +445,9 @@ impl Timeline {
             ui.label(
                 crate::ui_theme::mono(format!(
                     "{} {}  ·  {} {}",
-                    self.visible.len(),
+                    crate::numbers::integer(self.visible.len()),
                     t("sx.steps"),
-                    failures,
+                    crate::numbers::integer(failures),
                     t("sx.activity.errors")
                 ))
                 .small(),
@@ -692,7 +692,7 @@ impl Timeline {
                     self.page += 1;
                 }
                 ui.label(
-                    crate::ui_theme::mono(format!("{} / {}", last + 1 - self.page, last + 1))
+                    crate::ui_theme::mono(format!("{} / {}", crate::numbers::integer(last + 1 - self.page), crate::numbers::integer(last + 1)))
                         .small(),
                 );
                 if ui
@@ -742,13 +742,13 @@ impl Timeline {
                     let mut parts: Vec<_> = kinds
                         .into_iter()
                         .map(|(c, n)| match c {
-                            Category::Read => tr!("sx.read", n = n),
-                            Category::Edit => tr!("sx.edit", n = n),
-                            _ => format!("{}: {n}", category_name(c)),
+                            Category::Read => tr!("sx.read", n = crate::numbers::integer(n)),
+                            Category::Edit => tr!("sx.edit", n = crate::numbers::integer(n)),
+                            _ => format!("{}: {}", category_name(c), crate::numbers::integer(n)),
                         })
                         .collect();
                     if failed > 0 {
-                        parts.push(tr!("sx.failed", n = failed));
+                        parts.push(tr!("sx.failed", n = crate::numbers::integer(failed)));
                     }
                     if running {
                         parts.push(t("sessions.running").into());
@@ -781,7 +781,7 @@ impl Timeline {
                         if group.len() > limit
                             && crate::ui_theme::button(
                                 ui,
-                                format!("{} (+{})", t("sx.activity.more"), group.len() - limit),
+                                format!("{} (+{})", t("sx.activity.more"), crate::numbers::integer(group.len() - limit)),
                             )
                             .clicked()
                         {

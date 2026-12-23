@@ -37,7 +37,7 @@ fn metadata(path: &Path) -> String {
         Ok(m) if m.is_file() => {
             let modified = m.modified().map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
                 .unwrap_or_else(|_| "?".into());
-            format!("{} B, mtime={modified}", m.len())
+            format!("{} B, mtime={modified}", crate::numbers::integer(m.len()))
         }
         Ok(_) => t("diagnose.not_file").into(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => t("diagnose.missing").into(),
@@ -48,7 +48,7 @@ fn metadata(path: &Path) -> String {
 
 fn cred_metadata(creds: &impl Credentials, target: &str) -> String {
     match creds.read(target) {
-        Ok(Some(bytes)) => format!("{} B", bytes.len()),
+        Ok(Some(bytes)) => format!("{} B", crate::numbers::integer(bytes.len())),
         Ok(None) => t("diagnose.missing").into(),
         Err(err) => tr!("diagnose.cred_error", error = mask_secrets(&format!("{err:#}"))),
     }

@@ -194,7 +194,7 @@ impl App {
         ui.ctx()
             .request_repaint_after(UNDO_WINDOW.saturating_sub(n.started.elapsed()));
         let detail = match n.count {
-            Some(count) => tr!("switch.sessions", count = count),
+            Some(count) => tr!("switch.sessions", count = crate::numbers::integer(count)),
             None => t("switch.unknown").into(),
         };
         let previous = n.previous;

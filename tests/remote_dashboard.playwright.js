@@ -64,12 +64,14 @@ module.exports = async (browser, assets, scenes) => {
       requests.push(q);
       const choices = [['Codex'], ['Workspace'], ['gpt'], ['Project']];
       const total = summary(3, null);
+      Object.assign(total.metrics, {input:1148959, output:219901, read:56721668});
+      total.tokens = 58090528;
       const report = {
         range:{start:'2026-12-10',end:'2026-12-16'}, today_tokens:2000,
         previous:summary(1, 0.1), total, choices, privacy:false, skipped_files:0,
-        budgets:[{name:'Test scope',period:'month',start:'2026-12-01',amount:10,known:9,level:80,projected:18,spike:true}],
+        budgets:[{name:'Test scope',period:'month',start:'2026-12-01',amount:1234.56,known:1000,level:80,projected:18,spike:true}],
         details:choices.map(([name]) => [{name,summary:total}]),
-        series:[{name:'2026-12-10',summary:summary(1,0.025)}, {name:'2026-12-16',summary:summary(2,null)}],
+        series:[{name:'2026-12-10',summary:{...summary(1,0.025), tokens:999999}}, {name:'2026-12-16',summary:{...summary(2,null), tokens:1234560000}}],
       };
       return r.fulfill({json:{report}});
     }
@@ -130,6 +132,16 @@ module.exports = async (browser, assets, scenes) => {
     await tab.click('#btn-clear-account-search');
     await nav('stats');
     await tab.waitForSelector('.stats-hbar-row');
+    async function checkNumbers() {
+      await tab.waitForSelector('.stats-hbar-row');
+      const text = await tab.innerText('#stats-content');
+      for (const value of ['56,721,668','58,090,528','$1,234.56']) assert(text.includes(value), value);
+      assert.deepEqual(await tab.locator('.stats-bar-value').allTextContents(), ['1.00M','1.23B']);
+      const bar = tab.locator('.stats-bar-col').last();
+      assert((await bar.getAttribute('title')).includes('1,234,560,000'));
+      assert.equal(await bar.getAttribute('aria-label'), await bar.getAttribute('title'));
+    }
+    await checkNumbers();
     await scenes(tab,'statistics');
     await nav('settings');
     await fit('#device-admin');
@@ -137,6 +149,8 @@ module.exports = async (browser, assets, scenes) => {
     await scenes(tab,'settings');
     await tab.selectOption('#web-language','vi');
     await tab.waitForSelector('html[lang=vi]');
+    await nav('stats');
+    await checkNumbers();
     await nav('quota');
     await fit('#page-quota .page-body');
     await tab.click('[data-quota-focus="details:demo"]');

@@ -1808,7 +1808,8 @@ button {
   flex-direction: column;
   align-items: center;
   gap: var(--xs);
-  min-width: 0;
+  flex: 1 0 auto;
+  min-width: 55px;
 }
 
 .stats-bar-value {
@@ -1831,6 +1832,7 @@ button {
 }
 
 .stats-bar-fill {
+  display: block;
   width: 100%;
   background: var(--bar-active);
   border-radius: var(--radius) var(--radius) 0 0;
@@ -1848,22 +1850,33 @@ button {
 }
 
 .stats-hbars {
+  max-height: 380px;
+  overflow: auto;
   display: flex;
   flex-direction: column;
   gap: var(--sm);
 }
 
 .stats-hbar-row {
+  text-align: left;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: var(--xs);
 }
 
 .stats-hbar-head {
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;
   display: flex;
   justify-content: space-between;
   gap: var(--sm);
   font-size: var(--secondary);
+}
+
+.stats-hbar-head strong {
+  margin-left: auto;
+  text-align: right;
 }
 
 /* Settings Page */

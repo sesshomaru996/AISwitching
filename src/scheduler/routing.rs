@@ -132,7 +132,7 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
                 ui,
                 "route.groups",
                 t("route.groups"),
-                &groups.len().to_string(),
+                &crate::numbers::integer(groups.len()),
                 false,
                 |ui| {
                     for name in groups {
@@ -163,7 +163,7 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             ui,
             "order",
             t("route.order"),
-            &oauth.clone().count().to_string(),
+            &crate::numbers::integer(oauth.clone().count()),
             auto,
             |ui| {
                 ui.label(t("route.order_hint"));
@@ -543,13 +543,13 @@ pub fn pool(core: &AppCore, pid: ProviderId) -> Option<Pool> {
     let ready = counts.get("route.ready").map(ToString::to_string).unwrap_or_default();
     let summary = counts
         .into_iter()
-        .map(|(k, n)| format!("{n} {}", t(k)))
+        .map(|(k, n)| format!("{} {}", crate::numbers::integer(n), t(k)))
         .collect::<Vec<_>>()
         .join(" · ");
     let averages = averages
         .into_iter()
         .filter(|(_, (_, n))| *n > 1)
-        .map(|((plan, key), (sum, n))| format!("{plan} · {key} {:.0}% ({n})", sum / n as f32))
+        .map(|((plan, key), (sum, n))| format!("{plan} · {key} {:.0}% ({})", sum / n as f32, crate::numbers::integer(n)))
         .collect();
     resets.sort();
     let resets = resets

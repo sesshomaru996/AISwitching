@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod i18n;
+mod numbers;
 use i18n::{Language, t};
 mod quota_page;
 mod endpoint;
@@ -2184,7 +2185,7 @@ impl App {
         let response = ui_theme::dialog_frame(
             ctx,
             "activity-log".into(),
-            &tr!("ui.log_title", count = entries.len()),
+            &tr!("ui.log_title", count = crate::numbers::integer(entries.len())),
             640.,
             |ui| {
                 if entries.is_empty() {
@@ -2406,7 +2407,7 @@ impl App {
                         ui.small(t("desk.future"));
                         use sessions::process::Kind;
                         if !confirm {
-                            ui.label(tr!("ui.live_count", count = request.running().count()));
+                            ui.label(tr!("ui.live_count", count = crate::numbers::integer(request.running().count())));
                         }
                         for heading in ["ui.proc_cli", "ui.helpers", "ui.proc_desktop", "ui.cannot_close"] {
                             let mut first = true;
@@ -2876,7 +2877,7 @@ impl App {
                 Ok(count) => {
                     self.core.lock().unwrap().set_notice(
                         NoticeKind::Success,
-                        tr!("ui.vault_exported", count = count),
+                        tr!("ui.vault_exported", count = crate::numbers::integer(count)),
                     );
                     self.modal = None;
                 }
@@ -2905,7 +2906,7 @@ impl App {
                         core.refresh_all_statuses();
                         core.set_notice(
                             NoticeKind::Success,
-                            tr!("ui.vault_imported", added = summary.imported, updated = summary.updated, skipped = summary.skipped),
+                            tr!("ui.vault_imported", added = crate::numbers::integer(summary.imported), updated = crate::numbers::integer(summary.updated), skipped = crate::numbers::integer(summary.skipped)),
                         );
                     }
                     self.sync_tray();

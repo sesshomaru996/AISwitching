@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { t: tr, labels, node } = window.RemoteUI;
+  const { t: tr, labels, node, formatNumber, formatDecimal } = window.RemoteUI;
 
   const REFRESH_INTERVAL_MS = 5000;
   const THINKING_CLAMP_CHARS = 600;
@@ -931,7 +931,7 @@
     if (s?.agents?.length) {
       const agents = document.createElement('select');
       agents.className = 'meta-pill';
-      const label = tr('Tác nhân con', 'Subagents') + ' (' + s.agents.length + ')';
+      const label = tr('Tác nhân con', 'Subagents') + ' (' + formatNumber(s.agents.length) + ')';
       agents.setAttribute('aria-label', label);
       agents.add(new Option(label, ''));
       for (const agent of s.agents) agents.add(new Option(agent.label, agent.scoped_id));
@@ -1106,7 +1106,7 @@
         count++;
       }
       i--;
-      summary.textContent = tr('Thông tin hệ thống', 'System activity') + ' · ' + count;
+      summary.textContent = tr('Thông tin hệ thống', 'System activity') + ' · ' + formatNumber(count);
       frag.appendChild(group);
     }
     dom.transcriptBlocks.appendChild(frag);
@@ -1210,7 +1210,7 @@
       completed: tr('✓ Xong', '✓ Done'), unknown: tr('? Chưa rõ', '? Unknown'),
     }[activityState(item)];
     const ms = item.duration_ms;
-    const duration = Number.isFinite(ms) ? (ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s') : '';
+    const duration = Number.isFinite(ms) ? (ms < 1000 ? ms + ' ms' : formatDecimal(ms / 1000, 1) + ' s') : '';
     return [status, duration].filter(Boolean).join(' · ');
   }
 
@@ -1286,13 +1286,13 @@
     });
     const label = activitySpan('', 'tools-summary-main');
     summary.append(label);
-    if (errors) summary.append(activitySpan(errors + tr(' lỗi', ' failed'), 'tools-error-tag'));
-    if (running) summary.append(activitySpan('◌ ' + running + tr(' đang chạy', ' running'), 'activity-meta running'));
+    if (errors) summary.append(activitySpan(formatNumber(errors) + tr(' lỗi', ' failed'), 'tools-error-tag'));
+    if (running) summary.append(activitySpan('◌ ' + formatNumber(running) + tr(' đang chạy', ' running'), 'activity-meta running'));
     if (items.length === 1 && !running && !errors) summary.append(activitySpan(activityInfo(first), 'activity-meta'));
     function expand() {
       const open = state.uiExpanded.tools.has(key);
       summary.setAttribute('aria-expanded', String(open));
-      const caption = items.length === 1 ? activityTitle(first) : items.length + ' · ' + activityTitle(first);
+      const caption = items.length === 1 ? activityTitle(first) : formatNumber(items.length) + ' · ' + activityTitle(first);
       label.textContent = activityName(first) + ' · ' + caption;
       summary.title = label.textContent;
       list.hidden = !open;
@@ -1336,8 +1336,8 @@
     const mode = $('activity-mode').value;
     const { spans, end, origin } = projectActivity(items, mode);
     const missing = items.length - spans.length;
-    $('activity-count').textContent = items.length + tr(' hoạt động', ' activities')
-      + (missing ? ' · ' + missing + tr(' thiếu mốc giờ', ' untimed') : '')
+    $('activity-count').textContent = formatNumber(items.length) + tr(' hoạt động', ' activities')
+      + (missing ? ' · ' + formatNumber(missing) + tr(' thiếu mốc giờ', ' untimed') : '')
       + (state.transcriptTruncated ? tr(' · Đã cắt bớt', ' · Partial history') : '');
     const previousScroll = list.scrollTop;
     const lanes = [tr('Nội bộ', 'Internal'), tr('Tin nhắn', 'Messages'), tr('Công cụ', 'Tools')].map(label => {
@@ -1350,7 +1350,7 @@
       const axis = document.createElement('footer');
       for (const tick of [0, end]) {
         const label = mode === 'actual' ? new Date(origin + tick).toLocaleTimeString(document.documentElement.lang)
-          : mode === 'duration' ? (tick / 1000).toFixed(2) + ' s' : '#' + (tick || 1);
+          : mode === 'duration' ? formatDecimal(tick / 1000, 2) + ' s' : '#' + formatNumber(tick || 1);
         axis.append(activitySpan(label, 'activity-time'));
       }
       chart.append(axis);
@@ -1517,7 +1517,7 @@
         const details = document.createElement('details');
         details.className = 'prompt-details';
         const label = document.createElement('summary');
-        label.textContent = tr('Nguồn bộ nhớ', 'Memory sources') + ' · ' + block.citations.entries.length;
+        label.textContent = tr('Nguồn bộ nhớ', 'Memory sources') + ' · ' + formatNumber(block.citations.entries.length);
         details.append(label);
         for (const {source, note} of block.citations.entries) {
           const line = document.createElement('div');
@@ -2223,7 +2223,7 @@
     const queuedCount = Number(run.queued_count ?? run.queued ?? 0);
     let label = RUN_STATE_LABELS[st] || st;
     if (st === 'running') label = tr('Đang chạy…', 'Running…');
-    if (queuedCount > 0) label += tr(' (hàng đợi: ', ' (queued: ') + queuedCount + ')';
+    if (queuedCount > 0) label += tr(' (hàng đợi: ', ' (queued: ') + formatNumber(queuedCount) + ')';
     if (st === 'failed' && run.exit_code !== undefined && run.exit_code !== null) {
       label += tr(' (mã thoát ', ' (exit code ') + run.exit_code + ')';
     }
@@ -2362,7 +2362,7 @@
       const panel = $('pending-runs');
       panel.hidden = !runs.length && saved;
       panel.querySelector('summary').textContent = saved
-        ? tr('Chưa liên kết phiên', 'Unlinked runs') + ' · ' + runs.length
+        ? tr('Chưa liên kết phiên', 'Unlinked runs') + ' · ' + formatNumber(runs.length)
         : tr('Không thể lưu bản khôi phục', 'Recovery storage unavailable');
       $('pending-links').replaceChildren(...runs.map(run => {
         const link = document.createElement('a');
@@ -2678,12 +2678,6 @@
     return PROVIDER_NAMES[norm] || String(slug || tr('Công cụ', 'Tool'));
   }
 
-  function formatNumber(val) {
-    const num = Number(val);
-    if (!Number.isFinite(num)) return String(val);
-    return num.toLocaleString(document.documentElement.lang);
-  }
-
   function formatResetTime(iso) {
     if (!iso) return '';
     const date = new Date(iso);
@@ -2758,7 +2752,7 @@
     const count = Number(runningCount);
     if (Number.isFinite(count) && count > 0) {
       dom.navBadgeSessions.hidden = false;
-      dom.navBadgeSessions.textContent = String(count);
+      dom.navBadgeSessions.textContent = formatNumber(count);
     } else {
       dom.navBadgeSessions.hidden = true;
       dom.navBadgeSessions.textContent = '';
@@ -2952,7 +2946,7 @@
       titleWrap.setAttribute('aria-expanded', String(!rows.hidden));
       const countEl = document.createElement('span');
       countEl.className = 'provider-count';
-      countEl.textContent = sorted.length + (sorted.length === 1 ? ' ' + labels.account : tr(' tài khoản', ' accounts'));
+      countEl.textContent = formatNumber(sorted.length) + (sorted.length === 1 ? ' ' + labels.account : tr(' tài khoản', ' accounts'));
 
       titleWrap.append(countEl);
 
@@ -4161,7 +4155,7 @@
       const selected = state.filters.statuses;
       for (const box of boxes) box.checked = selected.length ? selected.includes(box.value) : !box.value;
       summary.textContent = selected.length > 1
-        ? tr(selected.length + ' trạng thái', selected.length + ' statuses')
+        ? tr(formatNumber(selected.length) + ' trạng thái', formatNumber(selected.length) + ' statuses')
         : choices[selected[0] || ''];
       summary.title = selected.map(key => choices[key]).join(', ') || choices[''];
     }

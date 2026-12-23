@@ -557,16 +557,6 @@ pub fn compute_stats(sessions: &[SessionSummary]) -> SessionStats {
     stats
 }
 
-pub fn format_token_count(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
 pub fn export_session_markdown(summary: &SessionSummary, events: &[SessionEvent]) -> String {
     let mut out = String::new();
     let title = redact(&summary.title);
@@ -600,10 +590,10 @@ pub fn export_session_markdown(summary: &SessionSummary, events: &[SessionEvent]
         out.push_str(&format!(
             "- **{}:** {} ({}: {}, {}: {}, {}: {})\n",
             t("sessions.tokens"),
-            summary.tokens.effective_total(),
-            t("sessions.input"), summary.tokens.input_tokens,
-            t("sessions.output"), summary.tokens.output_tokens,
-            t("sessions.cache"), summary.tokens.cache_read_tokens
+            crate::numbers::integer(summary.tokens.effective_total()),
+            t("sessions.input"), crate::numbers::integer(summary.tokens.input_tokens),
+            t("sessions.output"), crate::numbers::integer(summary.tokens.output_tokens),
+            t("sessions.cache"), crate::numbers::integer(summary.tokens.cache_read_tokens)
         ));
     }
     if let Some(note) = summary.note.as_deref() {
@@ -1593,6 +1583,7 @@ mod tests {
             },
         ];
         let md = export_session_markdown(&s1, &events);
+        assert!(md.contains("1,200") && md.contains("1,000"));
         assert!(!md.contains("sk-1234567890abcdef"), "{md}");
         assert!(!md.contains("super_secret_token_999"), "{md}");
         assert!(!md.contains("secret-abc"), "{md}");

@@ -541,7 +541,7 @@ impl App {
             .iter()
             .filter(|s| s.profile_id == Some(id))
             .count();
-        ui_theme::key_value(ui, t("desk.sessions"), &links.to_string());
+        ui_theme::key_value(ui, t("desk.sessions"), &crate::numbers::integer(links));
         if let Some(dt) = discovery::expiry(&p.info) {
             ui_theme::key_value(ui, t("desk.expiry"), &format!(
                 "{} · {}",
@@ -556,9 +556,9 @@ impl App {
         if let Some(n) = self.stats.profile_tokens(id) {
             ui_theme::key_value(ui, t("desk.usage"), &format!(
                 "{} / {} / {}",
-                sessions::format_token_count(n[0]),
-                sessions::format_token_count(n[1]),
-                sessions::format_token_count(n[2])
+                crate::numbers::integer(n[0]),
+                crate::numbers::integer(n[1]),
+                crate::numbers::integer(n[2])
             ));
         }
         let history: Vec<_> = self

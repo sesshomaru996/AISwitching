@@ -173,7 +173,7 @@ impl<'a> Transaction<'a> {
                 if failures.is_empty() {
                     return Err(error);
                 }
-                return Err(anyhow!(tr!("fsutil.rollback", error=format!("{error:#}"), count=failures.len())));
+                return Err(anyhow!(tr!("fsutil.rollback", error=format!("{error:#}"), count=crate::numbers::integer(failures.len()))));
             }
             applied.push(rollback);
         }

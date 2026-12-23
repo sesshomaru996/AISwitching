@@ -336,7 +336,7 @@ pub fn weekly_reminders(
     for (i, line) in lines.iter().enumerate() {
         if i > 0 { body.push('\n'); }
         if body.encode_utf16().count() + line.encode_utf16().count() > 225 {
-            body.push_str(&tr!("weekly.more", count = lines.len() - i));
+            body.push_str(&tr!("weekly.more", count = crate::numbers::integer(lines.len() - i)));
             break;
         }
         body.push_str(line);

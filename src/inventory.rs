@@ -117,7 +117,7 @@ impl Inventory {
                     &format!(
                         "{kind} · {name}{}",
                         if files.len() > 1 { t("inv.repeat") } else { "" }
-                    ), &files.len().to_string(), false,
+                    ), &crate::numbers::integer(files.len()), false,
                     |ui| {
                         for path in files {
                             ui.label(path.display().to_string());

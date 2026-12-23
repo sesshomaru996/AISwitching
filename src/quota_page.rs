@@ -947,14 +947,14 @@ impl App {
                 })
                 .count();
             let terminals = self.core.lock().unwrap().terminals.len();
-            if ds::quiet_button(ui, &format!("{} · {count}", t("seven.open"))).clicked() {
+            if ds::quiet_button(ui, &format!("{} · {}", t("seven.open"), crate::numbers::integer(count))).clicked() {
                 self.open_sessions(None, None, None);
             }
             if let Some(n) = self.stats.today_tokens() {
                 ui.separator();
                 if ds::quiet_button(
                     ui,
-                    &format!("{} · {}", t("desk.today"), sessions::format_token_count(n)),
+                    &format!("{} · {}", t("desk.today"), crate::numbers::integer(n)),
                 )
                 .clicked()
                 {
@@ -965,7 +965,7 @@ impl App {
             if terminals > 0 {
                 ui.separator();
                 ui.add(
-                    egui::Label::new(format!("{}: {terminals}", t("desk.active_terminals")))
+                    egui::Label::new(format!("{}: {}", t("desk.active_terminals"), crate::numbers::integer(terminals)))
                         .extend(),
                 );
             }
@@ -984,7 +984,7 @@ impl App {
                         let date = Local::now().date_naive() - chrono::Duration::days(6 - i as i64);
                         if ds::quiet_button(
                             ui,
-                            &format!("{date} · {}", sessions::format_token_count(n)),
+                            &format!("{date} · {}", crate::numbers::integer(n)),
                         )
                         .clicked()
                         {
@@ -1313,7 +1313,7 @@ impl App {
             ui,
             ("sessions", expand),
             t("seven.open"),
-            &sessions.len().to_string(),
+            &crate::numbers::integer(sessions.len()),
             expand,
             |ui| {
                 for (key, title, status) in sessions {
@@ -1344,7 +1344,7 @@ impl App {
         let usage = self
             .stats
             .profile_tokens(id)
-            .map(|n| sessions::format_token_count(n[0]))
+            .map(|n| crate::numbers::integer(n[0]))
             .unwrap_or_default();
         ds::section(
             ui,

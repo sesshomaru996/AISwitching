@@ -7,7 +7,7 @@ use crate::{
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, Ui};
 use pricing::Pricing;
-use sessions::format_token_count as compact;
+use crate::numbers::{compact, decimal, integer};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex, mpsc},
@@ -319,20 +319,7 @@ impl Sum {
         }
     }
     fn values(&self) -> [f64; 11] {
-        let n = self.n;
-        [
-            self.sessions.len() as f64,
-            n.turns as f64,
-            n.tools as f64,
-            n.input as f64,
-            n.output as f64,
-            n.read as f64,
-            n.write as f64,
-            n.reason as f64,
-            n.seconds as f64,
-            self.cost,
-            n.tokens() as f64,
-        ]
+        std::array::from_fn(|i| if i == COST { self.cost } else { self.count(i) as f64 })
     }
     fn value(&self, i: usize) -> Option<f64> {
         if self.sessions.is_empty() || (i == COST && (self.unknown || self.n.tokens() == 0)) {
@@ -341,37 +328,42 @@ impl Sum {
             Some(self.values()[i])
         }
     }
+    fn count(&self, i: usize) -> u64 {
+        let n = self.n;
+        [self.sessions.len() as u64, n.turns, n.tools, n.input, n.output, n.read,
+            n.write, n.reason, n.seconds, 0, n.tokens()][i]
+    }
     fn short(&self, i: usize) -> String {
         if self.value(i).is_none() {
             return "—".into();
         }
         match i {
-            COST => format!("${:.3}", self.cost),
+            COST => format!("${}", decimal(self.cost, 3)),
             8 => format!(
                 "{}:{:02}:{:02}",
-                self.n.seconds / 3600,
+                integer(self.n.seconds / 3600),
                 self.n.seconds / 60 % 60,
                 self.n.seconds % 60
             ),
-            _ => compact(self.values()[i] as u64),
+            _ => compact(self.count(i)),
         }
     }
     fn label(&self, i: usize) -> String {
-        if i == 9 {
+        if i == COST {
             if self.unknown || self.n.tokens() == 0 {
                 translate("stats.unknown").into()
             } else {
-                format!("{:.4} USD", self.cost)
+                format!("{} USD", decimal(self.cost, 4))
             }
         } else if i == 8 {
             format!(
-                "{:02}:{:02}:{:02}",
-                self.n.seconds / 3600,
+                "{:0>2}:{:02}:{:02}",
+                integer(self.n.seconds / 3600),
                 self.n.seconds / 60 % 60,
                 self.n.seconds % 60
             )
         } else {
-            format!("{:.0}", self.values()[i])
+            integer(self.count(i))
         }
     }
 }
@@ -627,7 +619,7 @@ impl Dashboard {
         }
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
-                Ok(Event::Progress(i, m)) => self.status = tr!("stats.index", current = i, total = m),
+                Ok(Event::Progress(i, m)) => self.status = tr!("stats.index", current = integer(i), total = integer(m)),
                 Ok(Event::Done(result)) => {
                     self.rx = None;
                     self.last_attempt = Some(std::time::Instant::now());
@@ -647,7 +639,7 @@ impl Dashboard {
                             self.status = tr!(
                                 "stats.updated",
                                 time = Local::now().format("%H:%M:%S"),
-                                count = self.data.skipped
+                                count = integer(self.data.skipped)
                             );
                         }
                         Err(e) => self.status = tr!("stats.index_error", error = e),
@@ -694,9 +686,9 @@ impl Dashboard {
             ui.small(tr!(
                 "stats.window",
                 period = crate::i18n::relocalize(&w.label),
-                turns = n.turns,
-                tokens = n.tokens(),
-                calls = n.tools
+                turns = integer(n.turns),
+                tokens = integer(n.tokens()),
+                calls = integer(n.tools)
             ));
         }
     }
@@ -894,15 +886,15 @@ fn report_exports() {
         time,
         session: 1,
         key: ["Codex".into(), "A".into(), "gpt-4o".into(), "x,\"y".into()],
-        n: Counts { input: 100, turns: 1, ..Default::default() },
+        n: Counts { input: 10000, turns: 1, ..Default::default() },
     });
     let r = Report::build(&d, &Filter::default(), test_price, (time.date_naive(), time.date_naive()));
     let csv = String::from_utf8(r.bytes(false).unwrap()).unwrap();
-    assert!(csv.contains("\"x,\"\"y\",1,1,0,100,0,0,0,0,0,0.00025000"));
+    assert!(csv.contains("\"x,\"\"y\",1,1,0,10000,0,0,0,0,0,0.02500000"));
     let j: Value = serde_json::from_slice(&r.bytes(true).unwrap()).unwrap();
-    assert_eq!(j[0]["metrics"]["input"], 100);
+    assert_eq!(j[0]["metrics"]["input"], 10000);
     assert_eq!(j[0]["attribution"], "estimated");
-    assert_eq!(j[0]["tokens"], 100);
+    assert_eq!(j[0]["tokens"], 10000);
 }
 
 #[cfg(test)]

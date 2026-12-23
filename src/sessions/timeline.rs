@@ -279,12 +279,12 @@ fn patch_title(patch: &str) -> String {
     let mut title = format!("apply_patch · {}", truncate_text(first, 90));
     let extra = paths.count();
     if extra > 0 {
-        title.push_str(&format!(" (+{extra})"));
+        title.push_str(&format!(" (+{})", crate::numbers::integer(extra)));
     }
     let added = patch.lines().filter(|s| s.starts_with('+')).count();
     let removed = patch.lines().filter(|s| s.starts_with('-')).count();
     if added + removed > 0 {
-        title.push_str(&format!(" · +{added} −{removed}"));
+        title.push_str(&format!(" · +{} −{}", crate::numbers::integer(added), crate::numbers::integer(removed)));
     }
     title
 }

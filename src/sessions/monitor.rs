@@ -72,7 +72,7 @@ impl SessionSummary {
             format!("{} · {}", t("sx.monitor.last"), execution.titles[0])
         };
         if live && execution.active > execution.titles.len() {
-            label.push_str(&format!(" +{}", execution.active - execution.titles.len()));
+            label.push_str(&format!(" +{}", crate::numbers::integer(execution.active - execution.titles.len())));
         }
         Some(label)
     }

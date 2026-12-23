@@ -37,7 +37,18 @@
     button.title = button.querySelector('.nav-label').textContent;
     button.setAttribute('aria-label', button.title);
   }
-  window.RemoteUI = { t, labels, node };
+  // Number punctuation is fixed across languages; dates still use the selected locale.
+  const formatNumber = new Intl.NumberFormat('en-US').format;
+  const usd = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', maximumFractionDigits:4});
+  const formatDecimal = (n, places) => places == null ? usd.format(n) :
+    n.toLocaleString('en-US', {minimumFractionDigits:places, maximumFractionDigits:places});
+  function compact(n) {
+    if (n < 1000) return formatNumber(n);
+    if (n < 999950) return formatDecimal(n / 1e3, 1) + 'K';
+    if (n < 999995000) return formatDecimal(n / 1e6, 2) + 'M';
+    return formatDecimal(n / 1e9, 2) + 'B';
+  }
+  window.RemoteUI = { t, labels, node, formatNumber, formatDecimal };
   if (!$('app')) return;
 
   function node(tag, cls, text) {
@@ -254,7 +265,7 @@
     history.setAttribute('aria-label', t('Quota còn lại: ', 'Quota remaining: ') + points.map(p => Math.round(p[1])+'%').join(', '));
     block.append(history);
     block.append(node('small', '', points.length > 1
-      ? points.length + t(' lần kiểm tra · từ ', ' checks · since ') + new Date(points[0][0] * 1000).toLocaleString(lang)
+      ? formatNumber(points.length) + t(' lần kiểm tra · từ ', ' checks · since ') + new Date(points[0][0] * 1000).toLocaleString(lang)
       : t('Lần kiểm tra gần nhất', 'Last check')));
   }
 
@@ -428,7 +439,7 @@
     for (const item of budgets) {
       const fee = item.period === 'subscription';
       const labels = [periods[item.period], item.start, usd(item.known) + ' / ' + usd(item.amount)];
-      if (fee && !item.incomplete) labels.push((item.known / item.amount).toFixed(2) + '×');
+      if (fee && !item.incomplete) labels.push(formatDecimal(item.known / item.amount, 2) + '×');
       if (item.projected != null) labels.push(t('Dự báo: ', 'Projected: ') + usd(item.projected));
       if (item.incomplete) labels.push(t('Chỉ phần có giá','Priced subtotal only'));
       if (item.level) labels.push('≥ ' + item.level + '%');
@@ -454,8 +465,7 @@
     });
 
     const fmt = (key, num) => num == null ? '—' : key === 'usd'
-      ? num.toLocaleString(lang, {style:'currency', currency:'USD', maximumFractionDigits:4})
-      : num.toLocaleString(lang);
+      ? formatDecimal(num) : formatNumber(num);
     const total = report.total;
     const section = (title, parent) => {
       const card = node('details','stats-section-card');
@@ -481,7 +491,7 @@
       out.append(node('small','alert-value', t('Thiếu giá, số token có giá: ', 'Incomplete pricing. Priced tokens: ') + fmt('tokens',total.priced_tokens) + ' / ' + fmt('tokens',total.tokens)));
     }
     if (report.privacy) out.append(node('small','',t('Chế độ riêng tư ẩn tài khoản, dự án và mô hình.', 'Private mode hides accounts, projects and models.')));
-    if (report.skipped_files) out.append(node('small','alert-value', t('Tệp bỏ qua: ', 'Files skipped: ') + report.skipped_files));
+    if (report.skipped_files) out.append(node('small','alert-value', t('Tệp bỏ qua: ', 'Files skipped: ') + formatNumber(report.skipped_files)));
     if (!report.series.length) {
       out.append(node('div','list-empty',t('Không có dữ liệu phù hợp.', 'No matching usage.')));
       return;
@@ -508,7 +518,7 @@
         fill.style.height = (100*n/scale) + '%';
         track.append(fill);
       }
-      const value = n == null ? '—' : key === 'usd' ? fmt(key,n) : n.toLocaleString(lang, {notation:'compact', maximumFractionDigits:1});
+      const value = n == null ? '—' : key === 'usd' ? fmt(key,n) : compact(n);
       col.append(node('span','stats-bar-value',value),track,node('span','stats-bar-label',row.name.slice(row.name.length > 7 ? 5 : 0)));
       chart.append(col);
     }
@@ -530,7 +540,7 @@
         fill.style.width = 100 * (item.summary[key] || 0) / limit + '%';
         track.append(fill);
         row.append(head,track);
-        row.title = t('Lọc: ','Filter: ') + item.name;
+        row.title = t('Lọc: ','Filter: ') + summary(item);
         row.onclick = () => {
           const select = dimensionFilters[i];
           select.value = select.value === item.name ? '' : item.name;

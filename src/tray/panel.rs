@@ -388,7 +388,7 @@ impl Canvas {
         self.text(Area { x: 46, y: 7, w: 300, h: 29 }, "AI Center", 18, p.text_strong, 1);
         self.text(
             Area { x: 16, y: 32, w: 350, h: 25 },
-            &tr!("panel.status", running = m.running, attention = m.attention),
+            &tr!("panel.status", running = crate::numbers::integer(m.running), attention = crate::numbers::integer(m.attention)),
             13,
             if m.attention > 0 { p.warning } else { p.text_muted },
             0,

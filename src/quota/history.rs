@@ -119,7 +119,7 @@ impl History {
         } else {
             t("quota.forecast.safe")
         };
-        Some(tr!("quota.forecast.rate", rate = format!("{rate:.1}"), minutes = left, risk = risk))
+        Some(tr!("quota.forecast.rate", rate = format!("{rate:.1}"), minutes = crate::numbers::integer(left), risk = risk))
     }
 }
 
@@ -129,7 +129,7 @@ pub fn countdown(reset: DateTime<Utc>) -> String {
         return t("quota.forecast.due").into();
     }
     let minutes = (seconds + 59) / 60;
-    tr!("quota.forecast.countdown", h = minutes / 60, m = minutes % 60)
+    tr!("quota.forecast.countdown", h = crate::numbers::integer(minutes / 60), m = minutes % 60)
 }
 
 pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {

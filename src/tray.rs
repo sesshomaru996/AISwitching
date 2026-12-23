@@ -164,12 +164,12 @@ impl TrayModel {
     // Evaluate age at popup time, even if the main window has been hidden for hours.
     fn dashboard(&self) -> Vec<MenuItem> {
         let mut rows = vec![MenuItem::plain(
-            &format!("AI Center · {}: {}", crate::i18n::t("desk.running"), self.running),
+            &format!("AI Center · {}: {}", crate::i18n::t("desk.running"), crate::numbers::integer(self.running)),
             Some(TrayAction::OpenWindow),
         )];
         if self.attention > 0 {
             rows.push(MenuItem::plain(
-                &format!("{}: {}", crate::i18n::t("desk.pending"), self.attention),
+                &format!("{}: {}", crate::i18n::t("desk.pending"), crate::numbers::integer(self.attention)),
                 Some(TrayAction::OpenWindow),
             ));
         }
