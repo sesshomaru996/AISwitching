@@ -1,6 +1,6 @@
-// Run from repo root with Playwright MCP browser_run_code_unsafe, filename: tests/remote_chat.playwright.js.
-async page => {
-  const context = await page.context().browser().newContext({
+// node tests/remote_run.playwright.js chat
+module.exports = async (browser, assets, scenes) => {
+  const context = await browser.newContext({
     viewport: {width: 390, height: 840}, serviceWorkers: 'block',
   });
   const tab = await context.newPage();
@@ -14,7 +14,7 @@ async page => {
     plan:true, attachments:true, commands:['status','compact']};
   const run = {run_id:id, tool:'codex', state:'running', output:'**Live text**', can_steer:true,
     approval:{request_id:'req', title:'Run command', detail:'cargo test', allow_session:true}};
-  const rows = [{tool:'codex', id:'fixture', title:'Review changes', project_dir:'D:\\Project', status:'Running', execution:'Live · cargo test', owned_run:run}];
+  const rows = [{tool:'codex', id:'fixture', title:'Review changes', project_dir:'D:\\Project', status:'Running', filter_status:'working', tab:'working', execution:'Live · cargo test', owned_run:run}];
   rows[0].agents = [{scoped_id:'worker', label:'Ada · Live · cargo test'}];
   const transcript = {etag:'a', blocks:[
     {type:'assistant', text:[
@@ -66,11 +66,13 @@ async page => {
     if (path !== '/' && !/^\/[a-z0-9.-]+\.(js|html|css|webmanifest|svg)$/.test(path)) return route.abort();
     return route.fulfill({path:'src/remote/web' + (path === '/' ? '/index.html' : path)});
   });
+  await assets(tab, origin);
   try {
     await tab.goto(origin + '/#sessions');
     const statusBox = key => tab.locator('#session-status input[value="' + key + '"]');
     check(await statusBox('working').isChecked(), 'working is default');
     check((await tab.innerText('.execution-preview')).includes('cargo test'), 'live tool on session card');
+    await scenes(tab,'sessions');
     for (const filter_status of ['waiting', 'completed', 'idle', 'error']) {
       rows.push({tool:'codex', id:filter_status, title:filter_status, status:'Idle', filter_status});
     }
@@ -101,6 +103,7 @@ async page => {
     await tab.click('.session-card');
     await tab.waitForSelector('#run-approval');
     check(await tab.locator('.tools-error-tag').count() === 1 && !await tab.locator('.tool-item-btn').count(), 'lazy group with error');
+    await scenes(tab,'chat');
     await tab.click('.tools-summary-btn');
     await tab.locator('.tool-item-btn').first().click();
     check(await tab.locator('.code-remove').count() === 1 && await tab.locator('.chat-copy').count() === 8, 'diff and copy');
@@ -108,9 +111,29 @@ async page => {
     await tab.click('#activity-body summary');
     await tab.locator('#activity-body details pre').filter({hasText:'call_id'}).waitFor();
     await tab.click('#activity-inspector form button');
-    await tab.click('#btn-timeline');
+    await tab.setViewportSize({width:360,height:800});
+    await tab.focus('#session-more');
+    await tab.keyboard.press('Enter');
+    await tab.waitForSelector('#session-extra select:focus');
+    check(await tab.isVisible('#btn-session-terminal'), 'terminal in actions');
+    check(await tab.evaluate(() => ['.session-header','#session-title','#session-meta','#session-actions'].every(selector => {
+      const el = document.querySelector(selector);
+      const rect = el.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+    })), 'phone header and menu fit');
+    await tab.keyboard.press('Escape');
+    await tab.waitForSelector('#session-more:focus');
+    await tab.keyboard.press('Space');
+    await tab.waitForSelector('#session-extra select:focus');
+    await tab.keyboard.press('Tab');
+    check(await tab.isVisible('#btn-timeline:focus'), 'keyboard timeline');
+    await tab.keyboard.press('ArrowDown');
+    check(await tab.isVisible('#btn-session-terminal:focus'), 'keyboard terminal');
+    await tab.keyboard.press('ArrowUp');
+    await tab.keyboard.press('Enter');
     await tab.selectOption('#activity-mode','actual');
     check(await tab.locator('.activity-bar').count() === 2, 'untimed events remain in list only');
+    await scenes(tab,'timeline');
     const firstWidth = await tab.locator('.activity-bar').first().evaluate(el => el.getBoundingClientRect().width);
     await tab.selectOption('#activity-mode','duration');
     check(await tab.locator('.activity-bar').first().evaluate(el => el.getBoundingClientRect().width) > firstWidth, 'compress idle time');
@@ -144,6 +167,7 @@ async page => {
     check(await citation.locator('div').innerText() === 'notes.md:1 — context', 'structured memory references');
     check(await tab.locator('.prompt-body strong').innerText() === 'Question', 'prompt without agent envelope');
     check(await tab.locator('.prompt-body td').last().innerText() === '2', 'user markdown table');
+    await tab.click('.task-event > summary');
     check(await tab.locator('.task-event').innerText().then(v => v.includes('Tests passed')), 'task summary');
     check(await tab.locator('.prompt-body').nth(1).innerText() === 'Please review', 'wake message');
     check(!await tab.locator('.md-pre b').count(), 'unsafe code HTML');
@@ -195,6 +219,7 @@ async page => {
 
     await tab.click('#btn-new-session');
     check(await tab.locator('[data-tool=agy]').innerText() === 'Antigravity', 'Antigravity picker label');
+    await scenes(tab,'new-session');
     await tab.click('[data-tool=codex]');
     await tab.fill('#new-cwd','D:\\Project');
     await tab.fill('#new-prompt','new task');
@@ -243,6 +268,7 @@ async page => {
     await tab.waitForFunction(() => document.querySelector('.xterm-rows')?.innerText.includes('Ready for input'));
     check((await tab.getAttribute('.terminal-toolbar a','href')).endsWith('#session/codex/fixture'), 'return to chat');
     check(await tab.locator('.terminal-toolbar a').evaluate(el => getComputedStyle(el).textDecorationLine) === 'none', 'terminal back button is not underlined');
+    await scenes(tab,'terminal');
     await tab.click('[data-key=Ctrl]');
     await tab.keyboard.press('c');
     await tab.click('[data-key=Alt]');
@@ -255,14 +281,16 @@ async page => {
     role = 'viewer';
     await tab.goto(origin + '/#session/codex/fixture');
     await tab.waitForSelector('body[data-access=viewer] .block-assistant');
+    await tab.click('#session-more');
     check(!await tab.isVisible('#composer-form') && !await tab.isVisible('#btn-session-terminal'), 'read-only role');
     role = 'chat';
     await tab.reload();
     await tab.waitForSelector('body[data-access=chat] #composer-form');
+    await tab.click('#session-more');
     check(!await tab.isVisible('#btn-session-terminal') && await tab.isDisabled('#chat-options .chat-plan'), 'plan-only chat role');
     check(!errors.length, errors.join('\n'));
     return 'Passed: chat, provider controls, 5 widths, active and unlinked run recovery, native session handoff, PTY UI';
   } finally {
     await context.close();
   }
-}
+};

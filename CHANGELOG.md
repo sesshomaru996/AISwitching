@@ -6,6 +6,10 @@ The v1–v3 headings describe development milestones, not published package vers
 
 - Open a themed, keyboard-friendly tray panel for quota checks and account switching without opening the main window.
 - Manage user MCP servers in Settings or Ctrl+K: toggle, compare, copy with confirmation and undo. Disabled Claude Code entries are encrypted locally.
+- Compact Remote quota rows share a sticky calendar; history now opens with account details. Simplify mobile chat actions, terminal keys and page sections.
+
+- Align Remote with the desktop theme, local IBM Plex fonts, navigation, dialogs and controls. Quota combines Overview and Accounts, with 5h/weekly meters, a seven-day reset axis and group details.
+- Add offline Playwright fixtures for both themes and three viewport sizes, plus checks for Remote asset headers and theme parity.
 
 - Verify saved API keys through a balance or protected catalog, not a public model list. Show check details separately from the table status.
 - Compact status badges and account details, order limits consistently, and clarify quota history and switching rules.

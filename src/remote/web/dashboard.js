@@ -22,12 +22,22 @@
   const light = matchMedia('(prefers-color-scheme: light)');
   function theme(value) {
     root.dataset.theme = value === 'light' || (value === 'system' && light.matches) ? 'light' : 'dark';
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--canvas').trim());
   }
-  theme(pref('theme', 'dark'));
-  light.addEventListener('change', () => theme(pref('theme', 'dark')));
+  theme(pref('theme', 'system'));
+  light.addEventListener('change', () => theme(pref('theme', 'system')));
 
-  window.RemoteUI = { t };
+  const labels = window.webLabels?.[lang];
+  for (const el of document.querySelectorAll('[data-label]')) {
+    const text = labels[el.dataset.label];
+    if (el.hasAttribute('aria-label')) el.setAttribute('aria-label', text);
+    else el.textContent = text;
+  }
+  for (const button of document.querySelectorAll('[data-nav]')) {
+    button.title = button.querySelector('.nav-label').textContent;
+    button.setAttribute('aria-label', button.title);
+  }
+  window.RemoteUI = { t, labels, node };
   if (!$('app')) return;
 
   function node(tag, cls, text) {
@@ -77,7 +87,7 @@
     installHelp(matchMedia('(display-mode: standalone)').matches
       ? t('Đã cài ứng dụng.', 'App installed.')
       : t('Trong trình duyệt hỗ trợ, chọn Cài ứng dụng hoặc Thêm vào màn hình chính.', 'Use Install app or Add to Home Screen in a supported browser.'));
-    navigator.serviceWorker.register('/sw.js').catch(() => {
+    navigator.serviceWorker.register('/sw.js?v=2').catch(() => {
       installHelp(t('Không thể đăng ký dịch vụ web. Dùng thông báo trong trang.', 'Cannot start web service. Use in-app alerts.'));
       systemOption.disabled = true;
       if (alerts.value === 'system') alerts.value = 'tab';
@@ -106,7 +116,7 @@
     }
     save('notifications', alerts.value);
   };
-  $('web-theme').value = pref('theme', 'dark');
+  $('web-theme').value = pref('theme', 'system');
   $('web-theme').onchange = event => {
     theme(event.target.value);
     save('theme', event.target.value);
@@ -228,7 +238,27 @@
     };
   }
 
-  function quotaSummary(providers, defaultThreshold = 20, pools = {}, onSwitch, inventory) {
+  function quotaHistory(block, bucket, threshold) {
+    if (bucket.disabled || !Number.isFinite(bucket.remaining_percent)) return;
+    const value = Math.round(bucket.remaining_percent);
+    const points = (bucket.history || []).filter(p => Number.isFinite(p[1]));
+    const history = node('div','quota-trend');
+    if (!points.length) points.push([null, value]);
+    for (const [stamp, n] of points) {
+      const bar = node('span', bucket.counted === true && n < threshold ? 'alert-value' : '');
+      bar.style.height = Math.max(2, Math.min(100, n)) + '%';
+      bar.title = (stamp ? new Date(stamp * 1000).toLocaleString(lang) + ' · ' : '') + Math.round(n) + '%';
+      history.append(bar);
+    }
+    history.setAttribute('role','img');
+    history.setAttribute('aria-label', t('Quota còn lại: ', 'Quota remaining: ') + points.map(p => Math.round(p[1])+'%').join(', '));
+    block.append(history);
+    block.append(node('small', '', points.length > 1
+      ? points.length + t(' lần kiểm tra · từ ', ' checks · since ') + new Date(points[0][0] * 1000).toLocaleString(lang)
+      : t('Lần kiểm tra gần nhất', 'Last check')));
+  }
+
+  function quotaSummary(providers, pools = {}, onSwitch, inventory) {
     const expanded = new Set(Array.from($('quota-charts').querySelectorAll('details[open]'), el => el.dataset.pool));
     const charts = document.createDocumentFragment();
     for (const [provider, profiles] of Object.entries(providers)) {
@@ -244,53 +274,22 @@
         }
         charts.append(details);
       }
-      const active = profiles.find(p => p.active);
       const pool = pools[provider];
-      if (!active && !pool) continue;
-      const threshold = active?.threshold ?? defaultThreshold;
-      const block = node('div','quota-chart');
-      block.append(node('strong', '', (names[provider] || provider) + (active ? ' · ' + active.label : '')));
-      let hasQuota = false;
-      for (const bucket of active?.quota_buckets || []) {
-        if (bucket.counted === false || bucket.disabled || !Number.isFinite(bucket.remaining_percent)) continue;
-        hasQuota = true;
-        const value = Math.round(bucket.remaining_percent);
-        const line = node('div','quota-head');
-        const pct = node('strong', bucket.remaining_percent < threshold ? 'alert-value' : '', value + '%');
-        line.append(node('span', '', bucket.label), pct);
-        block.append(line);
-        const points = (bucket.history || []).filter(p => Number.isFinite(p[1]));
-        const history = node('div','quota-trend');
-        if (!points.length) points.push([null, value]);
-        for (const [stamp, n] of points) {
-          const bar = node('span', n < threshold ? 'alert-value' : '');
-          bar.style.height = Math.max(2, Math.min(100, n)) + '%';
-          bar.title = (stamp ? new Date(stamp * 1000).toLocaleString(lang) + ' · ' : '') + Math.round(n) + '%';
-          history.append(bar);
-        }
-        history.setAttribute('role','img');
-        history.setAttribute('aria-label', t('Quota còn lại: ', 'Quota remaining: ') + points.map(p => Math.round(p[1])+'%').join(', '));
-        block.append(history);
-        block.append(node('small', '', points.length > 1
-          ? points.length + t(' lần kiểm tra · từ ', ' checks · since ') + new Date(points[0][0] * 1000).toLocaleString(lang)
-          : t('Lần kiểm tra gần nhất', 'Last check')));
-      }
-      if (!hasQuota && active) block.append(node('small', '', t('Chưa có dữ liệu quota.', 'No quota data.')));
       if (pool) {
+        const block = node('details','quota-chart pool-preview');
+        block.dataset.pool = provider;
+        block.open = expanded.has(provider);
+        block.append(node('summary', '', (names[provider] || provider) + ' · ' + t('Xem trước lựa chọn và lịch đặt lại', 'Preview selection and resets')));
         block.append(node('strong', '', t('Tổng quan OAuth · ', 'OAuth pool · ') + pool.summary));
         if (pool.resets.length) block.append(node('small', '', t('Đặt lại kế tiếp · ', 'Next reset · ') + pool.resets[0]));
         const target = profiles.find(p => p.id === pool.candidate);
         if (target && onSwitch) {
-          const button = node('button','btn btn-primary btn-xs', t('Đề xuất chuyển: ', 'Switch recommended: ') + target.label);
+          const button = node('button','btn btn-xs', t('Đề xuất chuyển: ', 'Switch recommended: ') + target.label);
           button.type = 'button';
           button.dataset.operation = 'switch';
           button.onclick = () => onSwitch(provider, target);
           block.append(button);
         }
-        const details = node('details','pool-preview');
-        details.dataset.pool = provider;
-        details.open = expanded.has(provider);
-        details.append(node('summary', '', t('Xem trước lựa chọn và lịch đặt lại', 'Preview selection and resets')));
         for (const [title, lines] of [
           [pool.decision, pool.accounts],
           [t('Trung bình theo gói và hạn mức','Average by plan and window'), pool.averages],
@@ -298,12 +297,11 @@
           [t('Quyết định từ khi mở ứng dụng','Decisions since startup'), pool.history],
         ]) {
           if (!lines.length) continue;
-          details.append(node('strong', '', title));
-          for (const line of lines) details.append(node('div', '', line));
+          block.append(node('strong', '', title));
+          for (const line of lines) block.append(node('div', '', line));
         }
-        block.append(details);
+        charts.append(block);
       }
-      charts.append(block);
     }
     if (inventory) {
       const details = node('details', 'quota-chart');
@@ -314,7 +312,6 @@
       details.append(node('small', '', t('Trùng tên: ', 'Repeated names: ') + inventory.duplicates + t(' · Cần kiểm tra: ', ' · Check: ') + inventory.errors));
       charts.append(details);
     }
-    $('quota-summary').hidden = !charts.childElementCount;
     $('quota-charts').replaceChildren(charts);
   }
 
@@ -337,13 +334,14 @@
   const periods = {day:t('Ngày','Day'), week:t('Tuần','Week'), month:t('Tháng','Month'), subscription:t('Phí tháng','Monthly fee')};
 
   async function editBudget(apiFetch, state, refreshStats) {
+    if (state.statusInfo?.role !== 'full') return;
     const url = '/api/stats/budget';
     const error = () => toast(t('Không lưu được ngân sách. Hãy tải lại.', 'Budget unavailable. Please refresh.'));
     try {
       const response = await apiFetch(url);
       if (!response.ok) return error();
       const {scopes, rules, revision} = await response.json();
-      if (!state.stats?.report || state.stats.report.privacy || $('budget-dialog')) return;
+      if (state.statusInfo?.role !== 'full' || !state.stats?.report || state.stats.report.privacy || $('budget-dialog')) return;
       const dialog = node('dialog','budget-dialog');
       dialog.id = 'budget-dialog';
       dialog.onclose = () => dialog.remove();
@@ -460,8 +458,9 @@
       : num.toLocaleString(lang);
     const total = report.total;
     const section = (title, parent) => {
-      const card = node('section','stats-section-card');
-      card.append(node('h2','stats-section-title',title));
+      const card = node('details','stats-section-card');
+      card.open = true;
+      card.append(node('summary','stats-section-title',title));
       parent.append(card);
       return card;
     };
@@ -544,5 +543,5 @@
     });
     out.append(details);
   }
-  Object.assign(window.RemoteUI, {setup, toast, quotaSummary, query, renderReport});
+  Object.assign(window.RemoteUI, {setup, toast, quotaSummary, quotaHistory, query, renderReport});
 })();

@@ -1,6 +1,6 @@
-// Playwright MCP browser_run_code_unsafe, filename: tests/remote_login.playwright.js.
-async page => {
-  const context = await page.context().browser().newContext({
+// node tests/remote_run.playwright.js login
+module.exports = async (browser, assets, scenes) => {
+  const context = await browser.newContext({
     viewport: {width: 375, height: 740}, serviceWorkers: 'block',
   });
   const tab = await context.newPage();
@@ -21,17 +21,20 @@ async page => {
         .replace('{{pairing}}', String(post && req.postData().startsWith('pair=')));
       return route.fulfill({contentType:'text/html; charset=utf-8', body});
     }
-    if (url.pathname === '/template') return route.fulfill({path:'src/remote/web/login.html', contentType:'text/plain'});
+    if (url.pathname === '/template') return route.fulfill({path:'src/remote/web/login.html', contentType:'text/plain; charset=utf-8'});
     if (!/^\/[a-z.]+\.(js|css|webmanifest|svg)$/.test(url.pathname)) return route.abort();
     return route.fulfill({path: 'src/remote/web' + url.pathname});
   });
+  await assets(tab, origin);
   try {
     template = await (await tab.goto(origin + '/template')).text();
     await tab.goto(origin + '/login');
     if (await tab.innerText('h1') !== 'Remote access') throw Error('Expected English by default');
+    await scenes(tab, 'login');
     await tab.click('[aria-controls="token"]');
     if (await tab.getAttribute('#token', 'type') !== 'text') throw Error('Show token');
     await tab.click('[aria-controls="pair-form"]');
+    await scenes(tab, 'pair');
     await tab.fill('#pair', '0123 4567');
     await tab.click('#pair-form button');
     await tab.waitForSelector('#login-error');
@@ -50,4 +53,4 @@ async page => {
   } finally {
     await context.close();
   }
-}
+};

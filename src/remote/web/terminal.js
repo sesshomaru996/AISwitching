@@ -15,7 +15,7 @@
       const scopedId = session.instance ? '@' + session.instance + ':' + target : target;
       back.href = '/#session/' + encodeURIComponent(session.tool) + '/' + encodeURIComponent(scopedId);
     }
-    back.textContent = target ? '← Chat' : (vi ? '← Phiên' : '← Sessions');
+    back.textContent = target ? 'Chat' : (vi ? 'Phiên' : 'Sessions');
     back.setAttribute('aria-label', back.textContent);
   }
   returnToChat();
@@ -26,7 +26,7 @@
   }
   const page = new URLSearchParams(location.hash.slice(1));
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-  let labels = {};
+  const labels = window.RemoteUI.labels;
   let id = page.get('id');
   let draft = '';
   let ended = false;
@@ -52,7 +52,8 @@
   }
 
   try {
-    labels = (await api('/api/status')).terminal || {};
+    await api('/api/status');
+    view.setAttribute('aria-label', labels.title);
     status.textContent = label('connecting', 'Connecting…');
     document.title = label('title', 'Live terminal');
     close.textContent = label('close', 'End terminal');
@@ -74,12 +75,16 @@
     } catch {}
 
     const base = '/api/pty/' + id;
-    const fontFamily = 'Consolas, monospace';
-    const fontSize = 14;
+    const css = getComputedStyle(document.documentElement);
+    const fontFamily = css.getPropertyValue('--font-mono').trim();
+    const fontSize = parseFloat(css.getPropertyValue('--body'));
+    await document.fonts.load(fontSize + 'px ' + fontFamily).catch(() => {});
+    const palette = () => ({ background: css.getPropertyValue('--canvas').trim(), foreground: css.getPropertyValue('--text').trim() });
     const term = new Terminal({
-      cols: 120, rows: 32, cursorBlink: true, fontFamily, fontSize,
-      theme: { background: '#10141c', foreground: '#e6edf3' },
+      cols: 120, rows: 32, cursorBlink: !matchMedia("(prefers-reduced-motion: reduce)").matches, fontFamily, fontSize,
+      theme: palette(),
     });
+    matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { term.options.theme = palette(); });
     term.open(view);
     close.disabled = false;
 

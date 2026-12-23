@@ -169,6 +169,7 @@ impl App {
                 let windows: Vec<_> = entry.and_then(|e|match &e.report.state {
                     QuotaState::Ok { windows, .. } => Some(windows.iter().map(|w| {
                         let mut window = json!(w);
+                        window["kind"] = json!(w.kind());
                         window["counted"] = json!(e.report.state.counts(w));
                         window["history"] = json!(e.history.recent(w));
                         window

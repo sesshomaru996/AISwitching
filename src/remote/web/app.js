@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const tr = window.RemoteUI.t;
+  const { t: tr, labels, node } = window.RemoteUI;
 
   const REFRESH_INTERVAL_MS = 5000;
   const THINKING_CLAMP_CHARS = 600;
@@ -22,7 +22,7 @@
     agy: 'Antigravity',
   };
 
-  const VALID_PAGES = new Set(['overview', 'accounts', 'sessions', 'stats', 'settings']);
+  const VALID_PAGES = new Set(['quota', 'sessions', 'stats', 'settings']);
 
   const interruptedLabel = tr('Dừng giữa chừng', 'Stopped mid-turn');
   const STATUS_LABELS = {
@@ -44,12 +44,10 @@
   };
 
   const state = {
-    currentPage: 'overview',
+    currentPage: 'quota',
     statusInfo: null,
     overview: null,
     overviewLoadedOnce: false,
-    profiles: null,
-    profilesLoadedOnce: false,
     accountFilter: { provider: '', q: '' },
     quotaBusy: new Set(),
     switchModal: null, // { provider, profile, pending, conflictReason, forceAllowed, error }
@@ -101,19 +99,14 @@
 
     // Overview
     btnOverviewCheckAll: $('btn-overview-check-all'),
-    btnOverviewRefresh: $('btn-overview-refresh'),
+    btnOverviewRefresh: $('btn-quota-refresh'),
     overviewBanner: $('overview-banner'),
     overviewKpi: $('overview-kpi'),
     overviewProviders: $('overview-providers'),
 
     // Accounts
-    btnAccountsCheckAll: $('btn-accounts-check-all'),
-    btnAccountsRefresh: $('btn-accounts-refresh'),
     accountSearch: $('account-search'),
     btnClearAccountSearch: $('btn-clear-account-search'),
-    accountsBanner: $('accounts-banner'),
-    accountsList: $('accounts-list'),
-
     // Stats
     btnStatsRefresh: $('btn-stats-refresh'),
     statsBanner: $('stats-banner'),
@@ -381,6 +374,7 @@
   /* -------------------- API Layer -------------------- */
 
   function showAuthBanner() {
+    document.querySelectorAll('dialog[open]').forEach(el => el.close());
     state.authExpired = true;
     clearDrafts();
     stopRefreshLoop();
@@ -508,15 +502,20 @@
       if (data) {
         if (state.statusInfo && state.statusInfo.role === data.role) return;
         state.statusInfo = data;
-        const role = data.role || 'full';
+        const role = data.role || 'viewer';
+        if (role !== 'full') $('budget-dialog')?.close();
         document.body.dataset.access = role;
+        if (!['full','operator'].includes(role)) closeSwitchConfirm(true);
+        if (role === 'viewer' && !state.newRun && dom.viewNew.open) closeNewSessionModal();
+        if (role !== 'viewer' && location.hash === '#new' && !dom.viewNew.open) openNewSessionModal();
         $('settings-form').inert = role !== 'full';
         const label = roleLabels();
         if (state.currentPage === 'settings') devices();
+        if (state.currentPage === 'sessions' && role === 'full') refreshLiveTerminals();
         $('device-role').textContent = [data.device, label[role],
           ['chat', 'operator'].includes(role) ? tr('Chỉ lập kế hoạch', 'Plan only') : ''].filter(Boolean).join(' · ');
         if (state.selectedKey) buildComposer(false);
-        if (!dom.viewNew.hidden) buildComposer(true);
+        if (dom.viewNew.open) buildComposer(true);
         $('btn-session-terminal').textContent = terminalLabel('open', 'Open terminal');
         $('btn-new-terminal').textContent = terminalLabel('open', 'Open terminal');
         $('btn-type-terminal').textContent = terminalLabel('type', 'Type in terminal');
@@ -900,6 +899,9 @@
 
     dom.sessionTitle.textContent = (s && s.title) || key.scopedId || tr('Phiên làm việc', 'Session');
     dom.sessionMeta.replaceChildren();
+    const extra = $('session-extra');
+    extra.replaceChildren();
+    const meta = $('session-actions').popover ? extra : dom.sessionMeta;
 
     const badge = document.createElement('span');
     badge.className = 'tool-badge tool-' + key.tool;
@@ -910,7 +912,7 @@
     if (s?.origin) {
       const reason = document.createElement('small');
       reason.textContent = s.send_block_reason;
-      dom.sessionMeta.appendChild(reason);
+      meta.appendChild(reason);
     }
     dom.sessionMeta.appendChild(badge);
 
@@ -935,11 +937,12 @@
       for (const agent of s.agents) agents.add(new Option(agent.label, agent.scoped_id));
       agents.onchange = () => {
         if (agents.value) {
+          closeSessionActions();
           openSession({tool: key.tool, scopedId: agents.value});
           syncSelectedSessionSummary();
         }
       };
-      dom.sessionMeta.appendChild(agents);
+      meta.appendChild(agents);
     }
     const folder = s && folderBasename(s.project_dir);
     if (folder) {
@@ -947,29 +950,30 @@
       folderEl.className = 'meta-pill';
       folderEl.textContent = folder;
       folderEl.title = s.project_dir;
-      dom.sessionMeta.appendChild(folderEl);
+      meta.appendChild(folderEl);
     }
 
     if (s && s.account_label) {
       const accEl = document.createElement('span');
       accEl.className = 'meta-pill';
       accEl.textContent = s.account_label;
-      dom.sessionMeta.appendChild(accEl);
+      meta.appendChild(accEl);
     }
 
     if (s?.affinity?.mismatch) {
       const note = document.createElement('span');
       note.className = 'meta-pill';
       note.textContent = affinityText(s);
-      dom.sessionMeta.appendChild(note);
+      meta.appendChild(note);
       if (['full', 'operator'].includes(state.statusInfo?.role)) {
         for (const option of s.affinity.options || []) {
           const button = document.createElement('button');
           button.type = 'button';
-          button.className = 'meta-pill';
+          button.className = 'btn btn-sm';
+          button.dataset.operation = 'switch';
           button.textContent = tr('Chuyển CLI: ', 'Switch CLI: ') + option.label;
           button.addEventListener('click', () => openSwitchConfirm(key.tool, option));
-          dom.sessionMeta.appendChild(button);
+          meta.appendChild(button);
         }
       }
     }
@@ -977,13 +981,13 @@
       const modelEl = document.createElement('span');
       modelEl.className = 'meta-pill';
       modelEl.textContent = s.model;
-      dom.sessionMeta.appendChild(modelEl);
+      meta.appendChild(modelEl);
     }
     if (s?.tokens?.total) {
       const tokens = document.createElement('span');
       tokens.className = 'meta-pill';
       tokens.textContent = formatNumber(s.tokens.total) + ' tokens';
-      dom.sessionMeta.append(tokens);
+      meta.append(tokens);
     }
   }
 
@@ -1109,7 +1113,7 @@
   }
 
   function copyButton(text, label) {
-    return makeButton(label, 'btn btn-ghost btn-xs chat-copy', async event => {
+    const copy = makeButton('', 'btn btn-ghost btn-xs chat-copy', async event => {
       const button = event.currentTarget;
       try {
         if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
@@ -1128,8 +1132,11 @@
       } catch {
         button.textContent = tr('Không sao chép được', 'Copy failed');
       }
-      setTimeout(() => { button.textContent = label; }, 1800);
+      setTimeout(() => { button.textContent = ''; }, 1800);
     });
+    copy.title = label;
+    copy.setAttribute('aria-label', label);
+    return copy;
   }
 
   function highlightCode(code, text, lang) {
@@ -1286,7 +1293,7 @@
       const open = state.uiExpanded.tools.has(key);
       summary.setAttribute('aria-expanded', String(open));
       const caption = items.length === 1 ? activityTitle(first) : items.length + ' · ' + activityTitle(first);
-      label.textContent = (open ? '▾ ' : '▸ ') + activityName(first) + ' · ' + caption;
+      label.textContent = activityName(first) + ' · ' + caption;
       summary.title = label.textContent;
       list.hidden = !open;
       if (open && !list.childElementCount) for (const item of items) list.append(activityRow(item));
@@ -1404,7 +1411,37 @@
     };
   }
 
+  function closeSessionActions() {
+    const panel = $('session-actions');
+    if (panel.matches(':popover-open')) {
+      panel.hidePopover();
+      $('session-more').focus();
+    }
+  }
+
   function bindTimeline() {
+    const panel = $('session-actions');
+    const phone = matchMedia('(max-width: 759px)');
+    function layoutActions() {
+      panel.popover = phone.matches ? 'auto' : null;
+      renderSessionHeader();
+    }
+    phone.addEventListener('change', layoutActions);
+    layoutActions();
+    panel.ontoggle = () => {
+      if (panel.matches(':popover-open')) panel.querySelector('select,button:not(:disabled)').focus();
+    };
+    panel.onkeydown = event => {
+      if (!panel.matches(':popover-open') || event.target.matches('select')) return;
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      event.preventDefault();
+      const items = [...panel.querySelectorAll('select,button:enabled')].filter(el => el.getClientRects().length);
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      items[(items.indexOf(event.target) + step + items.length) % items.length].focus();
+    };
+    panel.addEventListener('click', event => {
+      if (event.target.closest('button')) closeSessionActions();
+    }, true);
     const dialog = $('timeline');
     const types = $('activity-type');
     types.add(new Option(tr('Tất cả', 'All'), ''));
@@ -1432,12 +1469,12 @@
       return alert;
     }
     if (type === 'user') {
-      const wrap = document.createElement('div');
       const view = block.presentation;
       const task = view?.kind === 'task';
+      const wrap = document.createElement(task ? 'details' : 'div');
       wrap.className = task ? 'task-event' : 'block-user';
       if (task || view?.kind === 'wake') {
-        const label = document.createElement('strong');
+        const label = document.createElement(task ? 'summary' : 'strong');
         label.textContent = task
           ? tr('Tác vụ nền', 'Background task') + ' · ' + view.status
           : tr('Tin nhắn đến', 'Incoming message');
@@ -1519,7 +1556,8 @@
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'thinking-toggle';
-      toggle.textContent = (isOpen ? '▾ ' : '▸ ') + tr('Suy nghĩ', 'Thinking');
+      toggle.setAttribute('aria-expanded', String(isOpen));
+      toggle.textContent = tr('Suy nghĩ', 'Thinking');
 
       const body = document.createElement('div');
       body.className = 'thinking-body' + (isLong && !isFull ? ' thinking-clamped' : '');
@@ -1548,7 +1586,7 @@
           : true;
         const next = !current;
         state.uiExpanded.thinkingOpen.set(blockKey, next);
-        toggle.textContent = (next ? '▾ ' : '▸ ') + tr('Suy nghĩ', 'Thinking');
+        toggle.setAttribute('aria-expanded', String(next));
         body.hidden = !next;
         if (moreBtn) moreBtn.hidden = !next;
       });
@@ -1710,12 +1748,11 @@
   /* -------------------- Composer, Send, 409 Force, Cancel -------------------- */
 
   function terminalLabel(key, fallback) {
-    return ({open:tr('Mở terminal', 'Open terminal'), type:tr('Gõ trong terminal', 'Type in terminal'),
-      list:tr('Terminal đang mở', 'Live terminals')})[key] || state.statusInfo?.terminal?.[key] || fallback;
+    return labels[key] || state.statusInfo?.terminal?.[key] || fallback;
   }
 
   async function refreshLiveTerminals() {
-    if (state.statusInfo?.role && state.statusInfo.role !== 'full') return;
+    if (state.statusInfo?.role !== 'full') return;
     try {
       const res = await apiFetch('/api/pty');
       if (!res.ok) return;
@@ -1734,6 +1771,7 @@
   }
 
   async function openTerminal(button, body, draft, onError) {
+    if (state.statusInfo?.role !== 'full') return;
     button.disabled = true;
     try {
       const res = await apiFetch('/api/pty', {
@@ -1869,9 +1907,9 @@
     if (!isNew) commandNames.add('/new');
     if (cap.model) commandNames.add('/model');
     if (cap.effort?.length) commandNames.add('/effort');
-    if (cap.permissions?.length) commandNames.add('/permissions');
+    if (state.statusInfo.role === 'full' && cap.permissions?.length) commandNames.add('/permissions');
     if (cap.plan) commandNames.add('/plan');
-    commandNames.add('/terminal');
+    if (state.statusInfo.role === 'full') commandNames.add('/terminal');
     const builtins = [...commandNames];
     for (const name of cap.commands || []) commandNames.add('/' + name.replace(/^\//, ''));
     let lastCommandSync = 0;
@@ -1934,7 +1972,7 @@
       file.accept = 'image/png,image/jpeg,image/gif,image/webp,text/*,.md,.json,.js,.ts,.rs,.py,.yaml,.yml,.toml,.csv,.log,.diff,.patch';
       file.multiple = true;
       file.hidden = true;
-      const attach = makeButton('+', 'btn btn-sm chat-add', () => file.click());
+      const attach = makeButton('', 'btn btn-sm chat-add', () => file.click());
       attach.title = tr('Đính kèm ảnh hoặc văn bản (tối đa 4 tệp, 8 MiB)', 'Attach images or text (up to 4 files, 8 MiB)');
       attach.setAttribute('aria-label', attach.title);
       const files = makeButton('', 'chat-files', () => {
@@ -2220,7 +2258,7 @@
   }
 
   async function sendPrompt(text, force) {
-    if (state.selectedSession?.origin || !state.selectedKey || !text.trim() || state.authExpired || dom.btnSend.disabled) return;
+    if (document.body.dataset.access === 'viewer' || state.selectedSession?.origin || !state.selectedKey || !text.trim() || state.authExpired || dom.btnSend.disabled) return;
     const key = state.selectedKey;
     if (!force && state.selectedSession?.affinity?.mismatch &&
         !window.confirm(affinityText(state.selectedSession) + '\n' + tr('Tiếp tục với CLI hiện tại?', 'Continue using the current CLI?'))) return;
@@ -2343,6 +2381,7 @@
   }
 
   function openNewSessionModal() {
+    if (document.body.dataset.access === 'viewer') return;
     setNewError('');
     state.newRun = null;
     renderNewRunControls(null);
@@ -2363,13 +2402,13 @@
 
     if (!dom.newPrompt.value) restoreDraft(null, dom.newPrompt);
     buildComposer(true);
-    dom.viewNew.hidden = false;
+    if (!dom.viewNew.open) dom.viewNew.showModal();
     loadFolders(dom.newCwd.value.trim());
   }
 
   function closeNewSessionModal() {
     closeNewRunWatchers();
-    dom.viewNew.hidden = true;
+    dom.viewNew.close();
     state.newRun = null;
     if (window.location.hash === '#new' || location.hash.startsWith('#run/')) {
       window.location.hash = state.selectedKey
@@ -2503,7 +2542,7 @@
 
   async function startNewSession(e) {
     e.preventDefault();
-    if (state.authExpired || dom.btnNewStart.disabled) return;
+    if (document.body.dataset.access === 'viewer' || state.authExpired || dom.btnNewStart.disabled) return;
     setNewError('');
 
     const watch = runWatch;
@@ -2556,7 +2595,7 @@
         saveDraft(null, '');
         clearAttachments(true);
       }
-      if (!dom.viewNew.hidden) {
+      if (dom.viewNew.open) {
         history.replaceState(null, '', '#run/' + runId);
         watchNewSessionRun(runId);
       }
@@ -2574,7 +2613,7 @@
     state.newRun = { run_id: runId };
     dom.newSessionForm.classList.add('watching');
     dom.btnNewStart.disabled = true;
-    dom.viewNew.hidden = false;
+    if (!dom.viewNew.open) dom.viewNew.showModal();
     dom.newRunPanel.hidden = false;
     dom.newRunOutput.hidden = true;
     $('new-run-prompt').hidden = true;
@@ -2599,7 +2638,7 @@
         const id = data.scoped_id || data.session_id;
         if (id) {
           closeNewRunWatchers();
-          dom.viewNew.hidden = true;
+          dom.viewNew.close();
           state.newRun = null;
           const key = { tool: data.tool, scopedId: id };
           history.replaceState(null, '', '#session/' + encodeURIComponent(key.tool) + '/' + encodeURIComponent(id));
@@ -2633,11 +2672,6 @@
   }
 
   /* -------------------- Shared Helpers for Desktop Pages -------------------- */
-
-  function safeProviderSlug(slug) {
-    const norm = normTool(slug);
-    return PROVIDER_ORDER.includes(norm) ? norm : 'other';
-  }
 
   function providerDisplayName(slug) {
     const norm = normTool(slug);
@@ -2711,13 +2745,12 @@
 
   function scheduleQuotaRefreshes() {
     clearQuotaRefreshTimers();
-    const refreshBoth = () => {
+    const refreshQuota = () => {
       if (state.authExpired) return;
-      if (state.currentPage === 'overview') fetchOverview(true);
-      else if (state.currentPage === 'accounts') fetchProfiles(true);
+      if (state.currentPage === 'quota') fetchOverview(true);
     };
-    quotaRefreshTimers.push(setTimeout(refreshBoth, 2000));
-    quotaRefreshTimers.push(setTimeout(refreshBoth, 5000));
+    quotaRefreshTimers.push(setTimeout(refreshQuota, 2000));
+    quotaRefreshTimers.push(setTimeout(refreshQuota, 5000));
   }
 
   function updateSessionsNavBadge(runningCount) {
@@ -2732,7 +2765,7 @@
     }
   }
 
-  /* -------------------- Overview & Accounts Pages -------------------- */
+  /* -------------------- Quota -------------------- */
 
   async function fetchOverview(silent) {
     if (state.authExpired) return;
@@ -2753,16 +2786,17 @@
         }
         return;
       }
+      const dialog = $('quota-details');
+      if (dialog.open) {
+        const current = Object.values(data?.providers || {}).flat().find(p => p.id === dialog.dataset.profile);
+        if (!current || $('detail-name').textContent !== (current.label || current.id)) dialog.close();
+      }
       state.overview = data || { providers: {}, running: 0, attention: 0 };
       state.overviewLoadedOnce = true;
-      if (data && data.providers) {
-        state.profiles = data.providers;
-        state.profilesLoadedOnce = true;
-      }
       updateSessionsNavBadge(data && data.running);
       setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
       if (!silent) showPageBanner(dom.overviewBanner, '');
-      renderOverview();
+      if (!dialog.open && !dom.modalConfirm.open) renderOverview();
     } catch (err) {
       if (err && err.status === 401) return;
       setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
@@ -2770,51 +2804,22 @@
     }
   }
 
-  async function fetchProfiles(silent) {
-    if (state.authExpired) return;
-    try {
-      const res = await apiFetch('/api/profiles');
-      const data = await readJsonSafe(res);
-      if (res.status === 503) {
-        setStatusPill(tr('Đang khởi động', 'Starting'), 'err');
-        if (!silent) {
-          showPageBanner(dom.accountsBanner, tr('Ứng dụng desktop đang khởi động hoặc chưa sẵn sàng dữ liệu (503).', 'Desktop is starting or data is unavailable (503).'), 'warning');
-        }
-        return;
-      }
-      if (!res.ok) {
-        setStatusPill(tr('Lỗi tải', 'Load failed'), 'err');
-        if (!silent) {
-          showPageBanner(dom.accountsBanner, (data && data.error) || (tr('Không tải được danh sách tài khoản (', 'Cannot load accounts (') + res.status + ').'));
-        }
-        return;
-      }
-      state.profiles = data || {};
-      state.profilesLoadedOnce = true;
-      setStatusPill(tr('Trực tuyến', 'Online'), 'ok');
-      if (!silent) showPageBanner(dom.accountsBanner, '');
-      renderAccounts();
-    } catch (err) {
-      if (err && err.status === 401) return;
-      setStatusPill(tr('Mất kết nối', 'Disconnected'), 'err');
-      if (!silent) showPageBanner(dom.accountsBanner, tr('Không thể kết nối tới máy chủ.', 'Cannot reach server.'));
-    }
-  }
-
   function renderOverview() {
     const ov = state.overview;
+    const selected = state.accountFilter.provider;
+    dom.btnOverviewCheckAll.disabled = state.quotaBusy.has(selected ? 'provider:' + selected : 'all');
+    dom.btnOverviewCheckAll.textContent = selected ? labels.check + ' · ' + providerDisplayName(selected) : labels.all;
     dom.overviewKpi.replaceChildren();
-    dom.overviewProviders.replaceChildren();
 
     if (!ov) {
       const empty = document.createElement('div');
       empty.className = 'list-empty';
       empty.textContent = state.overviewLoadedOnce ? tr('Chưa có dữ liệu tổng quan.', 'No overview yet.') : tr('Đang tải tổng quan…', 'Loading overview…');
-      dom.overviewProviders.appendChild(empty);
+      dom.overviewProviders.replaceChildren(empty);
       return;
     }
 
-    const providersMap = (ov && ov.providers) || {};
+    const providersMap = ov.providers || {};
     let totalProfiles = 0;
     let activeCount = 0;
     let providerCount = 0;
@@ -2842,7 +2847,6 @@
         value: formatNumber(ov.attention ?? 0),
         sub: Number(ov.attention) > 0 ? tr('Có mục cần kiểm tra', 'Check pending items') : tr('Không có cảnh báo', 'No alerts'),
         accent: Number(ov.attention) > 0 ? 'accent-warning' : '',
-        warn: Number(ov.attention) > 0,
       },
       {
         label: tr('Tài khoản đang dùng', 'Active accounts'),
@@ -2867,8 +2871,7 @@
       }
       card.className =
         'kpi-card' +
-        (item.onClick ? ' is-clickable' : '') +
-        (item.warn ? ' has-warn' : '');
+        (item.onClick ? ' is-clickable' : '');
 
       const lbl = document.createElement('div');
       lbl.className = 'kpi-label';
@@ -2878,28 +2881,14 @@
       val.className = 'kpi-value' + (item.accent ? ' ' + item.accent : '');
       val.textContent = item.value;
 
-      const sub = document.createElement('div');
-      sub.className = 'kpi-sub';
-      sub.textContent = item.sub;
-
-      card.append(lbl, val, sub);
+      card.title = item.sub;
+      card.setAttribute('aria-description', item.sub);
+      card.append(val, lbl);
       dom.overviewKpi.appendChild(card);
     }
 
-    window.RemoteUI.quotaSummary(providersMap, ov.low_quota_threshold, ov.pools, openSwitchConfirm, ov.inventory);
-    renderProviderGroups(dom.overviewProviders, providersMap, { provider: '', q: '' }, dom.overviewBanner);
-  }
-
-  function renderAccounts() {
-    dom.accountsList.replaceChildren();
-    if (!state.profiles) {
-      const empty = document.createElement('div');
-      empty.className = 'list-empty';
-      empty.textContent = state.profilesLoadedOnce ? tr('Chưa có dữ liệu tài khoản.', 'No account data.') : tr('Đang tải danh sách tài khoản…', 'Loading accounts…');
-      dom.accountsList.appendChild(empty);
-      return;
-    }
-    renderProviderGroups(dom.accountsList, state.profiles, state.accountFilter, dom.accountsBanner);
+    window.RemoteUI.quotaSummary(providersMap, ov.pools, openSwitchConfirm, ov.inventory);
+    renderProviderGroups(dom.overviewProviders, providersMap, state.accountFilter, dom.overviewBanner);
   }
 
   function collectProviderKeys(providersMap) {
@@ -2918,6 +2907,8 @@
   }
 
   function renderProviderGroups(container, providersMap, filterOpts, bannerEl) {
+    const collapsed = new Set([...container.querySelectorAll('[aria-expanded=false]')].map(el => el.dataset.provider));
+    const focused = document.activeElement?.dataset.quotaFocus;
     container.replaceChildren();
     const filterProvider = normTool(filterOpts && filterOpts.provider);
     const query = String((filterOpts && filterOpts.q) || '').trim().toLowerCase();
@@ -2950,27 +2941,26 @@
       const head = document.createElement('div');
       head.className = 'provider-group-head';
 
-      const titleWrap = document.createElement('div');
-      titleWrap.className = 'provider-group-title';
-
-      const badge = document.createElement('span');
-      badge.className = 'tool-badge tool-' + safeProviderSlug(normSlug);
-      badge.textContent = providerDisplayName(normSlug);
-
-      const heading = document.createElement('h2');
-      heading.className = 'provider-group-name';
-      heading.textContent = providerDisplayName(normSlug);
-
+      const titleWrap = makeButton(providerDisplayName(normSlug), 'provider-toggle', () => {
+        rows.hidden = !rows.hidden;
+        titleWrap.setAttribute('aria-expanded', String(!rows.hidden));
+      });
+      const rows = node('div', 'profile-rows');
+      rows.hidden = !query && collapsed.has(normSlug);
+      titleWrap.dataset.provider = normSlug;
+      titleWrap.dataset.quotaFocus = normSlug;
+      titleWrap.setAttribute('aria-expanded', String(!rows.hidden));
       const countEl = document.createElement('span');
       countEl.className = 'provider-count';
-      countEl.textContent = sorted.length + tr(' tài khoản', ' accounts');
+      countEl.textContent = sorted.length + (sorted.length === 1 ? ' ' + labels.account : tr(' tài khoản', ' accounts'));
 
-      titleWrap.append(badge, heading, countEl);
+      titleWrap.append(countEl);
 
       const providerBusyKey = 'provider:' + normSlug;
       const checkBtn = document.createElement('button');
       checkBtn.type = 'button';
-      checkBtn.className = 'btn btn-xs';
+      checkBtn.dataset.quotaFocus = providerBusyKey;
+      checkBtn.className = 'btn btn-ghost btn-xs';
       checkBtn.disabled = state.quotaBusy.has(providerBusyKey) ||
         !sorted.some(p => !p.checking && !p.blocked_until && p.eligible !== false);
       checkBtn.textContent = state.quotaBusy.has(providerBusyKey) ? tr('Đang kiểm tra…', 'Checking…') : tr('Kiểm tra quota', 'Check quota');
@@ -2979,20 +2969,15 @@
       });
 
       head.append(titleWrap, checkBtn);
-      group.appendChild(head);
+      group.append(head, rows);
 
       if (sorted.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'quota-empty';
         empty.textContent = tr('Chưa có hồ sơ nào cho công cụ này.', 'No profiles for this tool.');
-        group.appendChild(empty);
+        rows.appendChild(empty);
       } else {
-        const grid = document.createElement('div');
-        grid.className = 'profile-grid';
-        for (let j = 0; j < sorted.length; j += 1) {
-          grid.appendChild(createProfileCard(normSlug, sorted[j], bannerEl));
-        }
-        group.appendChild(grid);
+        for (const profile of sorted) rows.append(profileRow(normSlug, profile, bannerEl));
       }
 
       frag.appendChild(group);
@@ -3009,53 +2994,99 @@
       return;
     }
 
-    container.appendChild(frag);
+    container.append(axisHeader(), frag);
+    if (focused) {
+      [...container.querySelectorAll('[data-quota-focus]')].find(el => el.dataset.quotaFocus === focused)?.focus({preventScroll:true});
+    }
   }
 
-  function createProfileCard(providerSlug, profile, bannerEl) {
-    const card = document.createElement('article');
-    card.className = 'profile-card' + (profile.active ? ' is-active' : '');
+  function meter(bucket, threshold, title, detail = false) {
+    const row = node('div', 'quota-row');
+    const head = node('div', 'quota-head');
+    const pct = bucket?.remaining_percent;
+    const valid = !bucket?.disabled && Number.isFinite(pct);
+    const low = valid && bucket.counted === true && pct < threshold;
+    const value = valid ? Math.max(0, Math.min(100, pct)) : 0;
+    const text = bucket?.disabled ? tr('Đã tắt', 'Disabled') : valid ? Math.round(value) + '%' : '—';
+    head.append(node('span','quota-label',title), node('span',low ? 'quota-pct alert-value' : 'quota-pct',text));
+    const track = node('div','quota-track');
+    const fill = node('div', 'quota-fill ' + (low ? 'low' : bucket?.counted === false ? 'disabled' : 'high'));
+    fill.style.width = value + '%';
+    track.append(fill);
+    const reset = formatResetTime(bucket?.reset_at);
+    const stamp = node('small', 'quota-reset', reset ? (detail ? reset : reset.split(' (')[0]) : '—');
+    stamp.title = reset;
+    row.append(head,track,stamp);
+    return row;
+  }
 
-    // Top row: label + badges
-    const top = document.createElement('div');
-    top.className = 'profile-card-top';
-
-    const labelWrap = document.createElement('div');
-    labelWrap.className = 'profile-label-wrap';
-
-    const labelEl = document.createElement('div');
-    labelEl.className = 'profile-label';
-    labelEl.textContent = profile.label || profile.id || tr('Tài khoản', 'Account');
-    labelWrap.appendChild(labelEl);
-
-    const badges = document.createElement('div');
-    badges.className = 'profile-badges';
-
-    if (profile.active) {
-      const activeBadge = document.createElement('span');
-      activeBadge.className = 'badge badge-active';
-      activeBadge.textContent = tr('Đang dùng', 'Active');
-      badges.appendChild(activeBadge);
+  function axisHeader() {
+    const header = node('div', 'axis-header');
+    const axis = node('div', 'reset-axis');
+    const today = new Date();
+    for (let i = 0; i < 7; i++) {
+      const date = new Date(today);
+      date.setDate(date.getDate() + i);
+      const tick = node('span','',date.toLocaleDateString(document.documentElement.lang,{weekday:'short'}));
+      if (!i) tick.setAttribute('aria-current','date');
+      tick.append(node('small','',date.getDate()));
+      axis.append(tick);
     }
+    header.append(axis);
+    return header;
+  }
 
-    if (profile.plan) {
-      const planBadge = document.createElement('span');
-      planBadge.className = 'badge badge-plan';
-      planBadge.textContent = String(profile.plan);
-      badges.appendChild(planBadge);
+  function resetAxis(weekly, active, threshold) {
+    const axis = node('div', 'reset-grid');
+    const today = new Date();
+    const at = new Date(weekly?.reset_at);
+    const day = date => Date.UTC(date.getFullYear(),date.getMonth(),date.getDate()) / 86400000;
+    const start = (today.getHours() + today.getMinutes()/60)/24;
+    axis.style.setProperty('--now', 100 * start / 7 + '%');
+    axis.setAttribute('role','img');
+    axis.setAttribute('aria-label', labels.days + ': ' + (formatResetTime(weekly?.reset_at) || '—'));
+    axis.title = labels.days;
+    if (!weekly?.disabled && weekly?.reset_at && Number.isFinite(+at)) {
+      const end = day(at) - day(today) + (at.getHours() + at.getMinutes()/60)/24;
+      const bar = node('div', 'reset-bar' + (active ? ' active' : ''));
+      if (weekly.counted === true && weekly.remaining_percent < threshold) bar.classList.add('low');
+      bar.style.left = 'var(--now)';
+      bar.style.width = 100 * Math.max(0, Math.min(7,end) - start) / 7 + '%';
+      axis.append(bar);
     }
+    return axis;
+  }
 
-    if (profile.stale) {
-      const staleBadge = document.createElement('span');
-      staleBadge.className = 'badge badge-stale';
-      staleBadge.textContent = tr('Cũ', 'Stale');
-      badges.appendChild(staleBadge);
-    }
-
-    top.append(labelWrap, badges);
-    card.appendChild(top);
-
-    // Profile error (if any)
+  function profileRow(providerSlug, profile, bannerEl) {
+    const card = node('article', 'profile-row');
+    const name = profile.label || profile.id || tr('Tài khoản', 'Account');
+    const top = node('div','profile-info');
+    const details = makeButton(name, 'profile-label', () => {
+      const dialog = $('quota-details');
+      $('detail-name').textContent = name;
+      const limits = $('detail-limits');
+      limits.replaceChildren(checkedEl.cloneNode(true));
+      for (const b of buckets) {
+        const label = b.kind === 'FiveHour' ? labels.short : b.kind === 'Weekly' ? labels.weekly : b.label;
+        const row = meter(b, threshold, [b.group, label].filter(Boolean).join(' · '), true);
+        if (b.description) row.append(node('small','',b.description));
+        if (b.group !== buckets[0].group && b.counted === false) row.append(node('small','display-only',labels.shown));
+        window.RemoteUI.quotaHistory(row, b, threshold);
+        limits.append(row);
+      }
+      if (!buckets.length) limits.append(quotaList.cloneNode(true));
+      dialog.dataset.profile = profile.id;
+      dialog.showModal();
+    });
+    details.dataset.quotaFocus = 'details:' + profile.id;
+    details.setAttribute('aria-label', labels.details + ': ' + name);
+    details.setAttribute('aria-haspopup','dialog');
+    const badges = node('span','profile-badges');
+    if (profile.active) badges.append(node('span','badge badge-active',tr('Đang dùng', 'Active')));
+    if (profile.stale) badges.append(node('span','badge',tr('Cũ','Stale')));
+    details.append(badges);
+    top.append(details);
+    card.append(top);
     if (profile.error || profile.blocked_until) {
       const errEl = document.createElement('div');
       errEl.className = 'profile-error';
@@ -3067,82 +3098,30 @@
       errEl.textContent = profile.blocked_until
         ? tr('Tạm dừng kiểm tra đến ', 'Checks paused until ') + new Date(profile.blocked_until).toLocaleString(document.documentElement.lang)
         : reasons[profile.error] || tr('Kiểm tra quota thất bại.', 'Quota check failed.');
-      card.appendChild(errEl);
+      top.append(errEl);
     }
 
-    // Quota buckets
-    const buckets = Array.isArray(profile.quota_buckets) ? profile.quota_buckets : [];
-    const quotaList = document.createElement('div');
-    quotaList.className = 'quota-list';
-
-    if (buckets.length === 0) {
-      const emptyQuota = document.createElement('div');
-      emptyQuota.className = 'quota-empty';
-      emptyQuota.textContent = profile.eligible === false
-        ? tr('Kiểm tra quota cần tài khoản OAuth.', 'Quota checks require OAuth.')
-        : tr('Chưa có dữ liệu quota.', 'No quota data yet.');
-      quotaList.appendChild(emptyQuota);
+    const buckets = (profile.quota_buckets || []).filter(Boolean);
+    const primary = buckets.filter(b => b.group === buckets[0].group);
+    const limit = kind => primary.filter(b => b.kind === kind).sort((a,b) =>
+      Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)) || a.remaining_percent - b.remaining_percent)[0];
+    const weekly = limit('Weekly');
+    const short = limit('FiveHour');
+    const threshold = profile.threshold ?? state.overview.low_quota_threshold ?? 20;
+    const quotaList = node('div','quota-list');
+    if (primary.length) {
+      quotaList.append(meter(short, threshold, labels.short), meter(weekly, threshold, labels.weekly));
     } else {
-      for (let i = 0; i < buckets.length; i += 1) {
-        const b = buckets[i];
-        if (!b) continue;
-        const row = document.createElement('div');
-        row.className = 'quota-row';
-
-        const head = document.createElement('div');
-        head.className = 'quota-head';
-
-        const qLabel = document.createElement('span');
-        qLabel.className = 'quota-label';
-        qLabel.textContent = [b.group, b.label].filter(Boolean).join(' · ') || tr('Hạn mức', 'Quota');
-
-        const rawPct = Number(b.remaining_percent);
-        const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
-
-        const qPct = document.createElement('span');
-        qPct.className = 'quota-pct';
-        qPct.textContent = b.disabled
-          ? tr('Đã tắt', 'Disabled')
-          : (Number.isFinite(rawPct) ? Math.round(clampedPct) + '%' : '—');
-
-        head.append(qLabel, qPct);
-
-        const track = document.createElement('div');
-        track.className = 'quota-track';
-
-        const fill = document.createElement('div');
-        let level = 'high';
-        if (b.disabled || b.counted === false) level = 'disabled';
-        else if (clampedPct < (profile.threshold ?? 20)) level = 'low';
-        else if (clampedPct < 50) level = 'mid';
-        fill.className = 'quota-fill ' + level;
-        fill.style.width = (b.disabled ? 0 : clampedPct) + '%';
-        track.appendChild(fill);
-
-        row.append(head, track);
-
-        const resetStr = formatResetTime(b.reset_at);
-        if (resetStr) {
-          const resetEl = document.createElement('div');
-          resetEl.className = 'quota-reset';
-          resetEl.textContent = tr('Đặt lại: ', 'Resets: ') + resetStr;
-          row.appendChild(resetEl);
-        }
-
-        quotaList.appendChild(row);
-      }
+      quotaList.append(node('div','quota-empty',profile.eligible === false
+        ? tr('Kiểm tra quota cần tài khoản OAuth.', 'Quota checks require OAuth.')
+        : tr('Chưa có dữ liệu quota.', 'No quota data yet.')));
     }
-
-    card.appendChild(quotaList);
-
-    // Footer: checked_at + actions
-    const footer = document.createElement('div');
-    footer.className = 'profile-footer';
+    card.append(quotaList, resetAxis(weekly, profile.active, threshold));
 
     const checkedEl = document.createElement('span');
     checkedEl.className = 'profile-checked';
     const relChecked = formatRelativeTime(profile.checked_at);
-    checkedEl.textContent = relChecked ? tr('Kiểm tra: ', 'Checked: ') + relChecked : tr('Chưa kiểm tra', 'Not checked');
+    checkedEl.textContent = [profile.plan, relChecked ? labels.checked + ' ' + relChecked.toLocaleLowerCase(document.documentElement.lang) : tr('Chưa kiểm tra', 'Not checked')].filter(Boolean).join(' · ');
 
     const actions = document.createElement('div');
     actions.className = 'profile-actions';
@@ -3150,10 +3129,11 @@
     const busyKey = 'profile:' + profile.id;
     const btnCheck = document.createElement('button');
     btnCheck.type = 'button';
-    btnCheck.className = 'btn btn-xs';
+    btnCheck.dataset.quotaFocus = busyKey;
+    btnCheck.className = 'btn btn-ghost btn-xs';
     const checking = profile.checking || state.quotaBusy.has(busyKey);
     btnCheck.disabled = Boolean(checking || profile.blocked_until || profile.eligible === false);
-    btnCheck.textContent = checking ? tr('Đang kiểm tra…', 'Checking…') : tr('Kiểm tra quota', 'Check quota');
+    btnCheck.textContent = checking ? tr('Đang kiểm tra…', 'Checking…') : labels.check;
     btnCheck.addEventListener('click', () => {
       triggerQuotaCheck({ provider: providerSlug, profileId: profile.id }, bannerEl);
     });
@@ -3162,22 +3142,23 @@
     if (!profile.active) {
       const btnSwitch = document.createElement('button');
       btnSwitch.type = 'button';
-      btnSwitch.className = 'btn btn-primary btn-xs';
-      btnSwitch.textContent = tr('Đổi tài khoản', 'Switch account');
+      btnSwitch.className = 'btn btn-xs';
+      btnSwitch.textContent = labels.switch;
+      btnSwitch.dataset.quotaFocus = 'switch:' + profile.id;
       btnSwitch.addEventListener('click', () => {
         openSwitchConfirm(providerSlug, profile);
       });
       actions.appendChild(btnSwitch);
     }
 
-    footer.append(checkedEl, actions);
-    card.appendChild(footer);
+    details.after(checkedEl);
+    card.append(actions);
 
     return card;
   }
 
   async function triggerQuotaCheck(opts, bannerEl) {
-    if (state.authExpired) return;
+    if (state.authExpired || !['full','operator'].includes(state.statusInfo?.role)) return;
     const payload = {};
     let busyKey = 'all';
     if (opts && opts.provider) {
@@ -3190,8 +3171,7 @@
     }
 
     state.quotaBusy.add(busyKey);
-    if (state.currentPage === 'overview') renderOverview();
-    else if (state.currentPage === 'accounts') renderAccounts();
+    if (state.currentPage === 'quota') renderOverview();
 
     try {
       const res = await apiFetch('/api/quota/check', {
@@ -3206,7 +3186,7 @@
         const msg =
           accepted === 'eligible profiles'
             ? tr('Đã gửi yêu cầu kiểm tra quota cho các tài khoản OAuth hợp lệ.', 'Requested quota checks for eligible OAuth accounts.')
-            : tr('Đã gửi yêu cầu kiểm tra quota (', 'Requested quota checks (') + formatNumber(accepted ?? 0) + tr(' tài khoản).', ' accounts).');
+            : tr('Đã gửi yêu cầu kiểm tra quota (', 'Requested quota checks (') + formatNumber(accepted ?? 0) + (accepted === 1 ? tr(' tài khoản).', ' account).') : tr(' tài khoản).', ' accounts).'));
         showPageBanner(bannerEl, msg, 'info');
         scheduleQuotaRefreshes();
       } else if (res.status === 503) {
@@ -3219,14 +3199,14 @@
       showPageBanner(bannerEl, tr('Không thể kết nối tới máy chủ để kiểm tra quota.', 'Cannot reach quota service.'));
     } finally {
       state.quotaBusy.delete(busyKey);
-      if (state.currentPage === 'overview') renderOverview();
-      else if (state.currentPage === 'accounts') renderAccounts();
+      if (state.currentPage === 'quota') renderOverview();
     }
   }
 
   /* -------------------- Switch Account Confirmation & 409 -------------------- */
 
   function openSwitchConfirm(provider, profile) {
+    if (!['full','operator'].includes(state.statusInfo?.role)) return;
     state.switchModal = {
       provider,
       profile,
@@ -3236,13 +3216,13 @@
       error: '',
     };
     renderSwitchModal();
-    dom.modalConfirm.hidden = false;
+    dom.modalConfirm.showModal();
   }
 
   function closeSwitchConfirm(forceClose) {
     if (state.switchModal && state.switchModal.pending && !forceClose) return;
     state.switchModal = null;
-    dom.modalConfirm.hidden = true;
+    dom.modalConfirm.close();
   }
 
   function renderSwitchModal() {
@@ -3292,7 +3272,7 @@
 
   async function submitSwitch(force) {
     const m = state.switchModal;
-    if (!m || !m.profile || m.pending || state.authExpired) return;
+    if (!m || !m.profile || m.pending || state.authExpired || !['full','operator'].includes(state.statusInfo?.role)) return;
 
     m.pending = true;
     m.error = '';
@@ -3302,7 +3282,6 @@
     }
     renderSwitchModal();
 
-    const activeBanner = state.currentPage === 'accounts' ? dom.accountsBanner : dom.overviewBanner;
     const url = '/api/profiles/' + encodeURIComponent(m.profile.id) + '/switch';
 
     try {
@@ -3319,12 +3298,11 @@
         closeSwitchConfirm(true);
         if (state.selectedKey) fetchSessions(true);
         showPageBanner(
-          activeBanner,
+          dom.overviewBanner,
           tr('Đã chuyển ', 'Switched ') + switchedTool + tr(' sang "', ' to "') + switchedLabel + '".',
           'success'
         );
         fetchOverview(true);
-        fetchProfiles(true);
         return;
       }
 
@@ -3343,7 +3321,6 @@
           tr('Desktop không phản hồi kịp thời (503). Đừng vội thử lại — đang tải lại trạng thái hiện tại.', 'Desktop timed out (503). Checking current status before retrying.');
         renderSwitchModal();
         fetchOverview(true);
-        fetchProfiles(true);
         return;
       }
 
@@ -3498,6 +3475,28 @@
           max: 95,
           label: tr('Ngưỡng cảnh báo quota thấp (%)', 'Low quota threshold (%)'),
           desc: tr('Giá trị hợp lệ từ 1 đến 95', 'Enter a value between 1 and 95'),
+        },
+        {
+          key: 'weekly_reminder',
+          type: 'bool',
+          label: tr('Nhắc khi hạn mức tuần còn nhiều', 'Remind me about unused weekly quota'),
+          desc: tr('Một lần trước mỗi kỳ đặt lại', 'Once before each reset'),
+        },
+        {
+          key: 'weekly_remaining_percent',
+          type: 'number',
+          min: 10,
+          max: 90,
+          label: tr('Còn ít nhất (%)', 'Minimum remaining (%)'),
+          desc: tr('Giá trị hợp lệ từ 10 đến 90', 'Enter a value between 10 and 90'),
+        },
+        {
+          key: 'weekly_hours',
+          type: 'number',
+          min: 6,
+          max: 72,
+          label: tr('Số giờ trước khi đặt lại', 'Hours before reset'),
+          desc: tr('Giá trị hợp lệ từ 6 đến 72', 'Enter a value between 6 and 72'),
         },
       ],
     },
@@ -3819,15 +3818,16 @@
       }
 
       if (rows.length > 0) {
-        const card = document.createElement('section');
+        const card = document.createElement('details');
+        card.open = true;
         card.className = 'settings-section';
-        const h2 = document.createElement('h2');
-        h2.className = 'settings-section-title';
-        h2.textContent = sec.title;
+        const summary = document.createElement('summary');
+        summary.className = 'settings-section-title';
+        summary.textContent = sec.title;
         const list = document.createElement('div');
         list.className = 'settings-rows';
         for (let r = 0; r < rows.length; r += 1) list.appendChild(rows[r]);
-        card.append(h2, list);
+        card.append(summary, list);
         frag.appendChild(card);
       }
     }
@@ -3835,18 +3835,19 @@
     // Any extra top-level key returned by API -> read-only
     const extraKeys = Object.keys(draft).filter((k) => !handledTop.has(k));
     if (extraKeys.length > 0) {
-      const card = document.createElement('section');
+      const card = document.createElement('details');
+      card.open = true;
       card.className = 'settings-section';
-      const h2 = document.createElement('h2');
-      h2.className = 'settings-section-title';
-      h2.textContent = tr('Trường khác từ API', 'Other API fields');
+      const summary = document.createElement('summary');
+      summary.className = 'settings-section-title';
+      summary.textContent = tr('Trường khác từ API', 'Other API fields');
       const list = document.createElement('div');
       list.className = 'settings-rows';
       for (let i = 0; i < extraKeys.length; i += 1) {
         const k = extraKeys[i];
         list.appendChild(createSettingControlRow({ key: k, type: 'readonly', label: k }, draft, 'extra'));
       }
-      card.append(h2, list);
+      card.append(summary, list);
       frag.appendChild(card);
     }
 
@@ -3865,6 +3866,11 @@
         return tr('Ngưỡng cảnh báo quota thấp phải là số nguyên từ 1 đến 95.', 'Enter an integer between 1 and 95 for the quota threshold.');
       }
     }
+    for (const [key, min, max] of [['weekly_remaining_percent', 10, 90], ['weekly_hours', 6, 72]]) {
+      if (hasOwn(patch, key) && (!Number.isInteger(patch[key]) || patch[key] < min || patch[key] > max)) {
+        return tr('Nhắc hạn mức tuần: nhập số nguyên từ ', 'Weekly reminder: enter an integer from ') + min + tr(' đến ', ' to ') + max + '.';
+      }
+    }
     if (isPlainObject(patch.session_alerts)) {
       const sa = patch.session_alerts;
       if (hasOwn(sa, 'min_minutes') && (!Number.isInteger(sa.min_minutes) || sa.min_minutes < 0 || sa.min_minutes > 65535)) {
@@ -3880,7 +3886,7 @@
   }
 
   async function saveSettings() {
-    if (state.authExpired || state.settingsSaving || !state.settings || !state.settingsDraft) return;
+    if (state.statusInfo?.role !== 'full' || state.authExpired || state.settingsSaving || !state.settings || !state.settingsDraft) return;
     const patch = computeSettingsPatch(state.settings, state.settingsDraft);
     if (Object.keys(patch).length === 0) return;
 
@@ -3936,7 +3942,7 @@
   /* -------------------- Polling, Pull-to-refresh, Navigation -------------------- */
 
   function switchPage(page, opts) {
-    const target = VALID_PAGES.has(page) ? page : 'overview';
+    const target = VALID_PAGES.has(page) ? page : 'quota';
     state.currentPage = target;
 
     document.querySelectorAll('.page-view').forEach((sec) => {
@@ -3960,10 +3966,8 @@
       }
     }
 
-    if (target === 'overview') {
+    if (target === 'quota') {
       fetchOverview(state.overviewLoadedOnce);
-    } else if (target === 'accounts') {
-      fetchProfiles(state.profilesLoadedOnce);
     } else if (target === 'sessions') {
       fetchSessions(state.sessionsLoadedOnce);
     } else if (target === 'stats') {
@@ -3977,8 +3981,7 @@
 
   function refreshActivePage(silent) {
     if (state.authExpired) return;
-    if (state.currentPage === 'overview') fetchOverview(silent);
-    else if (state.currentPage === 'accounts') fetchProfiles(silent);
+    if (state.currentPage === 'quota') fetchOverview(silent);
     else if (state.currentPage === 'sessions') fetchSessions(silent);
     else if (state.currentPage === 'stats') fetchStats(silent);
   }
@@ -4002,6 +4005,7 @@
   function applyHashRoute() {
     $('activity-inspector').close();
     $('timeline').close();
+    $('quota-details').close();
     const hash = window.location.hash || '';
     const run = /^#run\/([0-9a-f-]{36})$/i.exec(hash);
     if (run) {
@@ -4009,7 +4013,7 @@
       watchNewSessionRun(run[1]);
       return;
     }
-    if (!dom.viewNew.hidden && hash !== '#new') closeNewSessionModal();
+    if (dom.viewNew.open && hash !== '#new') closeNewSessionModal();
     if (hash === '#new') {
       switchPage('sessions', { skipHash: true });
       openNewSessionModal();
@@ -4031,7 +4035,7 @@
         }
       }
     }
-    const bare = hash.replace(/^#/, '');
+    const bare = ['#overview', '#accounts'].includes(hash) ? 'quota' : hash.replace(/^#/, '');
     if (VALID_PAGES.has(bare)) {
       if (bare === 'sessions' && state.selectedKey) {
         closeSessionView({ skipHash: true });
@@ -4042,14 +4046,14 @@
     if (state.selectedKey) {
       closeSessionView({ skipHash: true });
     }
-    switchPage('overview', { skipHash: true });
+    switchPage('quota', { skipHash: true });
   }
 
   function bindEvents() {
     // Primary navigation (bottom tabs / wide sidebar)
     document.querySelectorAll('[data-nav]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const target = btn.getAttribute('data-nav') || 'overview';
+        const target = btn.getAttribute('data-nav') || 'quota';
         if (target === 'sessions' && state.currentPage === 'sessions' && state.selectedKey) {
           closeSessionView();
           return;
@@ -4059,35 +4063,33 @@
     });
 
     // Overview actions
-    dom.btnOverviewCheckAll.addEventListener('click', () => triggerQuotaCheck({}, dom.overviewBanner));
+    dom.btnOverviewCheckAll.addEventListener('click', () => {
+      const provider = state.accountFilter.provider;
+      triggerQuotaCheck(provider ? {provider} : {}, dom.overviewBanner);
+    });
     dom.btnOverviewRefresh.addEventListener('click', () => fetchOverview(false));
 
-    // Accounts actions & filters
-    dom.btnAccountsCheckAll.addEventListener('click', () => {
-      const opts = state.accountFilter.provider ? { provider: state.accountFilter.provider } : {};
-      triggerQuotaCheck(opts, dom.accountsBanner);
-    });
-    dom.btnAccountsRefresh.addEventListener('click', () => fetchProfiles(false));
     document.querySelectorAll('[data-account-provider]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.accountFilter.provider = btn.getAttribute('data-account-provider') || '';
         document.querySelectorAll('[data-account-provider]').forEach((b) => {
           b.classList.toggle('active', b === btn);
+          b.setAttribute('aria-pressed', String(b === btn));
         });
-        renderAccounts();
+        renderOverview();
       });
     });
     dom.accountSearch.addEventListener('input', () => {
       const val = dom.accountSearch.value;
       dom.btnClearAccountSearch.hidden = !val;
       state.accountFilter.q = val;
-      renderAccounts();
+      renderOverview();
     });
     dom.btnClearAccountSearch.addEventListener('click', () => {
       dom.accountSearch.value = '';
       dom.btnClearAccountSearch.hidden = true;
       state.accountFilter.q = '';
-      renderAccounts();
+      renderOverview();
       dom.accountSearch.focus();
     });
 
@@ -4348,15 +4350,20 @@
       }
     });
 
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        if (!dom.modalConfirm.hidden) {
-          closeSwitchConfirm(false);
-        } else if (!dom.viewNew.hidden) {
-          closeNewSessionModal();
-        }
+    // Native modal dialogs restore the opener; keep Tab inside even at the browser chrome boundary.
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Tab' || event.defaultPrevented) return;
+      const dialog = event.target.closest?.('dialog[open]');
+      if (!dialog) return;
+      const controls = [...dialog.querySelectorAll('button,input,textarea,select,summary,a[href],[tabindex]')]
+        .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+      if (event.target === (event.shiftKey ? controls[0] : controls.at(-1))) {
+        event.preventDefault();
+        (event.shiftKey ? controls.at(-1) : controls[0]).focus();
       }
     });
+    dom.modalConfirm.oncancel = e => { e.preventDefault(); closeSwitchConfirm(false); };
+    dom.viewNew.oncancel = e => { e.preventDefault(); closeNewSessionModal(); };
 
     window.addEventListener('hashchange', applyHashRoute);
   }

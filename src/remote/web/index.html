@@ -3,14 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f1117">
+  <meta name="theme-color">
   <title data-en="AI Center — Remote access">AI Center — Truy cập từ xa</title>
+  <link rel="stylesheet" href="/tokens.css">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg">
+  <script src="/labels.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <link rel="license" href="/markdown-it.LICENSE">
   <link rel="license" href="/markdown-it-footnote.LICENSE">
@@ -18,67 +20,42 @@
   <script src="/markdown-it-footnote.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
-<body>
+<body data-access="viewer">
   <div id="app" class="app-shell">
     <!-- Điều hướng chính: thanh tab dưới trên mobile, sidebar trên màn rộng -->
     <nav id="app-nav" class="app-nav" aria-label="Điều hướng chính" data-en-aria-label="Main navigation">
       <div class="nav-brand">
-        <div class="nav-brand-left">
-          <span class="brand-dot" aria-hidden="true"></span>
-          <span class="nav-brand-title">AI Center</span>
-        </div>
-        <span class="status-pill" data-status-pill title="Trạng thái máy chủ" data-en-title="Server status" data-en="Connecting">Đang kết nối</span>
+        <span class="brand-dot" aria-hidden="true"></span>
       </div>
 
-      <button type="button" class="nav-item active" data-nav="overview" aria-current="page">
+      <button type="button" class="nav-item active" data-nav="quota" aria-current="page">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="3" width="7" height="7" rx="1.5"/>
-          <rect x="14" y="3" width="7" height="7" rx="1.5"/>
-          <rect x="3" y="14" width="7" height="7" rx="1.5"/>
-          <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          <path d="M4 6h9M4 12h16M4 18h6M17 4v4M13 16v4"/>
         </svg>
-        <span class="nav-label nav-label-full" data-en="Overview">Tổng quan</span>
-        <span class="nav-label nav-label-short" data-en="Overview">Tổng quan</span>
-      </button>
-
-      <button type="button" class="nav-item" data-nav="accounts">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
-          <circle cx="9" cy="7" r="4"/>
-          <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
-          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
-        </svg>
-        <span class="nav-label nav-label-full" data-en="AI accounts">Tài khoản AI</span>
-        <span class="nav-label nav-label-short" data-en="Accounts">Tài khoản</span>
+        <span class="nav-label" data-label="quota">Quota</span>
       </button>
 
       <button type="button" class="nav-item" data-nav="sessions">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          <path d="M4 5h16v14H4zM8 10l3 2.5L8 15M13 15h3"/>
         </svg>
-        <span class="nav-label nav-label-full" data-en="Sessions">Phiên</span>
-        <span class="nav-label nav-label-short" data-en="Sessions">Phiên</span>
+        <span class="nav-label" data-en="Sessions">Phiên</span>
         <span id="nav-badge-sessions" class="nav-badge" hidden></span>
       </button>
 
       <button type="button" class="nav-item" data-nav="stats">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 3v18h18"/>
-          <rect x="7" y="10" width="3" height="7" rx="1"/>
-          <rect x="12" y="6" width="3" height="11" rx="1"/>
-          <rect x="17" y="13" width="3" height="4" rx="1"/>
+          <path d="M5 20V10M12 20V4M19 20v-7"/>
         </svg>
-        <span class="nav-label nav-label-full" data-en="Usage">Thống kê</span>
-        <span class="nav-label nav-label-short" data-en="Usage">Thống kê</span>
+        <span class="nav-label" data-label="stats">Statistics</span>
       </button>
 
       <button type="button" class="nav-item" data-nav="settings">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="3"/>
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          <path d="M4 8h10M18 8h2M4 16h2M10 16h10"/>
+          <circle cx="16" cy="8" r="2"/><circle cx="8" cy="16" r="2"/>
         </svg>
-        <span class="nav-label nav-label-full" data-en="Settings">Cài đặt</span>
-        <span class="nav-label nav-label-short" data-en="Settings">Cài đặt</span>
+        <span class="nav-label" data-en="Settings">Cài đặt</span>
       </button>
     </nav>
 
@@ -88,20 +65,17 @@
       <div id="remote-toast" role="status" hidden></div>
       <div id="remote-pull" hidden data-en="Release to refresh">Thả để làm mới</div>
 
-      <!-- Trang 1: Tổng quan -->
-      <section id="page-overview" class="page-view" data-page="overview" aria-label="Tổng quan" data-en-aria-label="Overview">
+      <section id="page-quota" class="page-view" data-page="quota" data-label="quota" aria-label="Quota">
         <header class="pane-header page-header">
           <div class="page-header-row">
             <div class="page-title-wrap">
               <span class="brand-dot mobile-only-dot" aria-hidden="true"></span>
-              <h1 class="page-title" data-en="Overview">Tổng quan</h1>
+              <h1 class="page-title" data-label="quota">Quota</h1>
               <span class="status-pill mobile-status-pill" data-status-pill title="Trạng thái máy chủ" data-en-title="Server status" data-en="Connecting">Đang kết nối</span>
             </div>
             <div class="header-actions">
-              <button id="btn-overview-check-all" type="button" class="btn btn-primary btn-sm" data-en="Check all quotas">Kiểm tra tất cả quota</button>
-              <button id="btn-overview-refresh" type="button" class="btn btn-icon" aria-label="Làm mới tổng quan" data-en-aria-label="Refresh overview" title="Làm mới" data-en-title="Refresh">
-                <span aria-hidden="true">&#8635;</span>
-              </button>
+              <button id="btn-overview-check-all" type="button" class="btn btn-primary btn-sm" data-label="all">Check all</button>
+              <button id="btn-quota-refresh" type="button" class="btn btn-icon" aria-label="Làm mới tổng quan" data-label="refresh" title="Làm mới" data-en-title="Refresh"></button>
             </div>
           </div>
         </header>
@@ -110,45 +84,15 @@
           <div id="overview-banner" class="banner page-banner" hidden></div>
           <div class="live-summary">
             <span data-sync></span>
-            <a href="#new" class="btn btn-sm" data-en="+ New session">+ Phiên mới</a>
+            <a href="#new" class="btn btn-sm" data-en="New session">Phiên mới</a>
           </div>
           <div id="overview-kpi" class="kpi-grid"></div>
-          <section id="live-sessions" class="stats-section-card" hidden>
-            <h2 class="stats-section-title" data-en="Open sessions">Phiên đang mở</h2>
-            <div id="quick-sessions"></div>
-          </section>
-          <section id="quota-summary" class="stats-section-card" hidden>
-            <h2 class="stats-section-title" data-en="Active accounts · remaining quota">Tài khoản đang dùng · quota còn lại</h2>
-            <div id="quota-charts"></div>
-          </section>
-          <div id="overview-providers" class="provider-groups">
-            <div class="list-empty" data-en="Loading overview…">Đang tải tổng quan…</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Trang 2: Tài khoản AI -->
-      <section id="page-accounts" class="page-view" data-page="accounts" aria-label="Tài khoản AI" data-en-aria-label="AI accounts" hidden>
-        <header class="pane-header page-header">
-          <div class="page-header-row">
-            <div class="page-title-wrap">
-              <h1 class="page-title" data-en="AI accounts">Tài khoản AI</h1>
-              <span class="status-pill mobile-status-pill" data-status-pill title="Trạng thái máy chủ" data-en-title="Server status" data-en="Connecting">Đang kết nối</span>
-            </div>
-            <div class="header-actions">
-              <button id="btn-accounts-check-all" type="button" class="btn btn-primary btn-sm" data-en="Check all">Kiểm tra tất cả</button>
-              <button id="btn-accounts-refresh" type="button" class="btn btn-icon" aria-label="Làm mới tài khoản" data-en-aria-label="Refresh accounts" title="Làm mới" data-en-title="Refresh">
-                <span aria-hidden="true">&#8635;</span>
-              </button>
-            </div>
-          </div>
-
           <div class="accounts-toolbar">
             <div class="chip-group" role="group" aria-label="Lọc theo công cụ AI" data-en-aria-label="Filter by tool">
-              <button type="button" class="chip active" data-account-provider="" data-en="All">Tất cả</button>
-              <button type="button" class="chip" data-account-provider="codex">Codex</button>
-              <button type="button" class="chip" data-account-provider="claude">Claude Code</button>
-              <button type="button" class="chip" data-account-provider="agy">Antigravity</button>
+              <button type="button" class="chip active" data-account-provider="" aria-pressed="true" data-en="All">Tất cả</button>
+              <button type="button" class="chip" data-account-provider="codex" aria-pressed="false">Codex</button>
+              <button type="button" class="chip" data-account-provider="claude" aria-pressed="false">Claude Code</button>
+              <button type="button" class="chip" data-account-provider="agy" aria-pressed="false">Antigravity</button>
             </div>
             <div class="search-row accounts-search-row">
               <input
@@ -159,20 +103,20 @@
                 autocomplete="off"
                 aria-label="Tìm kiếm tài khoản AI" data-en-aria-label="Search AI accounts"
               >
-              <button id="btn-clear-account-search" type="button" class="btn-clear-search" aria-label="Xóa tìm kiếm" data-en-aria-label="Clear search" hidden>&times;</button>
+              <button id="btn-clear-account-search" type="button" class="btn-clear-search" aria-label="Xóa tìm kiếm" data-en-aria-label="Clear search" hidden></button>
             </div>
           </div>
-        </header>
-
-        <div class="page-body">
-          <div id="accounts-banner" class="banner page-banner" hidden></div>
-          <div id="accounts-list" class="provider-groups">
-            <div class="list-empty" data-en="Loading accounts…">Đang tải danh sách tài khoản…</div>
+          <div id="overview-providers" class="provider-groups">
+            <div class="list-empty" data-label="loading">Loading…</div>
           </div>
+          <details open id="live-sessions" class="stats-section-card" hidden>
+            <summary class="stats-section-title" data-en="Open sessions">Phiên đang mở</summary>
+            <div id="quick-sessions"></div>
+          </details>
+          <div id="quota-charts"></div>
         </div>
       </section>
 
-      <!-- Trang 3: Phiên (giữ nguyên hành vi & ID gốc) -->
       <section id="page-sessions" class="page-view page-sessions" data-page="sessions" aria-label="Phiên" data-en-aria-label="Sessions" hidden>
         <!-- Pane 1: Danh sách phiên -->
         <aside id="view-list" class="pane-list" aria-label="Danh sách phiên" data-en-aria-label="Session list">
@@ -183,10 +127,8 @@
                 <span id="status-pill" class="status-pill" data-status-pill title="Trạng thái máy chủ" data-en-title="Server status" data-en="Connecting">Đang kết nối</span>
               </div>
               <div class="header-actions">
-                <button id="btn-refresh" type="button" class="btn btn-icon" aria-label="Làm mới danh sách" data-en-aria-label="Refresh sessions" title="Làm mới" data-en-title="Refresh">
-                  <span aria-hidden="true">&#8635;</span>
-                </button>
-                <button id="btn-new-session" type="button" class="btn btn-primary btn-sm" data-en="+ New session">+ Phiên mới</button>
+                <button id="btn-refresh" type="button" class="btn btn-icon" aria-label="Làm mới danh sách" data-en-aria-label="Refresh sessions" title="Làm mới" data-en-title="Refresh"></button>
+                <button id="btn-new-session" type="button" class="btn btn-primary btn-sm" data-en="New session">Phiên mới</button>
               </div>
             </div>
 
@@ -199,7 +141,7 @@
                 autocomplete="off"
                 aria-label="Tìm kiếm phiên" data-en-aria-label="Search sessions"
               >
-              <button id="btn-clear-search" type="button" class="btn-clear-search" aria-label="Xóa tìm kiếm" data-en-aria-label="Clear search" hidden>&times;</button>
+              <button id="btn-clear-search" type="button" class="btn-clear-search" aria-label="Xóa tìm kiếm" data-en-aria-label="Clear search" hidden></button>
             </div>
 
             <div class="filter-bar" aria-label="Bộ lọc phiên" data-en-aria-label="Session filters">
@@ -220,9 +162,9 @@
                 <option value="grouped" data-en="By project">Theo dự án</option>
                 <option value="pinned" data-en="★ Pinned">★ Đã ghim</option>
               </select>
-              <button type="button" class="btn btn-ghost btn-xs" id="prev-sessions" aria-label="Trang trước" data-en-aria-label="Previous page" disabled>←</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="prev-sessions" aria-label="Trang trước" data-en-aria-label="Previous page" disabled></button>
               <span id="session-page" aria-live="polite">1</span>
-              <button type="button" class="btn btn-ghost btn-xs" id="next-sessions" aria-label="Trang sau" data-en-aria-label="Next page" disabled>→</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="next-sessions" aria-label="Trang sau" data-en-aria-label="Next page" disabled></button>
             </div>
           </header>
 
@@ -248,22 +190,24 @@
             <div class="empty-card">
               <p class="empty-title" data-en="Select a session">Chọn một phiên để xem nội dung</p>
               <p class="empty-sub" data-en="Or start a new session with Claude Code, Codex or Antigravity.">Hoặc tạo phiên mới để bắt đầu làm việc với Claude Code, Codex hay Antigravity.</p>
-              <button id="btn-empty-new" type="button" class="btn btn-primary" data-en="+ New session">+ Phiên mới</button>
+              <button id="btn-empty-new" type="button" class="btn btn-ghost" data-en="New session">Phiên mới</button>
             </div>
           </div>
 
           <div id="session-active" class="session-active" hidden>
             <header class="pane-header session-header">
-              <button id="btn-back" type="button" class="btn btn-icon btn-back" aria-label="Quay lại danh sách" data-en-aria-label="Back to sessions">
-                <span aria-hidden="true">&#8592;</span>
-              </button>
+              <button id="btn-back" type="button" class="btn btn-icon btn-back" aria-label="Quay lại danh sách" data-en-aria-label="Back to sessions"></button>
               <div class="session-head-info">
                 <h2 id="session-title" class="session-title" data-en="Session">Phiên làm việc</h2>
                 <div id="session-meta" class="session-meta"></div>
               </div>
-              <button id="btn-timeline" type="button" class="btn btn-ghost btn-sm" aria-haspopup="dialog" data-en="Timeline">Dòng thời gian</button>
-              <button id="btn-session-terminal" type="button" class="btn btn-ghost btn-sm" data-en="Open terminal">Mở terminal</button>
-              <div id="sse-status" class="sse-badge" title="Kết nối trực tiếp" data-en-title="Live connection" data-en="Waiting">Đang chờ</div>
+              <button id="session-more" class="btn btn-icon" type="button" popovertarget="session-actions" aria-label="Session actions" data-label="actions"></button>
+              <div id="session-actions" role="group" aria-label="Session actions" data-label="actions">
+                <div id="session-extra"></div>
+                <button id="btn-timeline" aria-label="Dòng thời gian" data-en-aria-label="Timeline" type="button" class="btn btn-ghost btn-sm" aria-haspopup="dialog" data-en="Timeline">Dòng thời gian</button>
+                <button id="btn-session-terminal" type="button" class="btn btn-ghost btn-sm" data-en="Open terminal">Mở terminal</button>
+                <div id="sse-status" class="sse-badge" title="Kết nối trực tiếp" data-en-title="Live connection" data-en="Waiting">Đang chờ</div>
+              </div>
             </header>
 
             <dialog id="timeline" class="activity-panel" aria-labelledby="timeline-title">
@@ -297,12 +241,12 @@
             </dialog>
             <div id="transcript-wrap" class="transcript-wrap">
               <div id="sync-state" class="truncated-notice" role="status" hidden></div>
-              <div id="transcript-truncated" class="truncated-notice" hidden>
+              <div id="transcript-truncated" data-label="truncated" class="truncated-notice" hidden>
                 Đang hiển thị phần cuối nhật ký (nội dung cũ hơn đã được cắt bớt).
               </div>
               <div id="transcript-blocks" class="transcript-blocks"></div>
               <div id="stream-response" class="block-assistant md-body" hidden></div>
-              <button id="btn-scroll-bottom" type="button" class="btn-scroll-bottom" hidden>
+              <button id="btn-scroll-bottom" data-label="bottom" type="button" class="btn-scroll-bottom" hidden>
                 &#8595; Xuống cuối
               </button>
             </div>
@@ -312,7 +256,7 @@
               <div id="run-banner" class="run-banner" hidden>
                 <div class="run-banner-row">
                   <span id="run-banner-text" class="run-banner-text"></span>
-                  <button id="btn-run-dismiss" type="button" class="btn-inline-close" aria-label="Đóng thông báo" data-en-aria-label="Dismiss" hidden>&times;</button>
+                  <button id="btn-run-dismiss" type="button" class="btn-inline-close" aria-label="Đóng thông báo" data-en-aria-label="Dismiss" hidden></button>
                 </div>
                 <pre id="run-banner-log" class="run-banner-log" hidden></pre>
               </div>
@@ -323,8 +267,8 @@
                   <span id="conflict-reason" data-en="Session already running in another terminal.">Phiên đang chạy ở terminal khác.</span>
                 </div>
                 <div class="conflict-actions">
-                  <button id="btn-type-terminal" type="button" class="btn btn-primary btn-sm" hidden data-en="Type in terminal">Gõ trong terminal</button>
-                  <button id="btn-force-send" type="button" class="btn btn-warning btn-sm" data-en="Send anyway">Gửi vẫn gửi</button>
+                  <button id="btn-type-terminal" type="button" class="btn btn-ghost btn-sm" hidden data-en="Type in terminal">Gõ trong terminal</button>
+                  <button id="btn-force-send" type="button" class="btn btn-warning btn-sm" data-en="Send anyway">Vẫn gửi</button>
                   <button id="btn-cancel-conflict" type="button" class="btn btn-ghost btn-sm" data-en="Cancel">Hủy</button>
                 </div>
               </div>
@@ -350,12 +294,11 @@
         </main>
       </section>
 
-      <!-- Trang 4: Thống kê -->
-      <section id="page-stats" class="page-view" data-page="stats" aria-label="Thống kê" data-en-aria-label="Usage" hidden>
+      <section id="page-stats" class="page-view" data-page="stats" aria-label="Thống kê" data-en-aria-label="Statistics" hidden>
         <header class="pane-header page-header">
           <div class="page-header-row">
             <div class="page-title-wrap">
-              <h1 class="page-title" data-en="Usage">Thống kê</h1>
+              <h1 class="page-title" data-label="stats">Statistics</h1>
               <span class="status-pill mobile-status-pill" data-status-pill title="Trạng thái máy chủ" data-en-title="Server status" data-en="Connecting">Đang kết nối</span>
             </div>
             <div class="header-actions">
@@ -398,7 +341,6 @@
         </div>
       </section>
 
-      <!-- Trang 5: Cài đặt -->
       <section id="page-settings" class="page-view" data-page="settings" aria-label="Cài đặt" data-en-aria-label="Settings" hidden>
         <header class="pane-header page-header">
           <div class="page-header-row">
@@ -415,8 +357,8 @@
 
         <div class="page-body">
           <div id="settings-banner" class="banner page-banner" hidden></div>
-          <section class="stats-section-card">
-            <h2 class="stats-section-title" data-en="This browser">Trình duyệt này</h2>
+          <details open class="stats-section-card">
+            <summary class="stats-section-title" data-en="This browser">Trình duyệt này</summary>
             <p id="device-role" role="status"></p>
             <div class="report-filters">
               <label><span data-en="Web theme">Giao diện web</span>
@@ -446,19 +388,19 @@
               <button type="button" id="install-web" class="btn btn-sm" hidden data-en="Install app">Cài ứng dụng</button>
             </div>
             <small data-sync></small>
-          </section>
-          <section id="device-admin" class="stats-section-card" data-operation="edit" hidden>
-            <h2 class="stats-section-title" data-en="Paired browsers">Trình duyệt đã ghép</h2>
+          </details>
+          <details open id="device-admin" class="stats-section-card" data-operation="edit" hidden>
+            <summary class="stats-section-title" data-en="Paired browsers">Trình duyệt đã ghép</summary>
             <small data-en="Viewer reads transcripts. Chat adds plan-only prompts. Operator adds quota checks and account switching. Full access includes terminal, tool approval and browser administration. Only trust known devices.">Chỉ xem đọc được nội dung phiên. Chat được gửi ở chế độ lập kế hoạch. Điều hành được kiểm tra quota và đổi tài khoản. Toàn quyền gồm terminal, duyệt công cụ và quản lý thiết bị. Chỉ cấp quyền cho thiết bị tin cậy.</small>
             <div id="paired-devices"></div>
-          </section>
-          <form id="settings-form" class="settings-form">
+          </details>
+          <form id="settings-form" inert class="settings-form">
             <div id="settings-sections" class="settings-sections">
               <div class="list-empty" data-en="Loading settings…">Đang tải cài đặt…</div>
             </div>
             <div id="settings-actions" class="settings-actions" hidden>
               <button id="btn-settings-reset" type="button" class="btn btn-ghost" data-en="Reset">Hoàn tác</button>
-              <button id="btn-settings-submit" type="submit" class="btn btn-primary" disabled data-en="Save changes">Lưu thay đổi</button>
+              <button id="btn-settings-submit" type="submit" class="btn btn-ghost" disabled data-en="Save changes">Lưu thay đổi</button>
             </div>
           </form>
           <form id="logout" action="/logout" method="post">
@@ -469,12 +411,10 @@
     </div>
 
     <!-- Modal / Sheet: Tạo phiên mới -->
-    <div id="view-new" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="new-modal-title">
+    <dialog id="view-new" class="modal-backdrop" aria-labelledby="new-modal-title">
       <section class="modal-sheet">
         <header class="pane-header modal-header">
-          <button id="btn-new-close" type="button" class="btn btn-icon" aria-label="Đóng" data-en-aria-label="Close">
-            <span aria-hidden="true">&times;</span>
-          </button>
+          <button id="btn-new-close" type="button" class="btn btn-icon" aria-label="Đóng" data-en-aria-label="Close"></button>
           <h2 id="new-modal-title" class="modal-title" data-en="New session">Phiên mới</h2>
         </header>
 
@@ -548,23 +488,26 @@
           </div>
         </form>
       </section>
-    </div>
+    </dialog>
 
     <!-- Modal: Xác nhận đổi tài khoản -->
-    <div id="modal-confirm" class="modal-backdrop confirm-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <dialog id="quota-details" aria-labelledby="detail-name">
+      <form method="dialog" class="activity-heading">
+        <strong id="detail-name"></strong>
+        <button class="btn btn-icon" aria-label="Đóng" data-en-aria-label="Close"></button>
+      </form>
+      <div id="detail-limits"></div>
+    </dialog>
+    <dialog id="modal-confirm" class="modal-backdrop confirm-backdrop" aria-labelledby="confirm-title">
       <section class="modal-sheet confirm-sheet">
         <header class="pane-header modal-header">
-          <button id="btn-confirm-close" type="button" class="btn btn-icon" aria-label="Đóng" data-en-aria-label="Close">
-            <span aria-hidden="true">&times;</span>
-          </button>
+          <button id="btn-confirm-close" type="button" class="btn btn-icon" aria-label="Đóng" data-en-aria-label="Close"></button>
           <h2 id="confirm-title" class="modal-title" data-en="Confirm account switch">Xác nhận đổi tài khoản</h2>
         </header>
 
         <div class="modal-body confirm-body">
           <p id="confirm-desc" class="confirm-desc"></p>
-          <p id="confirm-note" class="confirm-note">
-            Lưu ý: chỉ lần đọc cấu hình tiếp theo mới dùng tài khoản mới. Các tiến trình đang chạy có thể vẫn giữ phiên đăng nhập cũ.
-          </p>
+          <p id="confirm-note" class="confirm-note" data-label="note"></p>
           <div id="confirm-conflict" class="conflict-banner" hidden>
             <div id="confirm-conflict-text" class="confirm-conflict-text"></div>
             <div id="confirm-conflict-hint" class="confirm-conflict-hint" hidden></div>
@@ -577,7 +520,7 @@
           </div>
         </div>
       </section>
-    </div>
+    </dialog>
   </div>
 </body>
 </html>

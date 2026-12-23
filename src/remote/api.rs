@@ -107,6 +107,10 @@ fn respond(request: Request, status: u16, content_type: &str, body: String, extr
     let mut response = Response::from_string(body).with_status_code(status)
         .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    if content_type.starts_with("text/html") {
+        response.add_header(Header::from_bytes("Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' http: https: data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'").unwrap());
+    }
     for (name, value) in extra { response.add_header(Header::from_bytes(*name, *value).unwrap()); }
     let _ = request.respond(response);
 }
@@ -483,7 +487,40 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
             let _ = request.respond(Response::from_data(icon).with_header(Header::from_bytes("Content-Type", "image/png").unwrap()));
             return;
         }
+        if path == "/labels.js" {
+            static LABELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                let labels = |catalog: &str| {
+                    let entries: serde_json::Map<String, Value> = serde_json::from_str(catalog).unwrap();
+                    entries.into_iter().filter_map(|(key, value)| {
+                        let name = key.strip_prefix("remote.web.").or_else(|| key.strip_prefix("terminal."))?;
+                        Some((name.to_owned(), value))
+                    }).collect::<serde_json::Map<_, _>>()
+                };
+                let en = labels(include_str!("../../assets/i18n/en.json"));
+                let vi = labels(include_str!("../../assets/i18n/vi.json"));
+                format!("window.webLabels = {};", json!({"en":en, "vi":vi}))
+            });
+            respond(request, 200, "text/javascript; charset=utf-8", LABELS.clone(), &[]);
+            return;
+        }
+        let font: Option<&[u8]> = match path {
+            "/v1-IBMPlexSans-Regular.ttf" => Some(include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf")),
+            "/v1-IBMPlexSans-Medium.ttf" => Some(include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf")),
+            "/v1-IBMPlexSans-SemiBold.ttf" => Some(include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+            "/v1-IBMPlexMono-Regular.ttf" => Some(include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf")),
+            "/v1-IBMPlexMono-Medium.ttf" => Some(include_bytes!("../../assets/fonts/IBMPlexMono-Medium.ttf")),
+            _ => None,
+        };
+        if let Some(bytes) = font {
+            let _ = request.respond(Response::from_data(bytes)
+                .with_header(Header::from_bytes("Content-Type", "font/ttf").unwrap())
+                .with_header(Header::from_bytes("Cache-Control", "public, max-age=31536000, immutable").unwrap())
+                .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap()));
+            return;
+        }
         let asset = match path {
+            "/tokens.css" => Some(("text/css; charset=utf-8", include_str!("web/tokens.css"))),
+            "/login.js" => Some(("text/javascript; charset=utf-8", include_str!("web/login.js"))),
             "/" => Some(("text/html; charset=utf-8", include_str!("web/index.html"))),
             "/markdown-it.js" => Some(("text/javascript; charset=utf-8", include_str!("web/markdown-it.js"))),
             "/markdown-it.LICENSE" => Some(("text/plain; charset=utf-8", include_str!("web/markdown-it.LICENSE"))),
@@ -795,9 +832,9 @@ pub(super) mod tests {
         let mut socket = std::net::TcpStream::connect(address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         socket.write_all(data.as_bytes()).unwrap();
-        let mut result = String::new();
-        socket.read_to_string(&mut result).unwrap();
-        result
+        let mut result = Vec::new();
+        socket.read_to_end(&mut result).unwrap();
+        String::from_utf8_lossy(&result).into_owned()
     }
 
     #[test]
@@ -1112,6 +1149,31 @@ pub(super) mod tests {
         assert!(static_page.starts_with("HTTP/1.0 303") && static_page.contains("Location: /login\r\n"));
         let form = request(server.address, "GET /login HTTP/1.0\r\n\r\n");
         assert!(form.contains("/app.css") && form.contains("type=\"password\"") && form.contains("role=\"alert\" hidden") && !form.contains("{{"));
+        for path in ["/login", "/", "/terminal"] {
+            let response = request(server.address, &format!("GET {path} HTTP/1.0\r\nCookie: {cookie}\r\n\r\n"));
+            assert!(response.starts_with("HTTP/1.0 200") && response.contains("/tokens.css"));
+            assert!(response.contains("Content-Security-Policy: default-src 'self'") && response.contains("font-src 'self'"));
+            assert!(response.contains("X-Frame-Options: DENY") && response.contains("Cache-Control: no-store"));
+        }
+        for name in ["labels.js", "login.js", "dashboard.js", "sw.js?v=2"] {
+            let script = request(server.address, &format!("GET /{name} HTTP/1.0\r\n\r\n"));
+            assert!(script.starts_with("HTTP/1.0 200") && script.contains("Content-Type: text/javascript"));
+            if name == "labels.js" {
+                assert!(script.contains("window.webLabels = ") && script.contains("\"vi\":") && script.contains("\"en\":"));
+                assert!(script.contains("\"shown\":") && !script.contains("quota_strategy"));
+            }
+        }
+        let css = request(server.address, "GET /tokens.css HTTP/1.0\r\n\r\n");
+        assert!(css.contains("Content-Type: text/css") && css.matches("font-display: swap").count() == 5);
+        assert_eq!(css.matches("src: url(").count(), 5);
+        for line in css.lines().filter(|line| line.contains("src: url(")) {
+            let path = line.split('"').nth(1).unwrap();
+            assert!(path.starts_with("/v1-"));
+            let font = request(server.address, &format!("GET {path} HTTP/1.0\r\n\r\n"));
+            assert!(font.starts_with("HTTP/1.0 200") && font.contains("Content-Type: font/ttf"));
+            assert!(font.contains("max-age=31536000, immutable") && font.contains("\r\n\r\n\0\x01\0\0"));
+        }
+        assert!(request(server.address, "GET /v1-unknown.ttf HTTP/1.0\r\n\r\n").starts_with("HTTP/1.0 404"));
         let bad = request(server.address, "POST /login HTTP/1.0\r\nContent-Length: 11\r\n\r\ntoken=wrong");
         assert!(bad.starts_with("HTTP/1.0 401") && bad.contains("role=\"alert\" >") && !bad.contains("wrong"));
         let terminal = request(server.address, "GET /terminal HTTP/1.0\r\n\r\n");
@@ -1126,6 +1188,35 @@ pub(super) mod tests {
         let prompt = r#"{"text":"fixture"}"#;
         let blocked = request(server.address, &format!("POST /api/sessions/claude/fixture-session/prompt HTTP/1.0\r\nAuthorization: Bearer fixture-token\r\nContent-Length: {}\r\n\r\n{prompt}", prompt.len()));
         assert!(blocked.starts_with("HTTP/1.0 409"), "{blocked}");
+    }
+
+    #[test]
+    fn web_tokens_match_desktop() {
+        use crate::ui_theme::{self as ui, Palette, Tone};
+        let css = include_str!("web/tokens.css");
+        for (selector, dark) in [(":root {", true), (":root[data-theme=light] {", false)] {
+            let block = css.split_once(selector).unwrap().1.split_once('}').unwrap().0;
+            let p = Palette::from_dark(dark);
+            for (key, color) in [
+                ("canvas", p.canvas), ("panel", p.panel), ("border", p.border),
+                ("row-selected", p.row_selected), ("control-border", p.control_border),
+                ("divider", p.divider), ("text", p.text), ("text-muted", p.text_muted),
+                ("text-strong", p.text_strong), ("primary", p.primary), ("bar-active", p.bar_active),
+                ("bar-other", p.bar_other), ("accent", p.accent), ("active-dot", p.active_dot),
+                ("warning", p.warning), ("hatch", p.hatch), ("success", p.tone(Tone::Success).2),
+                ("danger", p.tone(Tone::Danger).2),
+            ] {
+                let [r,g,b,_] = color.to_array();
+                assert!(block.contains(&format!("--{key}: #{r:02X}{g:02X}{b:02X};")), "{selector} {key}");
+            }
+        }
+        for (key, size) in [
+            ("xs", ui::XS), ("sm", ui::SM), ("md", ui::MD), ("lg", ui::LG), ("xl", ui::XL),
+            ("radius", ui::RADIUS as f32), ("target", ui::PRIMARY_HEIGHT), ("page", ui::PAGE),
+            ("heading", ui::PANEL), ("section", ui::SECTION), ("body", ui::BODY), ("secondary", ui::SECONDARY),
+        ] {
+            assert!(css.contains(&format!("--{key}: {size}px;")), "{key}");
+        }
     }
 
     #[test]

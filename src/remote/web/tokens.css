@@ -1,0 +1,108 @@
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/v1-IBMPlexSans-Regular.ttf") format("truetype");
+}
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-weight: 500;
+  font-display: swap;
+  src: url("/v1-IBMPlexSans-Medium.ttf") format("truetype");
+}
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-weight: 600;
+  font-display: swap;
+  src: url("/v1-IBMPlexSans-SemiBold.ttf") format("truetype");
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/v1-IBMPlexMono-Regular.ttf") format("truetype");
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-weight: 500;
+  font-display: swap;
+  src: url("/v1-IBMPlexMono-Medium.ttf") format("truetype");
+}
+
+:root {
+  color-scheme: dark;
+  --canvas: #131417;
+  --panel: #1B1C20;
+  --border: #2A2B30;
+  --row-selected: #24252B;
+  --control-border: #3A3B43;
+  --divider: #34353C;
+  --text: #ECECEF;
+  --text-muted: #A3A4AD;
+  --text-strong: #FFFFFF;
+  --primary: #7566E0;
+  --bar-active: #6A5BD6;
+  --bar-other: #4A4B57;
+  --accent: #8B7BF0;
+  --active-dot: #A99DFF;
+  --warning: #F0906F;
+  --hatch: #F0764F;
+  --success: #76D8B8;
+  --danger: #FF9AA4;
+}
+
+:root[data-theme=light] {
+  color-scheme: light;
+  --canvas: #FAFAFB;
+  --panel: #F0F0F4;
+  --border: #DDDDE5;
+  --row-selected: #E8E5FA;
+  --control-border: #C6C6D0;
+  --divider: #DDDDE5;
+  --text: #1A1B20;
+  --text-muted: #5D5E69;
+  --text-strong: #1A1B20;
+  --primary: #7566E0;
+  --bar-active: #6A5BD6;
+  --bar-other: #A6A7B4;
+  --accent: #5945CD;
+  --active-dot: #5945CD;
+  --warning: #A83A14;
+  --hatch: #D9531E;
+  --success: #066A4A;
+  --danger: #A61A30;
+}
+
+:root {
+  --primary-fill: #7464DF;
+  --on-primary: #FFFFFF;
+  --scrim: rgb(0 0 0 / 55%);
+  --font-sans: "IBM Plex Sans", sans-serif;
+  --font-mono: "IBM Plex Mono", monospace;
+  --xs: 4px;
+  --sm: 8px;
+  --md: 12px;
+  --lg: 16px;
+  --xl: 24px;
+  --radius: 8px;
+  --round: 50%;
+  --knob: 18px;
+  --lane-label: 90px;
+  --target: 44px;
+  --stat-number: 34px;
+  --icon-chevron: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M9 6l6 6-6 6' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --icon-refresh: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M20 5v6h-6M20 11a8 8 0 1 0-1 5' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --icon-close: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M6 6l12 12M18 6L6 18' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --icon-back: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M20 12H4m7-7-7 7 7 7' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --icon-plus: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 4v16M4 12h16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --icon-copy: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M9 9h12v12H9zM15 5V3H3v12h2' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --icon-more: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M5 11v2m7-2v2m7-2v2' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  --page: 22px;
+  --heading: 18px;
+  --section: 16px;
+  --body: 14px;
+  --secondary: 13px;
+  --caption: 12px;
+  --hairline: 1px;
+  --tiny: 2px;
+}
