@@ -188,11 +188,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                     Some(id) => seen_msg_ids.insert(id.clone()),
                     None => true,
                 };
-                if count_usage {
-                    if let Some(usage) = parse_claude_usage(&msg["usage"]) {
+                if count_usage
+                    && let Some(usage) = parse_claude_usage(&msg["usage"]) {
                         summed_tokens.add_assign(usage);
                     }
-                }
 
                 if let Some(arr) = msg["content"].as_array() {
                     for block in arr {
@@ -285,11 +284,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                 }
             }
             "last-prompt" => {
-                if main && parsed.title.is_none() {
-                    if let Some(prompt) = json_str(&v["lastPrompt"]) {
+                if main && parsed.title.is_none()
+                    && let Some(prompt) = json_str(&v["lastPrompt"]) {
                         parsed.title = super::presentation::title(&prompt);
                     }
-                }
             }
             _ => {}
         }
@@ -419,13 +417,12 @@ fn read_registry(
         if file.read_to_end(&mut bytes).is_err() {
             continue;
         }
-        if let Some(reg) = parse_session_registry_bytes(&bytes) {
-            if map.get(&reg.session_id).is_none_or(|old| {
+        if let Some(reg) = parse_session_registry_bytes(&bytes)
+            && map.get(&reg.session_id).is_none_or(|old| {
                 pid_liveness(old, processes) != Liveness::Alive && pid_liveness(&reg, processes) != Liveness::Dead
             }) {
                 map.insert(reg.session_id.clone(), reg);
             }
-        }
     }
     Some(map)
 }

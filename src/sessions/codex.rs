@@ -435,13 +435,11 @@ pub(crate) fn collect_rollout_files(dir: &Path, depth: usize, out: &mut Vec<Path
         };
         if ft.is_dir() {
             collect_rollout_files(&path, depth - 1, out);
-        } else if ft.is_file() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+        } else if ft.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with("rollout-") && name.ends_with(".jsonl") {
                     out.push(path);
                 }
-            }
-        }
     }
 }
 

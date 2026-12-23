@@ -114,13 +114,12 @@ pub fn classify(text: &str) -> Option<Presentation<'_>> {
                 }
             }
         }
-        if let Some((_, message)) = text.split_once("</environment_context>") {
-            if !message.trim().is_empty() {
+        if let Some((_, message)) = text.split_once("</environment_context>")
+            && !message.trim().is_empty() {
                 return Some(Prompt {
                     message: message.trim(),
                 });
             }
-        }
         return Some(Context);
     }
     for (start, end) in [

@@ -670,7 +670,7 @@ impl App {
             let search = if narrow {
                 ui_theme::icon_button(ui, Icon::Search, t("seven.search"))
             } else {
-                ui_theme::button(ui, &format!("{}  Ctrl+K", t("seven.search")))
+                ui_theme::button(ui, format!("{}  Ctrl+K", t("seven.search")))
             };
             if search.clicked() {
                 self.desk.palette = true;

@@ -167,6 +167,8 @@ impl Row {
         }
     }
 }
+// Short-lived values; boxing the large variant buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum Line {
     Tool(ProviderId),
     Account(Row),

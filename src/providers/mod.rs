@@ -112,7 +112,7 @@ pub(crate) fn jwt(token: &str) -> Option<Value> {
 pub(crate) fn decode_base64(input: &str, url: bool) -> Result<Vec<u8>> {
     let data = input.trim_end_matches('=');
     let padding = input.len() - data.len();
-    ensure!(padding <= 2 && (padding == 0 || input.len() % 4 == 0) && data.len() % 4 != 1,
+    ensure!(padding <= 2 && (padding == 0 || input.len().is_multiple_of(4)) && data.len() % 4 != 1,
         crate::i18n::t("providers.mod.base64"));
     let mut output = Vec::with_capacity(data.len() / 4 * 3 + 2);
     let mut carry = 0u16;

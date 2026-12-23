@@ -86,7 +86,7 @@ impl StartupRegistry for WindowsRunRegistry {
         }
         let u16_count = (bytes_len as usize) / 2;
         let mut u16s = Vec::with_capacity(u16_count);
-        for chunk in buf[..u16_count * 2].chunks_exact(2) {
+        for chunk in buf[..u16_count * 2].as_chunks::<2>().0 {
             u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         while u16s.last() == Some(&0) {

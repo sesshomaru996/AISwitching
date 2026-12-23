@@ -815,11 +815,10 @@ pub fn filter_and_sort_profiles<'a>(
     let mut list: Vec<&'a Profile> = profiles
         .iter()
         .filter(|p| {
-            if let Some(tag) = filter.color_tag {
-                if p.color_tag != tag {
+            if let Some(tag) = filter.color_tag
+                && p.color_tag != tag {
                     return false;
                 }
-            }
             if q.is_empty() {
                 return true;
             }
@@ -844,7 +843,7 @@ pub fn filter_and_sort_profiles<'a>(
     match filter.sort {
         ProfileSort::Default => {}
         ProfileSort::LastUsedDesc => {
-            list.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+            list.sort_by_key(|p| std::cmp::Reverse(p.last_used));
         }
         ProfileSort::QuotaRemainingDesc => {
             list.sort_by(|a, b| {
@@ -877,7 +876,7 @@ pub fn filter_and_sort_profiles<'a>(
             });
         }
         ProfileSort::NameAsc => {
-            list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            list.sort_by_key(|a| a.name.to_lowercase());
         }
     }
 

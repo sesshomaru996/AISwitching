@@ -45,11 +45,11 @@ impl Dashboard {
                 self.page = 7;
             }
             if !self.privacy && self.page != 7 {
-                if ui_theme::button(ui, &tr!("stats.export", ext = "CSV")).clicked() {
+                if ui_theme::button(ui, tr!("stats.export", ext = "CSV")).clicked() {
                     self.export = Some("CSV");
                 }
                 ui.menu_button("▾", |ui| {
-                    if ui_theme::button(ui, &tr!("stats.export", ext = "JSON")).clicked() {
+                    if ui_theme::button(ui, tr!("stats.export", ext = "JSON")).clicked() {
                         self.export = Some("JSON");
                         ui.close_menu();
                     }
@@ -323,8 +323,8 @@ impl Dashboard {
                             *action = Some(Action::Filter(dim, (*name).clone()));
                         }
                         sessions_link(ui, s, action);
-                        if dim == 1 {
-                            if let Some(&id) = self.data.ids.get(*name) {
+                        if dim == 1
+                            && let Some(&id) = self.data.ids.get(*name) {
                                 ui.small(translate("stats.estimated"));
                                 ui.label(crate::ui_theme::mono(r.last[*name].format("%d/%m %H:%M").to_string()).small());
                                 let c = core.lock().unwrap();
@@ -344,7 +344,6 @@ impl Dashboard {
                                     }
                                 }
                             }
-                        }
                     });
                     let share = match (s.value(m), r.total.value(m)) {
                         (Some(n), Some(t)) if t > 0. => format!("  ·  {:.1}%", n / t * 100.),
@@ -890,21 +889,18 @@ fn insights(ui: &mut Ui, r: &Report, privacy: bool, action: &mut Option<Action>)
         ui.small(translate("stats.no_tokens"));
         return;
     }
-    if !r.prior.sessions.is_empty() && total > r.prior.n.tokens() {
-        if let Some((name, change)) = r.details[3]
+    if !r.prior.sessions.is_empty() && total > r.prior.n.tokens()
+        && let Some((name, change)) = r.details[3]
             .iter()
             .map(|(k, v)| (k, v.n.tokens().saturating_sub(*r.previous_projects.get(k).unwrap_or(&0))))
             .max_by_key(|(_, change)| *change)
             .filter(|(_, change)| *change > 0)
-        {
-            if ui
+            && ui
                 .link(tr!("stats.growth", name = display(name, privacy), tokens = integer(change)))
                 .clicked()
             {
                 *action = Some(Action::Filter(3, name.clone()));
             }
-        }
-    }
     if let Some(sum) = r.sessions.values().max_by_key(|s| s.n.tokens()) {
         ui.horizontal_wrapped(|ui| {
             ui.label(crate::ui_theme::mono(tr!(

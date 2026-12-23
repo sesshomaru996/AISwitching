@@ -135,16 +135,14 @@ pub fn parse_usage(raw: &str, now: DateTime<Utc>) -> QuotaState {
         .unwrap_or(false);
 
     let mut windows = Vec::new();
-    if let Some(primary) = rate_limit.get("primary_window").and_then(Value::as_object) {
-        if let Some(w) = parse_window(primary, crate::i18n::t("quota.claude.five_hours"), now) {
+    if let Some(primary) = rate_limit.get("primary_window").and_then(Value::as_object)
+        && let Some(w) = parse_window(primary, crate::i18n::t("quota.claude.five_hours"), now) {
             windows.push(w);
         }
-    }
-    if let Some(secondary) = rate_limit.get("secondary_window").and_then(Value::as_object) {
-        if let Some(w) = parse_window(secondary, crate::i18n::t("quota.codex.week"), now) {
+    if let Some(secondary) = rate_limit.get("secondary_window").and_then(Value::as_object)
+        && let Some(w) = parse_window(secondary, crate::i18n::t("quota.codex.week"), now) {
             windows.push(w);
         }
-    }
 
     if windows.is_empty() {
         return QuotaState::Error(crate::i18n::t("quota.codex.read").into());

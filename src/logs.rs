@@ -158,15 +158,12 @@ fn mask_jwts(input: &str) -> String {
     while i < bytes.len() {
         if input[i..].starts_with("eyJ")
             && (i == 0 || !is_b64url_char(bytes[i - 1]))
-        {
-            if let Some((end, ok)) = parse_jwt_span(&input[i..]) {
-                if ok {
+            && let Some((end, ok)) = parse_jwt_span(&input[i..])
+                && ok {
                     out.push_str("[JWT_MASKED]");
                     i += end;
                     continue;
                 }
-            }
-        }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();

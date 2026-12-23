@@ -86,8 +86,8 @@ fn run(core: &Mutex<AppCore>, pid: ProviderId, id: Uuid, project: &Path) -> Resu
         &serde_json::to_vec(&serde_json::json!({"profile_id":id,"provider":pid}))?,
     )?;
     let status = cmd.status()?;
-    if let Ok(updated) = provider.capture() {
-        if updated != initial
+    if let Ok(updated) = provider.capture()
+        && updated != initial
             && discovery::stable_identity(provider.as_ref(), &updated)
             && discovery::stable_identity(provider.as_ref(), &initial)
             && provider.identity(&initial).key == provider.identity(&updated).key
@@ -100,7 +100,6 @@ fn run(core: &Mutex<AppCore>, pid: ProviderId, id: Uuid, project: &Path) -> Resu
                 vault.save_with_active(provider.as_ref(), Some(id), &name, updated, false)?;
             }
         }
-    }
     ensure!(status.success(), t("desk.launch_error"));
     Ok(())
 }

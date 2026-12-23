@@ -137,11 +137,10 @@ impl Registry {
 
     pub(super) fn begin(&self, run: &Run, text: &str) {
         let mut j = self.journal.lock().unwrap();
-        if j.turns.len() >= MAX_TURNS {
-            if let Some(i) = j.turns.iter().position(|t| !t.active()) {
+        if j.turns.len() >= MAX_TURNS
+            && let Some(i) = j.turns.iter().position(|t| !t.active()) {
                 j.turns.remove(i);
             }
-        }
         j.turns.push(Turn {
             id: run.id,
             tool: run.tool,

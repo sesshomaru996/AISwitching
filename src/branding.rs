@@ -17,7 +17,7 @@ pub fn init_taskbar() {
 // LoadIconW returns a shared handle to RT_GROUP_ICON #1 in this executable.
 pub fn set_large_icon(hwnd: isize) {
     unsafe {
-        let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16);
+        let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), std::ptr::dangling::<u16>());
         if !icon.is_null() {
             SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, icon as isize);
         }
@@ -44,9 +44,9 @@ pub fn tray_png(px: i32, warning: bool) -> &'static [u8] {
     }
     match px {
         ..=16 => png!(16),
-        ..=24 => png!(24),
-        ..=32 => png!(32),
-        ..=48 => png!(48),
+        17..=24 => png!(24),
+        25..=32 => png!(32),
+        33..=48 => png!(48),
         _ => png!(64),
     }
 }
@@ -60,7 +60,7 @@ mod tests {
         let ico = include_bytes!("../assets/icon/aiswitching.ico");
         assert_eq!(&ico[..6], &[0, 0, 1, 0, 7, 0]);
         let mut sizes = Vec::new();
-        for entry in ico[6..6 + 7 * 16].chunks_exact(16) {
+        for entry in ico[6..6 + 7 * 16].as_chunks::<16>().0 {
             assert_eq!(entry[0], entry[1]);
             let size = if entry[0] == 0 { 256 } else { entry[0] as u32 };
             let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;

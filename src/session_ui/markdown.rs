@@ -115,11 +115,10 @@ pub(super) fn show(ui: &mut Ui, markdown: &str) {
             }
             Event::Start(Tag::Link { dest_url, .. }) => text.link = Some(dest_url.into_string()),
             Event::End(TagEnd::Link) => {
-                if let Some(url) = text.link.take() {
-                    if !text.job.text.ends_with(&url) && !url.starts_with("data:") {
+                if let Some(url) = text.link.take()
+                    && !text.job.text.ends_with(&url) && !url.starts_with("data:") {
                         text.push(ui, &format!(" ({url})"));
                     }
-                }
             }
             Event::Start(Tag::List(first)) => {
                 text.flush(ui);

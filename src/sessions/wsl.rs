@@ -10,7 +10,7 @@ const INTERVAL: Duration = Duration::from_secs(30);
 
 fn parse_list(bytes: &[u8]) -> Vec<String> {
     let units: Vec<_> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .filter(|&c| c != 0 && c != 0xfeff)
         .collect();
@@ -81,12 +81,11 @@ impl Worker {
             return;
         }
         for distro in self.distros.values_mut() {
-            if distro.pending.as_ref().is_some_and(JoinHandle::is_finished) {
-                if let Ok((cache, rows)) = distro.pending.take().unwrap().join() {
+            if distro.pending.as_ref().is_some_and(JoinHandle::is_finished)
+                && let Ok((cache, rows)) = distro.pending.take().unwrap().join() {
                     distro.cache = cache;
                     distro.rows = rows;
                 }
-            }
         }
         if self
             .last

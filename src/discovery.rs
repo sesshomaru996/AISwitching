@@ -301,15 +301,14 @@ pub(super) fn poll(core: &Arc<Mutex<AppCore>>, tray: &Mutex<Option<TrayHandle>>,
         }
         for pid in ALL_PROVIDERS {
             // A stable login needs no vault scan until the CLI or profile list changes.
-            if c.discovery.stable.contains(&pid) && c.displayed_active_id(pid).is_some() {
-                if let Ok(Some(live)) = c.provider(pid).capture_optional() {
+            if c.discovery.stable.contains(&pid) && c.displayed_active_id(pid).is_some()
+                && let Ok(Some(live)) = c.provider(pid).capture_optional() {
                     let sig =
                         providers::fingerprint("local", &serde_json::to_string(&live).unwrap_or_default());
                     if c.discovery.fingerprints.get(&pid) == Some(&sig) {
                         continue;
                     }
                 }
-            }
             c.refresh_provider_status(pid);
             if c.reconcile(pid).is_err() {
                 c.discovery.stable.remove(&pid);

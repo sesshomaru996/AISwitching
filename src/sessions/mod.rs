@@ -654,12 +654,11 @@ impl SummaryCache {
         }
         let meta = path.metadata()?;
         let modified = meta.modified().ok();
-        if let Some(entry) = self.entries.get_mut(path) {
-            if modified.is_some() && entry.modified == modified && entry.bytes == meta.len() {
+        if let Some(entry) = self.entries.get_mut(path)
+            && modified.is_some() && entry.modified == modified && entry.bytes == meta.len() {
                 entry.seen = true;
                 return Ok((entry.parsed.clone(), entry.bytes));
             }
-        }
         let (mut head, tail, bytes) = read_head_and_tail(path)?;
         let sampled = bytes > head.len() as u64;
         if sampled {
@@ -818,11 +817,10 @@ pub fn filter_sessions<'a>(
     sessions
         .iter()
         .filter(|s| {
-            if let Some(t) = tool {
-                if s.tool != t {
+            if let Some(t) = tool
+                && s.tool != t {
                     return false;
                 }
-            }
             if !statuses.is_empty() && !statuses.contains(&s.filter_status()) {
                 return false;
             }

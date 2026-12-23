@@ -205,7 +205,8 @@ impl Fonts {
             bytes
                 .iter()
                 .map(|b| unsafe {
-                    AddFontMemResourceEx(b.as_ptr().cast(), b.len() as u32, ptr::null(), &mut 0)
+                    let mut count = 0; // Windows writes the number of fonts here.
+                    AddFontMemResourceEx(b.as_ptr().cast(), b.len() as u32, ptr::null(), &raw mut count)
                 })
                 .collect(),
         )

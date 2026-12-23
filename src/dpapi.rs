@@ -1,14 +1,3 @@
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn encrypts_and_round_trips_fixture() {
-        let sample = b"synthetic snapshot";
-        let sealed = super::seal(sample).unwrap();
-        assert_ne!(sealed, sample);
-        assert_eq!(super::open(&sealed).unwrap(), sample);
-        assert!(super::open(sample).is_err());
-    }
-}
 
 use anyhow::{Result, anyhow};
 use std::{io, ptr, slice};
@@ -50,3 +39,14 @@ fn transform(bytes: &[u8], protect: bool) -> Result<Vec<u8>> {
     Ok(result)
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn encrypts_and_round_trips_fixture() {
+        let sample = b"synthetic snapshot";
+        let sealed = super::seal(sample).unwrap();
+        assert_ne!(sealed, sample);
+        assert_eq!(super::open(&sealed).unwrap(), sample);
+        assert!(super::open(sample).is_err());
+    }
+}

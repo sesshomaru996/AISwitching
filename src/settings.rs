@@ -7,16 +7,13 @@ pub const ALLOWED_INTERVALS: [u32; 4] = [5, 15, 30, 60];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum QuotaCheckScope {
+    #[default]
     ActiveOnly,
     AllOAuth,
 }
 
-impl Default for QuotaCheckScope {
-    fn default() -> Self {
-        Self::ActiveOnly
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

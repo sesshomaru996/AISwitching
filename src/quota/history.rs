@@ -144,8 +144,8 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
         } else {
             ui.label(crate::ui_theme::semibold(label));
         }
-        if let (Some(&(first, _)), Some(&(last, _))) = (points.first(), points.last()) {
-            if first < last {
+        if let (Some(&(first, _)), Some(&(last, _))) = (points.first(), points.last())
+            && first < last {
                 let start = first.with_timezone(&Local);
                 let end = last.with_timezone(&Local);
                 let span = if start.date_naive() == end.date_naive() {
@@ -182,8 +182,8 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
                     .collect();
                 painter
                     .add(egui::Shape::line(line, egui::Stroke::new(2.0_f32, ui.visuals().hyperlink_color)));
-                if let Some(pos) = response.hover_pos() {
-                    if let Some((at, value)) = points
+                if let Some(pos) = response.hover_pos()
+                    && let Some((at, value)) = points
                         .iter()
                         .min_by(|a, b| (x(a.0) - pos.x).abs().total_cmp(&(x(b.0) - pos.x).abs()))
                     {
@@ -192,16 +192,13 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
                             at.with_timezone(&Local).format("%d/%m %H:%M")
                         )));
                     }
-                }
             }
-        }
         if !entry.report.state.counts(window) { continue; }
-        if entry.error.is_none() && !cache::stale(&entry.report, now) {
-            if let Some(estimate) = entry.history.estimate(window, now) {
+        if entry.error.is_none() && !cache::stale(&entry.report, now)
+            && let Some(estimate) = entry.history.estimate(window, now) {
                 ui.label(estimate);
                 continue;
             }
-        }
         ui.label(t("quota.forecast.insufficient"));
     }
 }

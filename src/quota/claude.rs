@@ -102,8 +102,8 @@ pub fn parse_usage(raw: &str) -> QuotaState {
 
     let mut windows = Vec::new();
     for (key, label) in known_windows() {
-        if let Some(entry) = obj.get(key).and_then(Value::as_object) {
-            if let Some(utilization) = entry.get("utilization").and_then(Value::as_f64) {
+        if let Some(entry) = obj.get(key).and_then(Value::as_object)
+            && let Some(utilization) = entry.get("utilization").and_then(Value::as_f64) {
                 let remaining_percent = (100.0 - utilization).clamp(0.0, 100.0) as f32;
                 let reset_at = entry
                     .get("resets_at")
@@ -124,7 +124,6 @@ pub fn parse_usage(raw: &str) -> QuotaState {
                     disabled: false,
                 });
             }
-        }
     }
 
     if windows.is_empty() {

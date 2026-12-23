@@ -834,14 +834,11 @@ impl Scan {
             }
         }
         let mut done = vec![];
-        loop {
-            // A switched copy no longer matches, so this ends.
-            let Some(skill) = self.rows.get(&set.name).and_then(|row| {
-                row.iter()
-                    .find(|s| set.covers(s) && s.switchable() && s.on != Some(set.on))
-            }) else {
-                break;
-            };
+        // A switched copy no longer matches, so this ends.
+        while let Some(skill) = self.rows.get(&set.name).and_then(|row| {
+            row.iter()
+                .find(|s| set.covers(s) && s.switchable() && s.on != Some(set.on))
+        }) {
             let id = skill.id;
             let step = toggle(p, self, skill).and_then(|r| {
                 match &r {
@@ -1013,6 +1010,8 @@ fn swap(p: &AppPaths, dest: &Path, next: Option<&Path>, exists: bool) -> Result<
     }
     Ok(backup)
 }
+// Short-lived values; boxing the large variant buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum Revert {
     Many(Vec<Revert>),
     Native(Vec<Edit>),
@@ -1143,9 +1142,8 @@ impl PageResult {
             }
             Action::Set(set) => {
                 let mut next = data.clone();
-                next.set(p, &set).map(|undo| {
+                next.set(p, &set).inspect(|_undo| {
                     out.data = Some(Arc::new(next));
-                    undo
                 })
             }
             Action::Apply(plan) => plan.apply(p).map(Some),
@@ -1415,9 +1413,7 @@ impl Page {
             .filter_map(|a| match a {
                 Action::Set(set) => Some(set),
                 _ => None,
-            })
-            .filter(mine)
-            .last();
+            }).rfind(mine);
         let since = (running.is_some() || queued.is_some())
             .then(|| self.job.as_ref().map(|j| j.since))
             .flatten();

@@ -399,11 +399,10 @@ impl Invocation {
                         }
                     }
                     "item/completed" if matches!(p["item"]["type"].as_str(), Some("agentMessage" | "plan")) => {
-                        if !self.partial {
-                            if let Some(s) = p["item"]["text"].as_str() {
+                        if !self.partial
+                            && let Some(s) = p["item"]["text"].as_str() {
                                 e.append(s)
                             }
-                        }
                         self.partial = false;
                         e.append("\n");
                     }
@@ -542,11 +541,10 @@ impl Invocation {
             Some("assistant") if msg["parent_tool_use_id"].is_null() => {
                 if !self.partial {
                     for block in msg["message"]["content"].as_array().into_iter().flatten() {
-                        if block["type"] == "text" {
-                            if let Some(text) = block["text"].as_str() {
+                        if block["type"] == "text"
+                            && let Some(text) = block["text"].as_str() {
                                 e.append(text)
                             }
-                        }
                     }
                 }
                 self.partial = false;
@@ -575,11 +573,10 @@ impl Invocation {
                             .unwrap_or("Claude failed"),
                     ));
                 }
-                if e.buffer.is_empty() {
-                    if let Some(s) = msg["result"].as_str() {
+                if e.buffer.is_empty()
+                    && let Some(s) = msg["result"].as_str() {
                         e.append(s)
                     }
-                }
                 return Ok(true);
             }
             _ => {}

@@ -21,14 +21,14 @@ impl Inventory {
         };
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
         if path.extension().is_some_and(|e| e == "toml") {
-            let doc = std::str::from_utf8(&bytes)?.parse::<toml_edit::DocumentMut>()?;
+            let doc = std::str::from_utf8(bytes)?.parse::<toml_edit::DocumentMut>()?;
             if let Some(servers) = doc.get("mcp_servers").and_then(|s| s.as_table_like()) {
                 for (name, _) in servers.iter() {
                     self.add("MCP", name, path);
                 }
             }
         } else {
-            let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let data: serde_json::Value = serde_json::from_slice(bytes)?;
             if let Some(servers) = data["mcpServers"].as_object() {
                 for name in servers.keys() {
                     self.add("MCP", name, path);

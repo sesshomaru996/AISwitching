@@ -125,6 +125,8 @@ fn same_origin(request: &Request) -> bool {
         .is_some_and(|authority| authority.eq_ignore_ascii_case(&host))
 }
 
+// One request and the shared server state it may touch.
+#[allow(clippy::too_many_arguments)]
 fn handle(mut request: Request, token: &str, control: &SessionControl, failures: &Mutex<auth::Failures>, stop: Arc<AtomicBool>, terminal_link: &Mutex<Option<TerminalLink>>, pairing: &Mutex<Option<auth::Pairing>>, devices: &Mutex<Devices>) {
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
@@ -824,6 +826,27 @@ fn throttle_failure(request: &Request, failures: &Mutex<super::auth::Failures>) 
     }
 }
 
+
+
+
+#[cfg(test)]
+impl RemoteServer {
+    pub fn is_fixture(&self) -> bool {
+        self.threads.is_empty()
+    }
+    pub fn fixture(devices: Devices) -> Self {
+        Self {
+            stop: Default::default(),
+            threads: vec![],
+            address: "192.0.2.10:8080".parse().unwrap(),
+            pairing: Default::default(),
+            pair_role: Role::Viewer,
+            devices: Arc::new(Mutex::new(devices)),
+            terminal_link: Default::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1225,26 +1248,5 @@ pub(super) mod tests {
         assert!(css.contains("#live-terminal-links a"));
         assert!(css.contains("#pending-links a"));
         assert!(css.contains("text-decoration: none;"));
-    }
-}
-
-
-
-
-#[cfg(test)]
-impl RemoteServer {
-    pub fn is_fixture(&self) -> bool {
-        self.threads.is_empty()
-    }
-    pub fn fixture(devices: Devices) -> Self {
-        Self {
-            stop: Default::default(),
-            threads: vec![],
-            address: "192.0.2.10:8080".parse().unwrap(),
-            pairing: Default::default(),
-            pair_role: Role::Viewer,
-            devices: Arc::new(Mutex::new(devices)),
-            terminal_link: Default::default(),
-        }
     }
 }

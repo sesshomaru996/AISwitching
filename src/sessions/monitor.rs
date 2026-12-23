@@ -183,13 +183,15 @@ pub enum SessionAlert<'a> {
     },
 }
 
+type Seen = (SessionStatus, Activity, Option<DateTime<Utc>>);
+
 #[derive(Default)]
 pub struct SessionMonitor {
     pub cache: SummaryCache,
     pub(crate) wsl: wsl::Worker,
     pub processes: Option<process::ProcessSnapshot>,
     initialized: bool,
-    previous: HashMap<(ProviderId, String), (SessionStatus, Activity, Option<DateTime<Utc>>)>,
+    previous: HashMap<(ProviderId, String), Seen>,
 }
 
 impl SessionMonitor {

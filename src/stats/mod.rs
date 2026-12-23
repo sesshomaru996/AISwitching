@@ -117,12 +117,11 @@ struct Bucket {
 impl Bucket {
     fn push(&mut self, t: i64, n: Counts) {
         self.total.add(n);
-        if let Some((last, previous)) = self.points.last_mut() {
-            if *last == t {
+        if let Some((last, previous)) = self.points.last_mut()
+            && *last == t {
                 previous.add(n);
                 return;
             }
-        }
         if n != Counts::default() || self.points.is_empty() {
             self.points.push((t, n));
         }
@@ -209,14 +208,13 @@ impl Entry {
         let kind = v["type"].as_str().unwrap_or("");
         let sub = p["type"].as_str().unwrap_or("");
         let id = p["turn_id"].as_str().unwrap_or("");
-        if kind == "turn_context" || sub == "task_started" {
-            if !id.is_empty() && id != self.turn {
+        if (kind == "turn_context" || sub == "task_started")
+            && !id.is_empty() && id != self.turn {
                 if !self.turn.is_empty() || self.pending.is_some() {
                     self.finish();
                 }
                 self.turn = id.into();
             }
-        }
         if matches!(kind,"turn_context"|"session_meta"|"token_usage_record") {
             if let Some(s) = p["cwd"].as_str() { self.project = s.into(); }
             if let Some(s) = p["model"].as_str() {
@@ -224,9 +222,8 @@ impl Entry {
                     for b in &mut self.buckets { b.model = s.into(); }
                 }
                 self.model = s.into();
-                if kind == "token_usage_record" {
-                    if let Some(b) = &mut self.pending { b.model = s.into(); }
-                }
+                if kind == "token_usage_record"
+                    && let Some(b) = &mut self.pending { b.model = s.into(); }
             }
         }
         match (kind, sub) {

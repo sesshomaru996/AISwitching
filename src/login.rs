@@ -70,11 +70,10 @@ fn find_in_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> {
 
 pub fn find_codex_cli(env: &CliSearchEnv) -> Option<PathBuf> {
     for dir in &env.path_dirs {
-        if dir.is_absolute() {
-            if let Some(found) = find_in_dir(dir, &["codex.exe", "codex.cmd", "codex.bat"]) {
+        if dir.is_absolute()
+            && let Some(found) = find_in_dir(dir, &["codex.exe", "codex.cmd", "codex.bat"]) {
                 return Some(found);
             }
-        }
     }
     if let Some(local) = &env.local_appdata {
         let bin_root = local.join("OpenAI").join("Codex").join("bin");
@@ -105,11 +104,10 @@ pub fn find_codex_cli(env: &CliSearchEnv) -> Option<PathBuf> {
 
 pub fn find_claude_cli(env: &CliSearchEnv) -> Option<PathBuf> {
     for dir in &env.path_dirs {
-        if dir.is_absolute() {
-            if let Some(found) = find_in_dir(dir, &["claude.exe", "claude.cmd", "claude.bat"]) {
+        if dir.is_absolute()
+            && let Some(found) = find_in_dir(dir, &["claude.exe", "claude.cmd", "claude.bat"]) {
                 return Some(found);
             }
-        }
     }
     if let Some(profile) = &env.userprofile {
         let local_bin = profile.join(".local").join("bin");
@@ -220,7 +218,7 @@ pub fn strip_ansi(input: &str) -> String {
         if ch == '\x1b' {
             if chars.peek() == Some(&'[') {
                 chars.next();
-                while let Some(c) = chars.next() {
+                for c in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
                         break;
                     }
@@ -538,8 +536,8 @@ fn run_login_worker(
                 match spawn_spec(&spec) {
                     Ok(next_child) => {
                         child = next_child;
-                        if let Ok(mut guard) = state.lock() {
-                            if let LoginState::Running {
+                        if let Ok(mut guard) = state.lock()
+                            && let LoginState::Running {
                                 phase,
                                 interactive_fallback,
                                 ..
@@ -548,7 +546,6 @@ fn run_login_worker(
                                 *phase = crate::i18n::t("login.fallback").into();
                                 *interactive_fallback = true;
                             }
-                        }
                         ctx.request_repaint();
                         thread::sleep(Duration::from_millis(250));
                         continue;
@@ -625,8 +622,8 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
             let clean = strip_ansi(&line);
             let masked = logs::mask_secrets(&clean);
             let extracted = extract_device_auth_info(&clean);
-            if let Ok(mut guard) = state.lock() {
-                if let LoginState::Running {
+            if let Ok(mut guard) = state.lock()
+                && let LoginState::Running {
                     output_lines,
                     device_auth,
                     ..
@@ -645,7 +642,6 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
                         device_auth.code = extracted.code;
                     }
                 }
-            }
             ctx.request_repaint();
         }
     });
@@ -662,6 +658,25 @@ fn kill_child_tree(child: &mut Child) {
         .status();
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+impl LoginSession {
+    pub fn fixture() -> Self {
+        Self {
+            cancel: Default::default(),
+            state: Arc::new(Mutex::new(LoginState::Running {
+                phase: crate::i18n::t("ui.pending").into(),
+                output_lines: vec![],
+                device_auth: DeviceAuthInfo {
+                    url: Some("https://example.test/device".into()),
+                    code: Some("ABCD-1234".into()),
+                },
+                started_at: Instant::now(),
+                interactive_fallback: false,
+            })),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -830,24 +845,5 @@ mod tests {
                 ..
             }
         ));
-    }
-}
-
-#[cfg(test)]
-impl LoginSession {
-    pub fn fixture() -> Self {
-        Self {
-            cancel: Default::default(),
-            state: Arc::new(Mutex::new(LoginState::Running {
-                phase: crate::i18n::t("ui.pending").into(),
-                output_lines: vec![],
-                device_auth: DeviceAuthInfo {
-                    url: Some("https://example.test/device".into()),
-                    code: Some("ABCD-1234".into()),
-                },
-                started_at: Instant::now(),
-                interactive_fallback: false,
-            })),
-        }
     }
 }

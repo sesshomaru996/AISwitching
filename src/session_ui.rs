@@ -990,14 +990,12 @@ impl App {
                         if ui
                             .add_enabled(local, crate::ui_theme::button_widget(t("ui.open_folder")))
                             .clicked()
-                        {
-                            if let Err(err) = open_project(dir) {
+                            && let Err(err) = open_project(dir) {
                                 self.core.lock().unwrap().set_notice(
                                     NoticeKind::Error,
                                     tr!("ui.open_failed", err = err),
                                 );
                             }
-                        }
                         if local
                             && resumable.is_some()
                             && crate::ui_theme::button(ui, t("sx.resume")).clicked()
@@ -1613,11 +1611,9 @@ impl App {
                 for session in all {
                     if session.origin.is_none()
                         && let Some(dir) = &session.project_dir
-                    {
-                        if !dirs.contains(dir) {
+                        && !dirs.contains(dir) {
                             dirs.push(dir.clone());
                         }
-                    }
                 }
                 crate::ui_theme::combo("desktop.new.dir")
                     .width(ui.available_width())

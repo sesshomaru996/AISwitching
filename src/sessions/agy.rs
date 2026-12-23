@@ -28,11 +28,10 @@ pub fn decode_workspace_uri(uri: &str) -> Option<String> {
     let decoded = percent_decode(rest);
     let normalized = decoded.replace('/', "\\");
     let mut chars = normalized.chars();
-    if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
-        if drive.is_ascii_alphabetic() {
+    if let (Some(drive), Some(':')) = (chars.next(), chars.next())
+        && drive.is_ascii_alphabetic() {
             return Some(format!("{}:{}", drive.to_ascii_uppercase(), &normalized[2..]));
         }
-    }
     Some(normalized)
 }
 
@@ -41,13 +40,12 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((h << 4) | l);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -264,8 +262,8 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                 });
             }
             _ => {
-                if source == "USER_EXPLICIT" {
-                    if let Some(content) = json_str(&v["content"]) {
+                if source == "USER_EXPLICIT"
+                    && let Some(content) = json_str(&v["content"]) {
                         if parsed.title.is_none() {
                             parsed.title = Some(truncate_text(&content, 90));
                         }
@@ -277,7 +275,6 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
                             meta: Default::default(),
                         });
                     }
-                }
             }
         }
     }
@@ -389,13 +386,11 @@ pub fn scan_sessions(
         if let Ok(entries) = fs::read_dir(&conv_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("db") {
-                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                        if !seen_ids.contains(id) {
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("db")
+                    && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                        && !seen_ids.contains(id) {
                             partial_ids.push((id.to_owned(), Some(path)));
                         }
-                    }
-                }
             }
         }
         for id in history.keys() {

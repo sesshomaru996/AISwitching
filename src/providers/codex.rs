@@ -68,12 +68,11 @@ impl Provider for Codex {
             for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] {
                 if let Some(item) = doc.get(key) { selected[key] = item.clone(); }
             }
-            if let Some(id) = doc.get("model_provider").and_then(|v| v.as_str()) {
-                if let Some(item) = doc.get("model_providers").and_then(|v| v.get(id)) {
+            if let Some(id) = doc.get("model_provider").and_then(|v| v.as_str())
+                && let Some(item) = doc.get("model_providers").and_then(|v| v.get(id)) {
                     selected["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new());
                     selected["model_providers"].as_table_mut().unwrap().insert(id, item.clone());
                 }
-            }
             let auth = if token(&auth_value["OPENAI_API_KEY"]).is_some() {
                 if auth_value.get("tokens").is_some() || auth_value["auth_mode"] == "chatgpt" {
                     let mut value = auth_value.clone();
@@ -105,21 +104,19 @@ impl Provider for Codex {
         let current_auth = fsutil::read(&self.0.join("auth.json"))?.as_deref().map(parse).transpose()?.unwrap_or_default();
         let clear = matches!(snapshot, Snapshot::Endpoint { .. }) || previous.as_deref().is_some_and(|id| id != "openai") || doc.get("openai_base_url").is_some() || token(&current_auth["OPENAI_API_KEY"]).is_some();
         if clear { for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] { doc.remove(key); } }
-        if let Some(id) = previous.filter(|id| id != "openai") {
-            if let Some(table) = doc.get_mut("model_providers").and_then(|v| v.as_table_mut()) { table.remove(&id); }
-        }
+        if let Some(id) = previous.filter(|id| id != "openai")
+            && let Some(table) = doc.get_mut("model_providers").and_then(|v| v.as_table_mut()) { table.remove(&id); }
         match snapshot {
             Snapshot::Endpoint { provider: ProviderId::Codex, auth, config } => {
                 let selected: DocumentMut = config.parse().context(crate::i18n::t("providers.codex.endpoint"))?;
                 for key in ["model_provider", "model", "openai_base_url", "model_reasoning_effort"] {
                     if let Some(item) = selected.get(key) { doc[key] = item.clone(); }
                 }
-                if let Some(id) = selected.get("model_provider").and_then(|v| v.as_str()) {
-                    if let Some(item) = selected.get("model_providers").and_then(|v| v.get(id)) {
+                if let Some(id) = selected.get("model_provider").and_then(|v| v.as_str())
+                    && let Some(item) = selected.get("model_providers").and_then(|v| v.get(id)) {
                         if doc.get("model_providers").is_none() { doc["model_providers"] = toml_edit::Item::Table(toml_edit::Table::new()); }
                         doc["model_providers"].as_table_mut().context(crate::i18n::t("providers.codex.table"))?.insert(id, item.clone());
                     }
-                }
                 if let Some(bytes) = auth { parse(bytes)?; }
                 tx.file(&self.0.join("auth.json"), auth.clone())?;
             }

@@ -68,12 +68,11 @@ impl Dashboard {
                         r.manual |= ui.add(crate::ui_theme::input(ui, &mut r.prefix).desired_width(165.)).changed();
                     }
                     for (column, p) in r.usd.iter_mut().enumerate() {
-                        if let Some(missing) = &mut r.catalog_missing {
-                            if missing[column] {
+                        if let Some(missing) = &mut r.catalog_missing
+                            && missing[column] {
                                 if crate::ui_theme::button(ui, "— +").clicked() { missing[column] = false; }
                                 continue;
                             }
-                        }
                         r.manual |= ui.add(egui::DragValue::new(p).speed(0.01).range(0.0..=1e9).max_decimals(6)).changed();
                     }
                     if ui.add(crate::ui_theme::danger_button(ui,translate("stats.remove"))).clicked() {
@@ -252,6 +251,8 @@ fn session_key(path: &Path) -> u64 {
     h.finish()
 }
 
+// Short-lived values; boxing the large variant buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum Event {
     Progress(usize, usize),
     Done(anyhow::Result<Data>),
@@ -746,12 +747,11 @@ impl Dashboard {
         let mut result = serde_json::json!({"today_tokens":self.today_tokens(),"week":self.week(),"report":null});
         if self.indexed != Some(today) { return result; }
         let Some(range) = self.filter.range(today) else { return result; };
-        if let Some((filter, date, prices, private, report)) = &self.remote_cached {
-            if filter == &self.filter && *date == today && prices == rates && *private == privacy {
+        if let Some((filter, date, prices, private, report)) = &self.remote_cached
+            && filter == &self.filter && *date == today && prices == rates && *private == privacy {
                 result["report"] = report.clone();
                 return result;
             }
-        }
         let report = Report::build(&self.data, &self.filter, |model, n| self.pricing.price(rates, model, n), range);
         let days: Vec<_> = report.days.iter().map(|(date, sum)| serde_json::json!({"date":date,"summary":sum.remote()})).collect();
         let heat: Vec<_> = report.heat.iter().map(|(&(weekday, hour), sum)| serde_json::json!({"weekday":weekday,"hour":hour,"summary":sum.remote()})).collect();

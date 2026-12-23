@@ -177,7 +177,7 @@ impl Pricing {
                     for (name, prices) in &catalog.models {
                         if !name.to_lowercase().contains(&query) { continue; }
                         let exists = rates.iter().any(|r| r.catalog_missing.is_some() && r.prefix == *name);
-                        let values = prices.map(|v| v.map_or_else(|| "—".into(), |p| crate::numbers::integer(p)));
+                        let values = prices.map(|v| v.map_or_else(|| "—".into(), crate::numbers::integer));
                         if ui.add_enabled(!exists, crate::ui_theme::button_widget(format!("{name}   {}", values.join(" / ")))).clicked() {
                             rates.push(catalog.copy_rate(name));
                         }

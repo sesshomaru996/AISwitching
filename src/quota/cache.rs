@@ -122,12 +122,11 @@ impl QuotaCache {
             }
         }
         let rows = self.0.entry(pid).or_default();
-        if failed(&report.state) {
-            if let Some(previous) = rows.get_mut(&id).filter(|e| !failed(&e.report.state)) {
+        if failed(&report.state)
+            && let Some(previous) = rows.get_mut(&id).filter(|e| !failed(&e.report.state)) {
                 previous.error = Some(report);
                 return;
             }
-        }
         let (mut history, mut weekly_resets) = rows.remove(&id)
             .map(|e| (e.history, e.weekly_resets)).unwrap_or_default();
         weekly_resets.retain(|_, reset| *reset >= report.fetched_at - Duration::hours(1));

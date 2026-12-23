@@ -184,8 +184,8 @@ impl SchedulerState {
             return profile.updated_at > last;
         }
         let mut minutes = i64::from(settings.quota_interval_minutes);
-        if settings.quota_policy.adaptive {
-            if let QuotaState::Ok { .. } = &latest.state {
+        if settings.quota_policy.adaptive
+            && let QuotaState::Ok { .. } = &latest.state {
                 if latest.state.counted_windows().any(|w| w.reset_at.is_some_and(|at| at > last && at <= now)) {
                     return true;
                 }
@@ -200,7 +200,6 @@ impl SchedulerState {
                     minutes
                 };
             }
-        }
         now - last >= Duration::minutes(minutes)
     }
 

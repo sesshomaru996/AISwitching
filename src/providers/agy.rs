@@ -304,8 +304,8 @@ impl<C: Credentials> Provider for Agy<C> {
                         }
                     }
                 }
-                if self.unified_enabled()? {
-                    if let Some(old) = self.credentials.read(UNIFIED.0)? {
+                if self.unified_enabled()?
+                    && let Some(old) = self.credentials.read(UNIFIED.0)? {
                         let data = parse(&payload(&old)?)?;
                         let source_val = unified.as_ref().map(|bytes| parse(bytes)).transpose()?;
                         let source_val = source_val.as_ref()
@@ -314,7 +314,6 @@ impl<C: Credentials> Provider for Agy<C> {
                         let new = merge_unified_payload(&data, source_val)?;
                         self.stage_credential(tx, UNIFIED, Some(old), new)?;
                     }
-                }
                 let old = self.credentials.read(PRIMARY.0)?;
                 self.stage_credential(tx, PRIMARY, old, raw)
             }
@@ -378,9 +377,9 @@ pub(crate) fn decode_and_validate(bytes: &[u8]) -> Result<Vec<u8>> {
 fn payload(bytes: &[u8]) -> Result<Vec<u8>> {
     let utf8_bytes;
     let mut slice = bytes;
-    if slice.len() >= 4 && slice.len() % 2 == 0 && slice[1] == 0 && (slice[0] == b'{' || slice[0] == b'g') {
+    if slice.len() >= 4 && slice.len().is_multiple_of(2) && slice[1] == 0 && (slice[0] == b'{' || slice[0] == b'g') {
         let units: Vec<u16> = slice
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         utf8_bytes = String::from_utf16(&units)

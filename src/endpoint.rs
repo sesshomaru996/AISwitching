@@ -434,7 +434,7 @@ impl Check {
             else if !r.partial { parts.push(t("ep.not_found").into()); }
         }
         if self.samples.len() > 1 {
-            let trend = self.samples.iter().map(|http| http.map(|ms| crate::numbers::integer(ms)).unwrap_or_else(|| "×".into())).collect::<Vec<_>>();
+            let trend = self.samples.iter().map(|http| http.map(crate::numbers::integer).unwrap_or_else(|| "×".into())).collect::<Vec<_>>();
             let failures = self.samples.iter().rev().take_while(|http| http.is_none()).count();
             parts.push(format!("{}: {} ms · {}: {failures}", t("health.latency"), trend.join(" → "), t("health.failed")));
         }

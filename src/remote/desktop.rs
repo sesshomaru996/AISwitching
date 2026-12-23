@@ -6,8 +6,10 @@ use crate::*;
 pub struct Bridge {
     pub affinity: std::sync::RwLock<HashMap<String, Uuid>>,
     pub snapshot: std::sync::RwLock<Value>,
-    pub commands: Mutex<Vec<(Command, mpsc::Sender<(u16, Value)>)>>,
+    pub commands: Mutex<Vec<Queued>>,
 }
+/// A command waiting for the desktop, with where to send its answer.
+pub type Queued = (Command, mpsc::Sender<(u16, Value)>);
 pub enum Command { Quota(Value), Switch(Uuid, Value), Settings(Value), Report(Value), Budget(Option<Value>) }
 
 fn activity_snapshot(sessions: &[sessions::SessionSummary], private: bool) -> Value {

@@ -77,8 +77,8 @@ pub fn rows(events: &[SessionEvent], live: bool) -> Vec<Row> {
                     .zip(event.time)
                     .filter(|(start, end)| end >= start)
                     .map(|(start, end)| (end - start).num_milliseconds());
-                if row.category == Category::Verify {
-                    if let Some(summary) = event
+                if row.category == Category::Verify
+                    && let Some(summary) = event
                         .text
                         .lines()
                         .find(|line| line.starts_with("test result: "))
@@ -86,7 +86,6 @@ pub fn rows(events: &[SessionEvent], live: bool) -> Vec<Row> {
                         row.title.push_str(" · ");
                         row.title.push_str(&truncate_text(summary, 72));
                     }
-                }
                 continue;
             }
         }

@@ -1305,11 +1305,10 @@ impl eframe::App for App {
         if let Some(handle) = self.controller_thread.take() {
             let _ = handle.join();
         }
-        if let Ok(mut guard) = self.tray.lock() {
-            if let Some(mut tray) = guard.take() {
+        if let Ok(mut guard) = self.tray.lock()
+            && let Some(mut tray) = guard.take() {
                 tray.shutdown();
             }
-        }
     }
 }
 
@@ -2168,14 +2167,13 @@ impl App {
                 settings.sanitize();
                 if settings != original {
                     let mut startup_err: Option<String> = None;
-                    if settings.launch_on_startup != prev_startup {
-                        if let Err(err) =
+                    if settings.launch_on_startup != prev_startup
+                        && let Err(err) =
                             autostart::apply_windows_startup(settings.launch_on_startup)
                         {
                             startup_err = Some(format!("{err:#}"));
                             settings.launch_on_startup = prev_startup;
                         }
-                    }
 
                     {
                         let mut core = self.core.lock().unwrap();
@@ -2675,11 +2673,10 @@ impl App {
                                     crate::ui_theme::input(ui, path)
                                         .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
-                                if crate::ui_theme::button(ui, t("ui.choose_file")).clicked() {
-                                    if let Some(p) = vault_crypto::pick_export_file_path(owner_hwnd) {
+                                if crate::ui_theme::button(ui, t("ui.choose_file")).clicked()
+                                    && let Some(p) = vault_crypto::pick_export_file_path(owner_hwnd) {
                                         *path = p.to_string_lossy().into_owned();
                                     }
-                                }
                             });
                             ui.add_space(6.0);
                             ui.label(t("ui.encrypt_password"));
@@ -2732,11 +2729,10 @@ impl App {
                                     crate::ui_theme::input(ui, path)
                                         .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
-                                if crate::ui_theme::button(ui, t("ui.choose_file")).clicked() {
-                                    if let Some(p) = vault_crypto::pick_import_file_path(owner_hwnd) {
+                                if crate::ui_theme::button(ui, t("ui.choose_file")).clicked()
+                                    && let Some(p) = vault_crypto::pick_import_file_path(owner_hwnd) {
                                         *path = p.to_string_lossy().into_owned();
                                     }
-                                }
                             });
                             ui.add_space(6.0);
                             ui.label(t("ui.decrypt_password"));
@@ -2786,11 +2782,10 @@ impl App {
             self.modal = None;
         }
         if let Some((pid, id)) = rescan { self.scan_switch(pid, id, ctx, true); }
-        if action_cancel_login {
-            if let Some(session) = &self.login_session {
+        if action_cancel_login
+            && let Some(session) = &self.login_session {
                 session.cancel();
             }
-        }
         if let Some((pid, mode)) = action_start_login {
             self.start_isolated_login(pid, mode, ctx);
         }
@@ -3265,11 +3260,10 @@ fn format_switch_notification(provider: ProviderId, profile_name: &str) -> (Stri
 }
 
 fn sync_tray_model(tray: &Mutex<Option<TrayHandle>>, model: TrayModel) {
-    if let Ok(guard) = tray.lock() {
-        if let Some(handle) = guard.as_ref() {
+    if let Ok(guard) = tray.lock()
+        && let Some(handle) = guard.as_ref() {
             handle.update_model(model);
         }
-    }
 }
 
 fn show_tray_balloon(
@@ -3278,11 +3272,10 @@ fn show_tray_balloon(
     body: &str,
     is_warning: bool,
 ) {
-    if let Ok(guard) = tray.lock() {
-        if let Some(handle) = guard.as_ref() {
+    if let Ok(guard) = tray.lock()
+        && let Some(handle) = guard.as_ref() {
             handle.show_balloon(title, body, is_warning);
         }
-    }
 }
 
 fn manual_endpoint(
@@ -3371,35 +3364,6 @@ fn long_session_badges_stay_inside_the_column() {
     });
 }
 
-#[cfg(test)]
-mod endpoint_form_tests {
-    use super::*;
-    #[test]
-    fn manual_endpoint_validates_and_masks_both_providers() {
-        for pid in [ProviderId::Codex, ProviderId::Claude] {
-            let snapshot =
-                manual_endpoint(pid, "Test", "https://example.test/v1", "secret-1234", "model")
-                    .unwrap();
-            let info = providers::profile_info(&snapshot);
-            assert_eq!(info.base_url.as_deref(), Some("https://example.test/v1"));
-            assert_eq!(info.model.as_deref(), Some("model"));
-            assert!(!serde_json::to_string(&info).unwrap().contains("secret"));
-            assert!(
-                manual_endpoint(pid, "Test", "https://user:secret@example.test", "key", "model")
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn switch_notification_formats_message_without_secrets() {
-        let (title, body) = format_switch_notification(ProviderId::Codex, "work@example.com");
-        assert_eq!(title, "AI Center");
-        assert!(body.contains("Codex"));
-        assert!(body.contains("work@example.com"));
-    }
-}
-
 fn quota_color(ui: &egui::Ui, state: &QuotaState, active: bool) -> Color32 {
     match severity(state, active) {
         Severity::Reminder => ui.visuals().weak_text_color(),
@@ -3427,4 +3391,33 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
     ui_theme::apply_style(ctx, false);
 
     ui_theme::configure_fonts(ctx);
+}
+
+#[cfg(test)]
+mod endpoint_form_tests {
+    use super::*;
+    #[test]
+    fn manual_endpoint_validates_and_masks_both_providers() {
+        for pid in [ProviderId::Codex, ProviderId::Claude] {
+            let snapshot =
+                manual_endpoint(pid, "Test", "https://example.test/v1", "secret-1234", "model")
+                    .unwrap();
+            let info = providers::profile_info(&snapshot);
+            assert_eq!(info.base_url.as_deref(), Some("https://example.test/v1"));
+            assert_eq!(info.model.as_deref(), Some("model"));
+            assert!(!serde_json::to_string(&info).unwrap().contains("secret"));
+            assert!(
+                manual_endpoint(pid, "Test", "https://user:secret@example.test", "key", "model")
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn switch_notification_formats_message_without_secrets() {
+        let (title, body) = format_switch_notification(ProviderId::Codex, "work@example.com");
+        assert_eq!(title, "AI Center");
+        assert!(body.contains("Codex"));
+        assert!(body.contains("work@example.com"));
+    }
 }
