@@ -234,11 +234,11 @@ fn schedule_probes_with_saved_key_only_outside_privacy() {
     let mut text = render(&mut app);
     assert!(text.contains(&base) && text.contains("test-model"));
     for _ in 0..100 {
-        if text.contains("HTTP 401") { break; }
+        if text.contains(t("ep.http")) && text.contains("401") { break; }
         std::thread::sleep(Duration::from_millis(15));
         text = render(&mut app);
     }
-    assert!(text.contains("HTTP 401") && text.contains(t("ep.denied")));
+    assert!(text.contains(t("ep.http")) && text.contains("401") && text.contains(t("ep.denied")));
     assert!(other.accept().is_err());
     worker.join().unwrap();
 }

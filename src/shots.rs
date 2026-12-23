@@ -30,6 +30,7 @@ fn scenes() -> Vec<Scene> {
         ("quota-en-1500", [1500., 900.], false, 1.),
         ("quota-agy-dark", [1400., 1000.], true, 1.),
         ("quota-agy-light", [1400., 1000.], false, 1.),
+        ("api-key-panel", [1400., 1000.], false, 1.),
         ("quota-sections", [1500., 1800.], true, 1.),
         ("dark", [1400., 880.], true, 1.),
         ("light", [1400., 880.], false, 1.),
@@ -187,7 +188,8 @@ fn scenes() -> Vec<Scene> {
                 color_tag: ColorTag::None,
             })
         }),
-        ("running", true, |app| running(app, Stage::Ask)),
+        ("switch-list", false, |app| running(app, Stage::Ask)),
+        ("switch-list-dark", true, |app| running(app, Stage::Ask)),
         ("confirm-close", false, |app| running(app, Stage::Confirm)),
         ("login-progress", true, |app| {
             app.login_session = Some(LoginSession::fixture());
@@ -264,7 +266,13 @@ fn running(app: &mut App, stage: Stage) {
                 name: "claude".into(),
                 creation_filetime: None,
             }).collect(),
-            sessions: app.sessions_state.lock().unwrap().sessions.as_ref().clone(),
+            sessions: {
+                let mut sessions = app.sessions_state.lock().unwrap().sessions.as_ref().clone();
+                for (i, session) in sessions.iter_mut().enumerate() {
+                    session.pid = Some(100 + i as u32);
+                }
+                sessions
+            },
             scan_failed: false,
         },
     });
@@ -301,7 +309,12 @@ fn prepare(app: &mut App, scene: &Scene) {
     app.desk.palette = false;
     app.desk.schedule.overlay = false;
     app.desk.schedule.expand_sections = scene.name == "quota-sections";
-    if scene.name.starts_with("quota-agy") || app.desk.schedule.expand_sections {
+    if scene.name == "api-key-panel" {
+        let core = app.core.lock().unwrap();
+        let p = core.vault.profiles().iter().find(|p| p.info.auth_kind == "endpoint").unwrap();
+        app.endpoint_checks.insert(p.id, endpoint::Check::fixture(p));
+        app.desk.detail = Some(p.id);
+    } else if scene.name.starts_with("quota-agy") || app.desk.schedule.expand_sections {
         let pid = if app.desk.schedule.expand_sections {
             ProviderId::Claude
         } else {
@@ -314,6 +327,11 @@ fn prepare(app: &mut App, scene: &Scene) {
     if scene.name.starts_with("settings") {
         app.page = ActivePage::Settings;
     }
+    app.core.lock().unwrap().settings.quota_policy.mode = if scene.name == "settings-routing" {
+        scheduler::SwitchMode::Automatic
+    } else {
+        scheduler::SwitchMode::Suggest
+    };
     app.desk.routing = false;
     if scene.name == "settings-routing" {
         app.desk.settings_zone = cockpit::SettingsZone::Quota;
@@ -662,6 +680,7 @@ pub(super) fn fixture(dir: &fsutil::TestDir) -> (AppPaths, Vec<Profile>) {
             "Plus",
             "oauth",
         ),
+        (ProviderId::Codex, "Demo API", "", "endpoint"),
     ]
     .map(|(provider, name, plan, kind)| Profile {
         id: Uuid::new_v4(),
@@ -671,6 +690,8 @@ pub(super) fn fixture(dir: &fsutil::TestDir) -> (AppPaths, Vec<Profile>) {
         plan: Some(plan.into()),
         info: providers::ProfileInfo {
             auth_kind: kind.into(),
+            base_url: (kind == "endpoint").then(|| "https://example.test/v1".into()),
+            model: (kind == "endpoint").then(|| "demo-model".into()),
             ..Default::default()
         },
         note: None,
@@ -924,7 +945,10 @@ fn quota_panel_scenes() {
         }),
     );
     seed(&app, &profiles);
-    for scene in scenes().iter().take(4) {
+    for scene in scenes().iter().filter(|s| {
+        matches!(s.name, "quota-en-1500" | "quota-sections" | "api-key-panel" | "settings-routing")
+            || s.name.starts_with("quota-agy") || s.name.starts_with("switch-list")
+    }) {
         ctx.set_theme(if scene.dark {
             egui::Theme::Dark
         } else {
@@ -949,14 +973,22 @@ fn quota_panel_scenes() {
                 let mut render = || ctx.run(input.clone(), |ctx| app.render_desktop(ctx));
                 render();
                 let mut labels: Vec<(String, egui::Rect)> = vec![];
-                for shape in render().shapes {
+                let output = render();
+                if scene.name.starts_with("switch-list") {
+                    for key in ["ui.proc_cli", "ui.helpers", "ui.proc_desktop", "ui.cannot_close"] {
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t(key))), "missing {key}");
+                    }
+                    continue;
+                }
+                for shape in output.shapes {
                     if let egui::Shape::Text(text) = shape.shape {
                         let r = text
                             .galley
                             .rect
                             .translate(text.pos.to_vec2())
                             .intersect(shape.clip_rect);
-                        if !r.is_positive() || r.left() < scene.size[0] - 300. {
+                        if !r.is_positive() || (scene.name != "settings-routing" && r.left() < scene.size[0] - 300.) {
                             continue;
                         }
                         for (other, rect) in &labels {
@@ -985,12 +1017,25 @@ fn quota_panel_scenes() {
                         assert!(shown(label), "{}: {label}", scene.name);
                     }
                     assert!(!shown(t("main.limit")));
+                    let top = |label: &str| labels.iter().find(|(s, _)| s == label).unwrap().1.top();
+                    assert!(top("90%") < top("11%"));
+                    assert!(top(t("seven.disabled")) < top("0%"));
+                    assert_eq!(labels.iter().filter(|(s, _)| s == t("desk.in_use")).count(), 1);
+                } else if scene.name == "settings-routing" {
+                    for label in [t("route.rank"), t("route.rank_hint"), t("route.manual_only"), t("route.manual_hint")] {
+                        assert!(shown(label), "missing {label}");
+                    }
+                } else if scene.name == "api-key-panel" {
+                    for label in [t("ep.accepted"), "$42.00 / $50.00", "200", "124 ms", "demo-model", t("seven.check"), t("seven.more")] {
+                        assert!(shown(label), "missing {label}");
+                    }
                 } else if scene.name == "quota-sections" {
                     for label in [
                         line(0),
                         t("route.pool"),
                         t("desk.created"),
-                        t("scheduler.manual"),
+                        t("route.rank"),
+                        t("route.manual_only"),
                     ] {
                         assert!(shown(label), "missing {label}");
                     }
@@ -1067,6 +1112,22 @@ fn desktop_scene_matrix() {
                             dialog,
                             "{name} {width} {scale} {vi} {dark}"
                         );
+                        if name.starts_with("switch-list") {
+                            let (_, footer) = actual.unwrap();
+                            assert!(footer.height() <= 46., "{name} {vi}: {footer:?}");
+                            let mut right = footer.left() - 1.;
+                            for key in ["ui.cancel", "ui.scan_again", "ui.manual_switch", "ui.close_switch"] {
+                                let rect = output.shapes.iter().find_map(|s| match &s.shape {
+                                    egui::Shape::Text(text) if text.galley.text() == t(key) => {
+                                        let r = text.galley.rect.translate(text.pos.to_vec2());
+                                        footer.contains(r.center()).then_some(r)
+                                    }
+                                    _ => None,
+                                }).unwrap_or_else(|| panic!("{name}: missing {key}"));
+                                assert!(rect.left() > right && footer.expand(1.).contains_rect(rect), "{key} {rect:?}");
+                                right = rect.right();
+                            }
+                        }
                         if let Some((header, footer)) = actual {
                             assert!(
                                 screen.expand(1.).contains_rect(header)

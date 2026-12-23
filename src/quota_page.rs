@@ -1033,7 +1033,7 @@ impl App {
         let id = p.id;
         let archived = s.archived.contains(&id);
         let pinned = s.favorites.contains(&id);
-        ds::menu(ui, t("seven.more"), |ui| {
+        ds::full_menu(ui, t("seven.more"), |ui| {
             for key in menu_entries(
                 row.active,
                 archived,
@@ -1132,40 +1132,13 @@ impl App {
                 ds::status_pill(ui, ds::Tone::Warning, t("main.limit"));
             } else if row.attention {
                 ds::status_pill(ui, ds::Tone::Warning, t("seven.attention"));
-            } else if row.active {
+            }
+            if row.active {
                 ds::status_pill(ui, ds::Tone::Neutral, t("desk.in_use"));
             }
         });
         if row.endpoint() {
-            ui.label(t("seven.endpoint"));
             if !s.privacy {
-                if let Some(url) = &p.info.base_url {
-                    let key = ui.id().with("hide_url");
-                    let hidden = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-                    if ds::quiet_button(
-                        ui,
-                        t(if hidden {
-                            "seven.show_url"
-                        } else {
-                            "seven.hide_url"
-                        }),
-                    )
-                    .clicked()
-                    {
-                        ui.data_mut(|d| d.insert_temp(key, !hidden));
-                    }
-                    if !hidden {
-                        ui.label(tr!(
-                            "ui.endpoint_info",
-                            url = url,
-                            model = p.info.model.as_deref().unwrap_or("–")
-                        ));
-                    }
-                }
-                let refresh = ds::button(ui, t("seven.probe"))
-                    .on_hover_text(t("ep.probe"))
-                    .clicked();
-                ui.label(ds::mono(self.live_status(p, ui.ctx(), refresh).0));
                 self.endpoint_panel(ui, p);
             }
         } else {
@@ -1179,7 +1152,10 @@ impl App {
                     for (i, group) in windows.chunk_by(|a, b| a.group == b.group).enumerate() {
                         let first = &group[0];
                         if let Some(name) = &first.group {
-                            ui.add_space(ds::XS);
+                            if i > 0 {
+                                ui.add_space(16. - ui.spacing().item_spacing.y);
+                                ui.separator();
+                            }
                             ui.label(ds::semibold(name));
                             if let Some(models) = &first.description {
                                 let mut job = egui::text::LayoutJob::simple(
@@ -1192,10 +1168,13 @@ impl App {
                                 ui.add(egui::Label::new(job)).on_hover_text(models);
                             }
                             if i > 0 {
-                                ui.small(t("seven.shown"));
+                                ui.colored_label(palette.text_muted, t("seven.shown"));
                             }
                         }
-                        for w in group {
+                        for (index, w) in QuotaWindow::display_order(group).into_iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(ds::MD - ui.spacing().item_spacing.y);
+                            }
                             let label = match w.kind() {
                                 WindowKind::FiveHour => t("seven.short").into(),
                                 WindowKind::Weekly => t("seven.weekly").into(),
@@ -1224,7 +1203,7 @@ impl App {
                                     } else {
                                         palette.text_muted
                                     },
-                                    RichText::new(&row.forecast).size(ds::SECONDARY),
+                                    RichText::new(&row.forecast).size(ds::BODY),
                                 );
                             }
                         }
@@ -1264,38 +1243,38 @@ impl App {
             }
         }
         ui.separator();
-        if row.active && (row.reached || row.attention) {
-            ds::status_pill(ui, ds::Tone::Neutral, t("desk.in_use"));
-        } else if !row.active
+        // A centred layout also centres the text of a full-width button.
+        if !row.active
             && ui
-                .add_enabled(
-                    !s.archived.contains(&id),
-                    ds::primary_widget(t("seven.switch"))
-                        .min_size(vec2(ui.available_width(), ds::PRIMARY_HEIGHT)),
-                )
+                .vertical_centered(|ui| {
+                    ui.add_enabled(
+                        !s.archived.contains(&id),
+                        ds::primary_widget(t("seven.switch"))
+                            .min_size(vec2(ui.available_width(), ds::PRIMARY_HEIGHT)),
+                    )
+                })
+                .inner
                 .clicked()
         {
             self.action_request_switch(pid, id, ui.ctx());
         }
-        ui.horizontal_wrapped(|ui| {
-            if !row.endpoint()
-                && ui
-                    .add_enabled_ui(!row.checking, |ui| {
-                        ds::button(
-                            ui,
-                            t(if row.checking {
-                                "ui.checking"
-                            } else {
-                                "seven.check"
-                            }),
-                        )
-                    })
-                    .inner
-                    .clicked()
-            {
+        ui.columns(2, |cols| {
+            let ui = &mut cols[0];
+            let label = t(if row.checking { "ui.checking" } else { "seven.check" });
+            let button = ds::button_widget(ds::semibold(label))
+                .min_size(vec2(ui.available_width(), ui.spacing().interact_size.y));
+            let enabled = !row.checking && !(row.endpoint() && s.privacy);
+            let check = ui
+                .vertical_centered(|ui| ui.add_enabled(enabled, button))
+                .inner;
+            if row.endpoint() {
+                if check.on_hover_text(t("ep.probe")).clicked() {
+                    self.live_status(p, ui.ctx(), true);
+                }
+            } else if check.clicked() {
                 self.start_quota_check(p, ui.ctx());
             }
-            self.more(ui, row, &s);
+            self.more(&mut cols[1], row, &s);
         });
         let sessions: Vec<_> = self
             .sessions_state
@@ -1342,19 +1321,20 @@ impl App {
                         self.open_session(key);
                     }
                 }
-                if ds::quiet_button(ui, t("seven.open")).clicked() {
+                if ds::quiet_button(ui, t("seven.view_all")).clicked() {
                     self.open_sessions(Some(pid), Some(id), None);
                 }
             },
         );
+        let pool = scheduler::pool(&self.core.lock().unwrap(), pid);
         ds::section(
             ui,
             ("routing", expand),
             t("seven.routing"),
-            pid.display_name(),
+            pool.as_ref().map_or("", |p| p.ready.as_str()),
             expand,
             |ui| {
-                if let Some(pool) = scheduler::pool(&self.core.lock().unwrap(), pid) {
+                if let Some(pool) = &pool {
                     pool.show(ui);
                 } else {
                     ds::key_value(ui, pid.display_name(), t("seven.no_route"));
@@ -1381,8 +1361,8 @@ impl App {
                             .map(format_local_dt)
                             .unwrap_or_else(|| t("ui.never_used").into()),
                     );
-                    if p.name != row.name {
-                        ds::key_value(ui, t("seven.account"), &p.name);
+                    if p.name != p.display_name() {
+                        ds::key_value(ui, t("seven.account"), &i18n::profile_label(&p.name));
                     }
                     if let Some(note) = &p.note {
                         ds::key_value(ui, t("seven.note"), note);
@@ -1401,8 +1381,8 @@ impl App {
                 if let Some(e) = e {
                     self.stats.quota(ui, id, &e.report);
                 }
-                for line in self.health(&self.core.lock().unwrap(), p) {
-                    ds::key_value(ui, pid.display_name(), &line);
+                for (event, at) in Self::check_events(&self.core.lock().unwrap(), p) {
+                    ds::key_value(ui, event, &format_local_short(at));
                 }
             },
         );

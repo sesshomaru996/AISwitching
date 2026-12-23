@@ -4,6 +4,10 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Verify saved API keys through a balance or protected catalog, not a public model list. Show check details separately from the table status.
+- Compact status badges and account details, order limits consistently, and clarify quota history and switching rules.
+- Group running processes in the switch dialog and keep actions visible while scrolling. Add API, routing and switch-list layout coverage.
+
 - Count only enabled limits in the first nonempty Antigravity group for alerts, forecasts, switching and summaries. Keep group histories separate.
 - Show 5-hour and weekly limits together on Quota, with reset times and a seven-day axis.
 - Redesign account details and share keyboard-operated sections, meters and wrapping detail rows across desktop pages and dialogs.

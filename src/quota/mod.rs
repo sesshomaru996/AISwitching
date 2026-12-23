@@ -69,6 +69,12 @@ impl WindowKind {
 }
 
 impl QuotaWindow {
+    pub fn display_order(group: &[Self]) -> Vec<&Self> {
+        let mut rows: Vec<_> = group.iter().collect();
+        rows.sort_by_key(|w| w.kind() as u8);
+        rows
+    }
+
     pub fn kind(&self) -> WindowKind {
         self.kind.unwrap_or_else(|| WindowKind::parse(&self.label))
     }

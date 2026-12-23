@@ -8,6 +8,8 @@ enum Auth {
     Anthropic,
 }
 
+const CODEX_API: &str = "https://api.openai.com";
+
 struct Target {
     url: String,
     key: Zeroizing<String>,
@@ -59,7 +61,7 @@ impl Target {
         if let Snapshot::Codex(bytes) = snapshot {
             let data = providers::parse(bytes).ok()?;
             if data["auth_mode"] == "chatgpt" { return None; }
-            return Self::new(ProviderId::Codex, "https://api.openai.com",
+            return Self::new(ProviderId::Codex, CODEX_API,
                 providers::token(&data["OPENAI_API_KEY"]).unwrap_or_default(), Auth::Bearer);
         }
         let Snapshot::Endpoint { provider, auth, config } = snapshot else { return None };
@@ -174,17 +176,18 @@ impl Target {
         }
         drop(response);
         if !self.key.is_empty() && (success || matches!(code, 404 | 405)) {
-            if draft && result.message == "ep.accepted" {
-                // The setup wizard also distinguishes a public catalog from a protected one.
+            if !draft { result.balance = self.balance(&agent); }
+            if result.balance.is_some() {
+                result.message = "ep.accepted";
+            } else if result.catalog_read {
                 let mut get = agent.get(&self.url).header("Accept", "application/json");
                 if self.claude { get = get.header("anthropic-version", "2023-06-01"); }
                 result.message = match get.call().ok().map(|r| r.status().as_u16()) {
                     Some(401 | 403) => "ep.accepted",
-                    Some(200..=299) => "ep.public",
+                    Some(200) => "ep.public",
                     _ => "ep.unconfirmed",
                 };
             }
-            if !draft { result.balance = self.balance(&agent); }
         }
         result.time = Utc::now();
         result
@@ -225,6 +228,7 @@ impl Target {
         result.models.sort_unstable();
         result.models.dedup();
         result.partial = data["has_more"] == true || data["nextPageToken"].is_string();
+        result.catalog_read = true;
         result.message = if self.key.is_empty() { "ep.public" } else { "ep.accepted" };
     }
 }
@@ -243,10 +247,8 @@ impl Balance {
     }
 
     fn column(&self) -> String {
-        match *self {
+        match self {
             Self::Unlimited => "–".into(),
-            Self::Amount { left, limit: Some(limit), .. } if limit > 0. && left <= limit =>
-                format!("{:.0}%", left / limit * 100.),
             _ => self.amount(),
         }
     }
@@ -263,7 +265,11 @@ impl Balance {
     }
 
     fn label(&self) -> String {
-        let amount = self.amount();
+        let mut amount = self.amount();
+        if let Self::Amount { limit: Some(limit), unit, .. } = *self {
+            let total = Self::Amount { left: limit, limit: None, unit };
+            amount = format!("{amount} / {}", total.amount());
+        }
         match self {
             Self::Amount { unit: Unit::EstimatedUsd, .. } => format!("{amount} ({})", t("ep.estimate")),
             Self::Amount { unit: Unit::Period(period), .. } => format!("{}: {amount}", t(period)),
@@ -323,10 +329,22 @@ struct Report {
     http: Option<(u16, u128)>,
     message: &'static str,
     models: Vec<String>,
+    catalog_read: bool,
     partial: bool,
     time: DateTime<Utc>,
 }
 impl Report {
+    fn badge(&self) -> (ui_theme::Tone, &'static str) {
+        use ui_theme::Tone;
+        match self.message {
+            "ep.accepted" => (Tone::Success, t("ep.accepted")),
+            "ep.denied" => (Tone::Danger, t("ep.denied")),
+            "ep.transport" => (Tone::Danger, t("ep.transport")),
+            "ep.public" => (Tone::Neutral, t("ep.public_short")),
+            _ => (Tone::Warning, t("health.unknown")),
+        }
+    }
+
     fn summary(&self) -> String {
         let mut text = if self.keyless {
             format!("{} · {}", t("ep.no_key"), t(self.message))
@@ -342,7 +360,7 @@ impl Report {
     }
 
     fn error(message: &'static str) -> Self {
-        Self { balance: None, keyless:false, http: None, message, models: Vec::new(), partial: false, time: Utc::now() }
+        Self { balance: None, keyless:false, http: None, message, models: Vec::new(), catalog_read: false, partial: false, time: Utc::now() }
     }
 }
 
@@ -356,6 +374,21 @@ pub(super) struct Check {
     updated: Option<DateTime<Utc>>,
 }
 impl Check {
+    #[cfg(test)]
+    pub(super) fn fixture(p: &Profile) -> Self {
+        Self {
+            updated: Some(p.updated_at),
+            result: Some(Report {
+                balance: Balance::from_usage(50., 8., Unit::Usd),
+                http: Some((200, 124)),
+                catalog_read: true,
+                models: vec!["demo-model".into()],
+                ..Report::error("ep.accepted")
+            }),
+            ..Default::default()
+        }
+    }
+
     fn start(&mut self, target: Option<Target>, ctx: egui::Context) {
         if self.pending.is_some() { return; }
         let draft = self.updated.is_none();
@@ -395,7 +428,7 @@ impl Check {
         let r = self.result.as_ref()?;
         let mut parts = vec![r.summary()];
         if let Some(model) = model.filter(|m| !m.is_empty())
-            && matches!(r.message, "ep.public" | "ep.accepted" | "ep.unconfirmed")
+            && r.catalog_read
         {
             if r.models.iter().any(|id| id == model) { parts.push(t("ep.found").into()); }
             else if !r.partial { parts.push(t("ep.not_found").into()); }
@@ -421,7 +454,7 @@ impl Check {
             }
             if self.updated.is_some() { return; }
             if let Some((code, ms)) = report.http {
-                ui.label(crate::ui_theme::mono(format!("{} · HTTP {code} · {ms} ms", t("ep.live"))));
+                ui.label(format!("{} · HTTP {code} · {ms} ms", t("ep.live")));
             }
             ui.label(crate::ui_theme::mono(format_local_short(report.time)).small());
         });
@@ -429,7 +462,7 @@ impl Check {
             return None;
         }
         if self.updated.is_none() { ui.label(t(report.message)); }
-        if !matches!(report.message, "ep.public" | "ep.accepted" | "ep.unconfirmed") {
+        if !report.catalog_read {
             return None;
         }
         ui.label(crate::ui_theme::semibold(format!(
@@ -439,7 +472,7 @@ impl Check {
             if report.partial { " +" } else { "" }
         )));
         if !model.is_empty() {
-            ui.small(if report.models.iter().any(|m| m == model) {
+            ui.label(if report.models.iter().any(|m| m == model) {
                 t("ep.found")
             } else {
                 t("ep.not_found")
@@ -447,7 +480,7 @@ impl Check {
         }
         let mut choice = None;
         if !report.models.is_empty() {
-            if !select { ui.small(t("ep.apply")); }
+            if !select { ui.label(t("ep.apply")); }
             let width = ui.available_width();
             ui.add(crate::ui_theme::input(ui, &mut self.filter).desired_width(width).hint_text(t("ep.search")));
             let q = self.filter.to_lowercase();
@@ -499,29 +532,37 @@ impl App {
                 lines.push(status);
             }
         } else {
-            if discovery::expiry(&p.info).is_some_and(|at| at <= Utc::now()) {
-                lines.push(t("quota.mod.expired").into());
-            }
-            if let Some(e) = core.quotas.get(p.provider, p.id) {
-                let latest = e.error.as_ref().unwrap_or(&e.report);
-                let state = match &latest.state {
-                    QuotaState::Ok{..} if quota::cache::stale(latest, Utc::now()) => "health.stale",
-                    QuotaState::Ok{..} => "health.ok",
-                    QuotaState::RateLimited(_) => "ep.limited",
-                    QuotaState::Message(_) => "health.unknown",
-                    _ => "health.error",
-                };
-                lines.push(format!("{} · {}", format_local_short(latest.fetched_at), t(state)));
-                if e.error.is_some() && matches!(e.report.state, QuotaState::Ok{..}) {
-                    lines.push(format!("{}: {}", t("health.success"), format_local_short(e.report.fetched_at)));
-                }
-            }
-            if let Some(at) = core.scheduler.blocked_until(p.provider, &core.quotas, Utc::now()) {
-                lines.push(format!("{}: {}", t("health.retry"), format_local_short(at)));
+            for (event, at) in Self::check_events(core, p) {
+                lines.push(format!("{event}: {}", format_local_short(at)));
             }
         }
         if lines.is_empty() { lines.push(t("health.unknown").into()); }
         lines
+    }
+
+    pub(super) fn check_events(core: &AppCore, p: &Profile) -> Vec<(&'static str, DateTime<Utc>)> {
+        let mut events = Vec::new();
+        if let Some(at) = discovery::expiry(&p.info).filter(|at| *at <= Utc::now()) {
+            events.push((t("quota.mod.expired"), at));
+        }
+        if let Some(e) = core.quotas.get(p.provider, p.id) {
+            let latest = e.error.as_ref().unwrap_or(&e.report);
+            let state = match &latest.state {
+                QuotaState::Ok{..} if quota::cache::stale(latest, Utc::now()) => "health.stale",
+                QuotaState::Ok{..} => "health.ok",
+                QuotaState::RateLimited(_) => "ep.limited",
+                QuotaState::Message(_) => "health.unknown",
+                _ => "health.error",
+            };
+            events.push((t(state), latest.fetched_at));
+            if e.error.is_some() && matches!(e.report.state, QuotaState::Ok{..}) {
+                events.push((t("health.success"), e.report.fetched_at));
+            }
+        }
+        if let Some(at) = core.scheduler.blocked_until(p.provider, &core.quotas, Utc::now()) {
+            events.push((t("health.retry"), at));
+        }
+        events
     }
 
     pub(super) fn live_status(
@@ -552,11 +593,41 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_secs(300));
         let Some(r) = &check.result else { return (t("ui.checking").into(), "–".into()) };
-        (r.summary(), r.balance.as_ref().map_or_else(|| "–".into(), Balance::column))
+        (r.badge().1.into(), r.balance.as_ref().map_or_else(|| "–".into(), Balance::column))
     }
 
     pub(super) fn endpoint_panel(&mut self, ui: &mut egui::Ui, p: &Profile) {
-        if self.stats.privacy || p.info.auth_kind != "endpoint" { return; }
+        use crate::ui_theme as ds;
+        if self.stats.privacy { return; }
+        self.live_status(p, ui.ctx(), false);
+        let result = self.endpoint_checks.get(&p.id)
+            .filter(|c| c.updated == Some(p.updated_at)).and_then(|c| c.result.as_ref());
+        if let Some(r) = result {
+            let (tone, label) = r.badge();
+            ds::status_pill(ui, tone, label);
+            if label != t(r.message) { ui.label(t(r.message)); }
+        } else {
+            ui.label(t("ui.checking"));
+        }
+        let balance = result.and_then(|r| r.balance.as_ref()).map(Balance::label);
+        ds::key_value(ui, t("ep.balance"), balance.as_deref().unwrap_or("–"));
+        let http = result.and_then(|r| r.http);
+        ds::key_value(ui, t("ep.http"), &http.map_or_else(|| "–".into(), |(code, _)| code.to_string()));
+        ds::key_value(ui, t("ep.duration"), &http.map_or_else(|| "–".into(), |(_, ms)| format!("{ms} ms")));
+        let address = p.info.base_url.as_deref().or_else(|| {
+            (p.provider == ProviderId::Codex && p.info.auth_kind == "apikey").then_some(CODEX_API)
+        });
+        if let Some(url) = address {
+            let key = ui.id().with("hide_url");
+            let hidden = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+            if !hidden { ds::key_value(ui, t("ep.address"), url); }
+            if ds::quiet_button(ui, t(if hidden { "seven.show_url" } else { "seven.hide_url" })).clicked() {
+                ui.data_mut(|d| d.insert_temp(key, !hidden));
+            }
+        }
+        ds::key_value(ui, t("ui.model"), p.info.model.as_deref().unwrap_or("–"));
+        ds::key_value(ui, t("ep.last"), &result.map_or_else(|| "–".into(), |r| format_local_short(r.time)));
+        if p.info.auth_kind != "endpoint" { return; }
         let Some(check) = self.endpoint_checks.get_mut(&p.id).filter(|c| c.updated == Some(p.updated_at)) else { return };
         let choice = ui.push_id(("ep", p.id), |ui| {
             check.show(ui, p.info.model.as_deref().unwrap_or_default(), false)
@@ -592,7 +663,7 @@ mod tests {
         let mut check = Check { result: Some(Report { http: Some((401, 18)), ..Report::error("ep.required") }), ..Default::default() };
         let line = check.status(Some("m")).unwrap();
         assert!(line.contains("401") && line.contains(t("ep.required")) && !line.contains(t("ep.denied")));
-        check.result = Some(Report { partial: true, ..Report::error("ep.public") });
+        check.result = Some(Report { catalog_read: true, partial: true, ..Report::error("ep.public") });
         assert!(!check.status(Some("m")).unwrap().contains(t("ep.not_found")));
         check.result.as_mut().unwrap().models.push("m".into());
         assert!(check.status(Some("m")).unwrap().contains(t("ep.found")));
@@ -601,7 +672,7 @@ mod tests {
     #[test]
     fn saved_model_can_be_selected_at_the_right_edge() {
         let ctx = crate::ui_theme::test_context();
-        let report = Report { models: vec!["short".into(), "other".into()], ..Report::error("ep.accepted") };
+        let report = Report { catalog_read: true, models: vec!["short".into(), "other".into()], ..Report::error("ep.accepted") };
         let mut check = Check { result: Some(report), ..Default::default() };
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 400.))),
@@ -750,7 +821,7 @@ mod tests {
         let saved = manual_endpoint(ProviderId::Codex, "fixture", &base, "fixture-key", "m").unwrap();
         let worker = std::thread::spawn(move || Target::saved(&saved).unwrap().check(false));
         let deadline = Instant::now() + Duration::from_secs(6);
-        for (path, code, body) in routes {
+        for (i, (path, code, body)) in routes.iter().enumerate() {
             let mut stream = loop {
                 if let Ok((stream, _)) = listener.accept() { break stream; }
                 assert!(Instant::now() < deadline && !worker.is_finished());
@@ -761,7 +832,11 @@ mod tests {
             let headers = BufReader::new(&stream).lines().map(Result::unwrap)
                 .take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n").to_lowercase();
             assert!(headers.starts_with(&format!("get {path}")));
-            assert!(headers.contains("authorization: bearer fixture-key"));
+            if i > 0 && *path == routes[0].0 {
+                assert!(!headers.contains("authorization:") && !headers.contains("x-api-key:"));
+            } else {
+                assert!(headers.contains("authorization: bearer fixture-key"));
+            }
             if path.contains("start_date") { assert!(headers.contains("&end_date=")); }
             write!(stream, "HTTP/1.1 {code} Test\r\nLocation: {redirect}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         }
@@ -783,20 +858,26 @@ mod tests {
         let r = relay(&[models, (usage, 200, r#"{"quota":{"limit":40,"remaining":10},"unit":"USD"}"#)]);
         assert_eq!(r.message, "ep.accepted");
         assert_eq!(r.models, ["m"]);
-        assert_eq!(r.balance.unwrap().column(), "25%");
+        assert_eq!(r.balance.unwrap().column(), "$10.00");
         let r = relay(&[(models.0, 404, ""), (usage, 403, ""),
             (token, 200, r#"{"code":0,"data":{"total_granted":1000000,"total_available":500000}}"#)]);
+        assert_eq!(r.message, "ep.accepted");
+        assert!(!r.catalog_read);
         let balance = r.balance.unwrap();
-        assert_eq!(balance.column(), "50%");
+        assert_eq!(balance.column(), "≈$1.00");
         assert!(balance.label().contains(t("ep.estimate")));
         let r = relay(&[models, (usage, 401, ""), (token, 200, "garbage"),
             (subscription, 200, r#"{"hard_limit_usd":20}"#),
             ("/relay/v1/dashboard/billing/usage?start_date=", 200, r#"{"total_usage":760}"#)]);
         assert_eq!(r.message, "ep.accepted");
         assert_eq!(r.balance.unwrap().amount(), "$12.40");
-        let r = relay(&[models, (usage, 200, "<html>login</html>"), (token, 302, ""), (subscription, 200, "bad")]);
-        assert!(r.balance.is_none() && r.summary().contains(t("ep.no_balance")));
-        assert_eq!(r.message, "ep.accepted");
+        for (code, message) in [(401, "ep.accepted"), (403, "ep.accepted"), (200, "ep.public"),
+            (204, "ep.unconfirmed"), (429, "ep.unconfirmed")] {
+            let r = relay(&[models, (usage, 200, "<html>login</html>"), (token, 302, ""),
+                (subscription, 200, "bad"), (models.0, code, "")]);
+            assert!(r.balance.is_none() && r.summary().contains(t("ep.no_balance")));
+            assert_eq!(r.message, message);
+        }
         assert_eq!(relay(&[(models.0, 302, "")]).message, "ep.redirect");
         assert_eq!(relay(&[(models.0, 401, "")]).message, "ep.denied");
     }
@@ -811,7 +892,7 @@ mod tests {
             assert!(sub_usage(&serde_json::json!({"balance":n})).is_none());
         }
         assert_eq!(sub_usage(&serde_json::json!({"balance":12.4})).unwrap().column(), "$12.40");
-        assert_eq!(sub_usage(&serde_json::json!({"subscription":{"weekly_limit_usd":10,"weekly_usage_usd":2}})).unwrap().column(), "80%");
+        assert_eq!(sub_usage(&serde_json::json!({"subscription":{"weekly_limit_usd":10,"weekly_usage_usd":2}})).unwrap().column(), "$8.00");
         assert!(matches!(token_usage(&serde_json::json!({"success":true,"data":{"unlimited_quota":true}})), Some(Balance::Unlimited)));
     }
 

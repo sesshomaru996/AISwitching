@@ -463,8 +463,8 @@ fn pair(ui: &mut Ui, label: &str, value: &str, color: Color32, numeric: bool) {
     let left = RichText::new(label).font(label_font).color(muted);
     let right = RichText::new(value).font(font).color(color);
     if inline {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 20.;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_height(22.);
             ui.label(left);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(right);
@@ -472,9 +472,7 @@ fn pair(ui: &mut Ui, label: &str, value: &str, color: Color32, numeric: bool) {
         });
     } else {
         ui.add(egui::Label::new(left).wrap());
-        ui.with_layout(Layout::top_down(Align::Max), |ui| {
-            ui.add(egui::Label::new(right).wrap());
-        });
+        ui.add(egui::Label::new(right).wrap());
     }
 }
 
@@ -484,7 +482,8 @@ pub fn key_value(ui: &mut Ui, label: &str, value: &str) {
         label,
         value,
         palette(ui).text,
-        value.chars().any(|c| c.is_ascii_digit()),
+        value.chars().any(|c| c.is_ascii_digit())
+            && value.trim_end_matches(" ms").chars().all(|c| c.is_ascii_digit() || " :/.,%$≈→·-+".contains(c)),
     );
 }
 
@@ -508,15 +507,16 @@ pub fn meter_row(
     threshold: Option<f32>,
 ) {
     let p = palette(ui);
-    let color = match (percent, threshold) {
-        (Some(n), Some(low)) if n < low => p.warning,
-        (Some(_), Some(_)) => p.bar_active,
-        _ => p.text_muted,
+    let (color, text) = match (percent, threshold) {
+        (Some(n), Some(low)) if n < low => (p.warning, p.warning),
+        (Some(_), Some(_)) => (p.bar_active, p.text_strong),
+        _ => (p.text_muted, p.text_muted),
     };
     let value = percent.map_or_else(|| t("seven.disabled").into(), |n| format!("{n:.0}%"));
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = XS;
-        pair(ui, label, &value, color, true);
+        pair(ui, label, &value, text, percent.is_some());
+        ui.add_space(2.);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), XS), Sense::hover());
         meter(ui, rect, percent.unwrap_or_default(), color);
         if !reset.is_empty() {
@@ -610,6 +610,19 @@ pub fn button(ui: &mut Ui, label: impl Into<RichText>) -> Response {
         ui.spacing().interact_size.y,
     )
 }
+pub fn full_menu(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) -> Response {
+    let button = button_widget(semibold(label)).min_size(vec2(ui.available_width(), ui.spacing().interact_size.y));
+    // Only the button is centred; its menu keeps the normal alignment.
+    let layout = *ui.layout();
+    ui.vertical_centered(|ui| {
+        egui::menu::menu_custom_button(ui, button, |ui| {
+            ui.with_layout(layout, body);
+        })
+        .response
+    })
+    .inner
+}
+
 /// A menu button centred like the buttons beside it, also in a top-aligned row.
 pub fn menu(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) -> Response {
     let mut rect = ui.available_rect_before_wrap();
@@ -926,16 +939,15 @@ pub fn dialog_frame<T>(
 }
 
 pub fn status_pill(ui: &mut egui::Ui, tone: Tone, text: &str) {
-    let (fill, border, fg) = palette(ui).tone(tone);
-    ui.add(
-        egui::Button::new(semibold(text).size(SECONDARY).color(fg))
-            .sense(egui::Sense::hover())
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(RADIUS)
-            .truncate(),
-    )
-    .on_hover_text(text);
+    let (fill, _, fg) = palette(ui).tone(tone);
+    let galley = egui::WidgetText::from(semibold(text).size(SECONDARY).color(fg))
+        .into_galley(ui, Some(egui::TextWrapMode::Truncate), (ui.available_width() - 2. * SM).max(1.), egui::TextStyle::Body);
+    let size = vec2(galley.size().x + 2. * SM, 22.);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, RADIUS, fill);
+    ui.painter().galley(rect.center() - galley.size() / 2., galley, fg);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    response.on_hover_text(text);
 }
 
 fn center_button(ui: &mut Ui, button: egui::Button<'_>, height: f32) -> Response {

@@ -49,7 +49,7 @@ pub fn name(p: &Profile, private: bool) -> String {
     if private {
         alias(p.id)
     } else {
-        p.display_name().to_owned()
+        i18n::profile_label(p.display_name())
     }
 }
 
@@ -507,7 +507,13 @@ impl App {
                 ui_theme::key_value(ui, t("seven.identity"), v);
             }
         }
-        ui_theme::key_value(ui, t("desk.created"), &format!("{} · {}", p.info.auth_kind, format_local_dt(p.created_at)));
+        ui_theme::key_value(ui, t("desk.created"), &p.created_at.with_timezone(&Local).format("%d/%m/%Y").to_string());
+        let kind = match p.info.auth_kind.as_str() {
+            "oauth" => t("seven.oauth"),
+            "endpoint" | "apikey" => t("ui.api_key"),
+            _ => t("desk.unverified"),
+        };
+        ui_theme::key_value(ui, t("seven.auth"), kind);
         if let Some(origin) = p.info.origin.as_deref() {
             let source = match origin {
                 "local" => t("desk.local"),

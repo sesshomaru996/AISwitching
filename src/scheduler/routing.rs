@@ -166,7 +166,7 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             &oauth.clone().count().to_string(),
             auto,
             |ui| {
-                ui.small(t("route.order_hint"));
+                ui.label(t("route.order_hint"));
                 for profile in oauth {
                     profile_controls(ui, policy, profile, auto);
                 }
@@ -406,6 +406,7 @@ impl AppCore {
 
 #[derive(Serialize)]
 pub struct Pool {
+    pub ready: String,
     summary: String,
     averages: Vec<String>,
     resets: Vec<String>,
@@ -539,6 +540,7 @@ pub fn pool(core: &AppCore, pid: ProviderId) -> Option<Pool> {
     if accounts.is_empty() {
         return None;
     }
+    let ready = counts.get("route.ready").map(ToString::to_string).unwrap_or_default();
     let summary = counts
         .into_iter()
         .map(|(k, n)| format!("{n} {}", t(k)))
@@ -605,6 +607,7 @@ pub fn pool(core: &AppCore, pid: ProviderId) -> Option<Pool> {
         })
         .collect();
     Some(Pool {
+        ready,
         summary,
         averages,
         resets,
@@ -649,39 +652,32 @@ fn group_controls(ui: &mut egui::Ui, policy: &mut super::Policy, name: &String, 
 fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Profile, auto: bool) {
     ui.push_id(profile.id, |ui| {
         crate::ui_theme::key_value(ui, profile.provider.display_name(), profile.display_name());
-        ui.horizontal_wrapped(|ui| {
-            let id = profile.id;
+        let id = profile.id;
+        crate::ui_theme::setting_row(ui, t("route.rank"), Some(t("route.rank_hint")), |ui| {
             let mut priority = policy.priorities.get(&id).copied().unwrap_or(50);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut priority)
-                        .range(1..=99)
-                        .prefix("#"),
-                )
-                .changed()
-            {
+            if ui.add(egui::DragValue::new(&mut priority).range(1..=99)).changed() {
                 policy.priorities.insert(id, priority);
             }
-            let mut manual = policy.manual_only.contains(&id);
-            if crate::ui_theme::check(ui, &mut manual, t("scheduler.manual")).changed() {
-                if manual {
-                    policy.manual_only.insert(id);
-                    policy.allowed.remove(&id);
-                } else {
-                    policy.manual_only.remove(&id);
-                }
-            }
-            if auto && profile.provider != ProviderId::Agy && !manual {
-                let mut selected = policy.allowed.contains(&id);
-                if crate::ui_theme::check(ui, &mut selected, t("scheduler.automatic")).changed() {
-                    if selected {
-                        policy.allowed.insert(id);
-                    } else {
-                        policy.allowed.remove(&id);
-                    }
-                }
-            }
         });
+        let mut manual = policy.manual_only.contains(&id);
+        if crate::ui_theme::toggle_row(ui, &mut manual, t("route.manual_only"), Some(t("route.manual_hint"))).changed() {
+            if manual {
+                policy.manual_only.insert(id);
+                policy.allowed.remove(&id);
+            } else {
+                policy.manual_only.remove(&id);
+            }
+        }
+        if auto && profile.provider != ProviderId::Agy && !manual {
+            let mut selected = policy.allowed.contains(&id);
+            if crate::ui_theme::check(ui, &mut selected, t("scheduler.automatic")).changed() {
+                if selected {
+                    policy.allowed.insert(id);
+                } else {
+                    policy.allowed.remove(&id);
+                }
+            }
+        }
     });
 }
 pub fn account_rules(ui: &mut egui::Ui, settings: &mut AppSettings, profile: &Profile) {
@@ -690,7 +686,7 @@ pub fn account_rules(ui: &mut egui::Ui, settings: &mut AppSettings, profile: &Pr
         ui.small(t("route.groups"));
         group_controls(ui, policy, group, settings.low_quota_threshold_percent);
     } else {
-        ui.small(t("seven.group_hint"));
+        ui.label(t("seven.group_hint"));
     }
     let auto = policy.mode == SwitchMode::Automatic
         || policy

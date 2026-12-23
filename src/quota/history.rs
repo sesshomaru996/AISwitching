@@ -135,7 +135,8 @@ pub fn countdown(reset: DateTime<Utc>) -> String {
 pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
     let now = Utc::now();
     let QuotaState::Ok { windows, .. } = &entry.report.state else { return };
-    for window in windows.iter().filter(|w| !w.disabled) {
+    for window in windows.chunk_by(|a, b| a.group == b.group)
+        .flat_map(QuotaWindow::display_order).filter(|w| !w.disabled) {
         let points = entry.history.series(window);
         let label = relocalize(&window.label);
         if let Some(group) = &window.group {
@@ -145,8 +146,28 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
         }
         if let (Some(&(first, _)), Some(&(last, _))) = (points.first(), points.last()) {
             if first < last {
+                let start = first.with_timezone(&Local);
+                let end = last.with_timezone(&Local);
+                let span = if start.date_naive() == end.date_naive() {
+                    format!("{} – {}", start.format("%H:%M"), end.format("%H:%M"))
+                } else {
+                    format!("{} – {}", start.format("%d/%m %H:%M"), end.format("%d/%m %H:%M"))
+                };
+                let palette = crate::ui_theme::palette(ui);
+                let mut line = egui::text::LayoutJob::default();
+                line.append(
+                    &format!("{:.0}% → {:.0}%", points[0].1, window.remaining_percent),
+                    0.,
+                    egui::TextFormat::simple(egui::FontId::monospace(crate::ui_theme::BODY), palette.text_strong),
+                );
+                line.append(
+                    &span,
+                    crate::ui_theme::SM,
+                    egui::TextFormat::simple(egui::FontId::monospace(crate::ui_theme::SECONDARY), palette.text_muted),
+                );
+                ui.label(line);
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
                 let duration = (last - first).num_seconds().max(1) as f32;
@@ -172,23 +193,16 @@ pub fn show(ui: &mut egui::Ui, entry: &cache::Entry) {
                         )));
                     }
                 }
-                ui.label(crate::ui_theme::mono(format!(
-                    "{}  →  {}  ·  {:.0}% → {:.0}%",
-                    first.with_timezone(&Local).format("%d/%m %H:%M"),
-                    last.with_timezone(&Local).format("%d/%m %H:%M"),
-                    points[0].1,
-                    window.remaining_percent
-                )).small());
             }
         }
         if !entry.report.state.counts(window) { continue; }
         if entry.error.is_none() && !cache::stale(&entry.report, now) {
             if let Some(estimate) = entry.history.estimate(window, now) {
-                ui.label(crate::ui_theme::mono(estimate));
+                ui.label(estimate);
                 continue;
             }
         }
-        ui.small(t("quota.forecast.insufficient"));
+        ui.label(t("quota.forecast.insufficient"));
     }
 }
 

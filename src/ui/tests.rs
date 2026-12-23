@@ -438,7 +438,9 @@ fn narrow_detail_rows_wrap_without_clipping_or_overlap() {
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
                         key_value(ui, label, value);
+                        let before = ui.cursor().top();
                         key_value(ui, crate::i18n::t("seven.reset"), "15:30");
+                        assert!((28.0..=32.0).contains(&(ui.cursor().top() - before)));
                         meter_row(ui, label, Some(11.), "15:30", Some(15.));
                         meter_row(ui, label, None, "", None);
                     });
@@ -459,6 +461,7 @@ fn narrow_detail_rows_wrap_without_clipping_or_overlap() {
                 }
             }
             assert_eq!(rects.len(), 9);
+            assert!((rects[0].left() - rects[1].left()).abs() < 1.);
         }
     }
     crate::i18n::TEST_VI.set(false);

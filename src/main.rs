@@ -2387,25 +2387,39 @@ impl App {
                         ui.small(t("desk.future"));
                         use sessions::process::Kind;
                         if !confirm {
-                            ui.label(crate::ui_theme::mono(tr!("ui.live_count", count = request.running().count())));
+                            ui.label(tr!("ui.live_count", count = request.running().count()));
                         }
-                        for p in &mut request.processes {
-                            if confirm && !p.checked { continue; }
-                            let kind = t(match p.kind {
-                                Kind::Cli => "ui.proc_cli",
-                                Kind::Helper => "ui.proc_helper",
-                                Kind::Desktop => "ui.proc_desktop",
-                                Kind::Unverified(reason) => reason,
-                            });
-                            let label = ui_theme::mono(tr!("ui.process", name=p.name, pid=p.pid, status=kind));
-                            if confirm || matches!(p.kind, Kind::Unverified(_)) {
-                                ui.label(label);
-                            } else {
-                                ui_theme::check(ui, &mut p.checked, label);
-                            }
-                            if !self.stats.privacy {
-                                for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
-                                    if let Some(dir) = &session.project_dir { ui.small(dir); }
+                        for heading in ["ui.proc_cli", "ui.helpers", "ui.proc_desktop", "ui.cannot_close"] {
+                            let mut first = true;
+                            for p in &mut request.processes {
+                                if confirm && !p.checked { continue; }
+                                let group = match p.kind {
+                                    Kind::Cli => "ui.proc_cli",
+                                    Kind::Helper => "ui.helpers",
+                                    Kind::Desktop => "ui.proc_desktop",
+                                    Kind::Unverified(_) => "ui.cannot_close",
+                                };
+                                if group != heading { continue; }
+                                if first {
+                                    ui_theme::section_label(ui, t(heading));
+                                    first = false;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if confirm || matches!(p.kind, Kind::Unverified(_)) {
+                                        ui.label(&p.name);
+                                    } else {
+                                        ui_theme::check(ui, &mut p.checked, p.name.as_str());
+                                    }
+                                    let muted = ui_theme::palette(ui).text_muted;
+                                    ui.label(ui_theme::mono(tr!("ui.pid", pid = p.pid)).color(muted));
+                                    if let Kind::Unverified(reason) = p.kind {
+                                        ui.colored_label(muted, format!("· {}", t(reason)));
+                                    }
+                                });
+                                if !self.stats.privacy {
+                                    for session in request.sessions.iter().filter(|s| s.pid == Some(p.pid)) {
+                                        if let Some(dir) = &session.project_dir { ui.small(dir); }
+                                    }
                                 }
                             }
                         }
@@ -2424,6 +2438,9 @@ impl App {
                             ui_theme::notice_actions(ui, ui_theme::Tone::Warning, t("ui.verify_failed"), None,None);
                         }
                     }, |ui| {
+                            ui.spacing_mut().button_padding.x = 6.;
+                            ui.spacing_mut().item_spacing.x = ui_theme::XS;
+                            ui.style_mut().override_font_id = Some(egui::FontId::proportional(ui_theme::SECONDARY));
                             let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
                             let close_btn = if confirm {
                                 ui.add_enabled(can_close, ui_theme::danger_button(ui, close_text))
