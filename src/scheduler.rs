@@ -295,6 +295,55 @@ pub fn select_profiles_for_scheduled_check(
     }
 }
 
+pub fn weekly_reminders(
+    profiles: &[Profile], cache: &mut QuotaCache, settings: &AppSettings, now: DateTime<Utc>,
+) -> Option<String> {
+    if !settings.weekly_reminder { return None; }
+    let mut lines = Vec::new();
+    for p in profiles {
+        if p.info.auth_kind != "oauth" || settings.archived.contains(&p.id) || settings.muted(p.id) {
+            continue;
+        }
+        let Some(entry) = cache.get_mut(p.provider, p.id) else { continue };
+        if entry.error.is_some() || cache::stale(&entry.report, now) { continue; }
+        for w in entry.report.state.counted_windows() {
+            let Some(reset) = w.reset_at else { continue };
+            if w.kind() != crate::quota::WindowKind::Weekly
+                || !(settings.weekly_remaining_percent as f32..=100.).contains(&w.remaining_percent)
+                || reset <= now || reset - now > Duration::hours(settings.weekly_hours.into()) {
+                continue;
+            }
+            let group = w.group.as_deref().unwrap_or_default();
+            if entry.weekly_resets.get(group).is_some_and(|last| (reset - *last).abs() <= Duration::hours(1)) {
+                continue;
+            }
+            entry.weekly_resets.insert(group.into(), reset);
+            let local = reset.with_timezone(&Local);
+            let today = now.with_timezone(&Local).date_naive();
+            let time = local.format("%H:%M");
+            let when = if local.date_naive() == today { time.to_string() }
+                else if Some(local.date_naive()) == today.succ_opt() { tr!("weekly.tomorrow", time = time) }
+                else { local.format("%H:%M %d/%m").to_string() };
+            let name = if settings.privacy { crate::cockpit::alias(p.id) }
+                else { crate::logs::mask_secrets(p.display_name()) };
+            lines.push(tr!("weekly.body", name = crate::tray::truncate_utf16_str(&name, 44),
+                percent = format!("{:.0}", w.remaining_percent), when = when));
+        }
+    }
+    if lines.is_empty() { return None; }
+    // Leave room in NOTIFYICONDATA for the overflow count.
+    let mut body = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 { body.push('\n'); }
+        if body.encode_utf16().count() + line.encode_utf16().count() > 225 {
+            body.push_str(&tr!("weekly.more", count = lines.len() - i));
+            break;
+        }
+        body.push_str(line);
+    }
+    Some(body)
+}
+
 pub fn format_low_quota_alert(alert: &LowQuotaAlert) -> (String, String) {
     let title = tr!("scheduler.alert", tool = alert.provider.display_name());
     let reset_part = alert
@@ -352,6 +401,66 @@ mod tests {
                 limit_reached: false,
             })
         }
+    }
+
+    #[test]
+    fn weekly_batch_skips_ineligible_and_failed_checks() {
+        let now = DateTime::from_timestamp(1800000000, 0).unwrap();
+        let mut cache = QuotaCache::default();
+        let mut settings = AppSettings::default();
+        let profiles = ["Alpha", "Bravo", "Old", "Failed", "Unknown", "Archived", "Muted", "Key"]
+            .map(|name| make_profile(ProviderId::Codex, name, if name == "Key" { "api_key" } else { "oauth" }));
+        settings.archived.insert(profiles[5].id);
+        settings.groups.insert(profiles[6].id, "quiet".into());
+        settings.quota_policy.rules.insert("quiet".into(), serde_json::from_str(
+            r#"{"mode":"automatic","strategy":"pace","threshold":30,"muted":true}"#
+        ).unwrap());
+        for p in &profiles {
+            let mut r = report(now, &[62.]);
+            let QuotaState::Ok { windows, .. } = &mut r.state else { unreachable!() };
+            windows[0].kind = Some(crate::quota::WindowKind::Weekly);
+            if p.name == "Unknown" { windows[0].reset_at = None; }
+            if p.name == "Old" { r.fetched_at -= Duration::hours(2); }
+            cache.record(p.provider, p.id, r);
+            if p.name == "Failed" {
+                cache.record(p.provider, p.id, QuotaReport::now(QuotaState::Error(String::new())));
+            }
+        }
+        settings.weekly_reminder = false;
+        assert!(weekly_reminders(&profiles, &mut cache, &settings, now).is_none());
+        settings.weekly_reminder = true;
+        let body = weekly_reminders(&profiles, &mut cache, &settings, now).unwrap();
+        assert_eq!(body.lines().count(), 2);
+        assert!(body.contains("Alpha") && body.contains("Bravo"));
+        assert!(weekly_reminders(&profiles, &mut cache, &settings, now).is_none());
+    }
+
+    #[test]
+    fn weekly_cycles_and_counted_groups() {
+        let now = DateTime::from_timestamp(1800000000, 0).unwrap();
+        let p = make_profile(ProviderId::Agy, "hidden@example.test", "oauth");
+        let settings = AppSettings { privacy: true, ..Default::default() };
+        let mut cache = QuotaCache::default();
+        let check = |cache: &mut QuotaCache, at, minutes, pct| {
+            let mut r = report(at, &[pct, 95.]);
+            let QuotaState::Ok { windows, .. } = &mut r.state else { unreachable!() };
+            for (i, w) in windows.iter_mut().enumerate() {
+                w.group = Some(i.to_string());
+                w.kind = Some(crate::quota::WindowKind::Weekly);
+                w.reset_at = Some(at + Duration::minutes(if i == 0 { minutes } else { 60 }));
+            }
+            cache.record(p.provider, p.id, r);
+            weekly_reminders(std::slice::from_ref(&p), cache, &settings, at)
+        };
+        assert!(check(&mut cache, now, 1441, 40.).is_none());
+        assert!(check(&mut cache, now, 1440, 39.).is_none());
+        let line = check(&mut cache, now, 1440, 40.).unwrap();
+        assert!(line.contains(&crate::cockpit::alias(p.id)) && !line.contains("hidden"));
+        cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
+        for minutes in [1440, 1380] {
+            assert!(check(&mut cache, now, minutes, 62.).is_none());
+        }
+        assert!(check(&mut cache, now + Duration::days(7), 1440, 62.).is_some());
     }
 
     #[test]

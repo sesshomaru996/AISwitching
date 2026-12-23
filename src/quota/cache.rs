@@ -16,6 +16,8 @@ pub struct Entry {
     pub error: Option<QuotaReport>,
     #[serde(default)]
     pub history: super::history::History,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub weekly_resets: HashMap<String, DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cli_plan: bool,
 }
@@ -85,6 +87,10 @@ impl QuotaCache {
         self.0.get(&pid)?.get(&id)
     }
 
+    pub fn get_mut(&mut self, pid: ProviderId, id: Uuid) -> Option<&mut Entry> {
+        self.0.get_mut(&pid)?.get_mut(&id)
+    }
+
     pub fn remove(&mut self, pid: ProviderId, id: Uuid) {
         if let Some(rows) = self.0.get_mut(&pid) {
             rows.remove(&id);
@@ -122,9 +128,11 @@ impl QuotaCache {
                 return;
             }
         }
-        let mut history = rows.remove(&id).map(|e| e.history).unwrap_or_default();
+        let (mut history, mut weekly_resets) = rows.remove(&id)
+            .map(|e| (e.history, e.weekly_resets)).unwrap_or_default();
+        weekly_resets.retain(|_, reset| *reset >= report.fetched_at - Duration::hours(1));
         history.record(&report);
-        rows.insert(id, Entry { report, error: None, history, cli_plan: pid == ProviderId::Agy });
+        rows.insert(id, Entry { report, error: None, history, weekly_resets, cli_plan: pid == ProviderId::Agy });
     }
 }
 

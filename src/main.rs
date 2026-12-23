@@ -2006,6 +2006,17 @@ impl App {
                                     t("p4.low_alert"),
                                     None,
                                 );
+                                ui_theme::toggle_row(ui, &mut settings.weekly_reminder, t("weekly.enable"), None);
+                                if settings.weekly_reminder {
+                                    for (label, value, range) in [
+                                        (t("weekly.remaining"), &mut settings.weekly_remaining_percent, 10..=90),
+                                        (t("weekly.hours"), &mut settings.weekly_hours, 6..=72),
+                                    ] {
+                                        let labels: Vec<_> = range.map(|n| (n, n.to_string())).collect();
+                                        let choices: Vec<_> = labels.iter().map(|(n, s)| (*n, s.as_str())).collect();
+                                        ui_theme::select(ui, label, value, &choices);
+                                    }
+                                }
                                 ui_theme::toggle_row(
                                     ui,
                                     &mut settings.tray_alert_icon,

@@ -59,6 +59,9 @@ pub struct AppSettings {
     pub quota_interval_minutes: u32,
     pub claude_refresh_mode: ClaudeRefreshMode,
     pub quota_check_scope: QuotaCheckScope,
+    pub weekly_reminder: bool,
+    pub weekly_remaining_percent: u8,
+    pub weekly_hours: u8,
     pub low_quota_alert_enabled: bool,
     pub low_quota_threshold_percent: u8,
     pub minimize_to_tray_on_close: bool,
@@ -144,6 +147,9 @@ impl Default for AppSettings {
             quota_interval_minutes: 15,
             claude_refresh_mode: ClaudeRefreshMode::default(),
             quota_check_scope: QuotaCheckScope::ActiveOnly,
+            weekly_reminder: true,
+            weekly_remaining_percent: 40,
+            weekly_hours: 24,
             low_quota_alert_enabled: true,
             low_quota_threshold_percent: 15,
             minimize_to_tray_on_close: true,
@@ -163,6 +169,8 @@ impl AppSettings {
         if !ALLOWED_INTERVALS.contains(&self.quota_interval_minutes) {
             self.quota_interval_minutes = 15;
         }
+        self.weekly_remaining_percent = self.weekly_remaining_percent.clamp(10, 90);
+        self.weekly_hours = self.weekly_hours.clamp(6, 72);
         self.low_quota_threshold_percent = self.low_quota_threshold_percent.clamp(1, 95);
     }
 }

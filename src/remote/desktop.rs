@@ -37,6 +37,7 @@ fn public_settings(s: &settings::AppSettings) -> Value {
     json!({"language":s.language,"theme":s.theme,"privacy":s.privacy,"compact":s.compact,
         "auto_check_quota":s.auto_check_quota,"quota_interval_minutes":s.quota_interval_minutes,
         "quota_check_scope":s.quota_check_scope,"low_quota_alert_enabled":s.low_quota_alert_enabled,
+        "weekly_reminder":s.weekly_reminder,"weekly_remaining_percent":s.weekly_remaining_percent,"weekly_hours":s.weekly_hours,
         "low_quota_threshold_percent":s.low_quota_threshold_percent,"session_notifications_enabled":s.session_notifications_enabled,
         "session_alerts":s.session_alerts,"switch_policy":s.switch_policy,"quota_strategy":s.quota_policy.strategy,
         "remote":{"claude_permission_mode":s.remote.claude_permission_mode,"codex_sandbox":s.remote.codex_sandbox,"agy_mode":s.remote.agy_mode}})
@@ -67,6 +68,7 @@ fn settings_patch(s: &settings::AppSettings, patch: Value) -> Result<settings::A
     }
     let next: settings::AppSettings = serde_json::from_value(full).map_err(|_| "invalid settings value")?;
     if !settings::ALLOWED_INTERVALS.contains(&next.quota_interval_minutes) || !(1..=95).contains(&next.low_quota_threshold_percent)
+        || !(10..=90).contains(&next.weekly_remaining_percent) || !(6..=72).contains(&next.weekly_hours)
         || !["default", "acceptEdits", "plan", "bypassPermissions"].contains(&next.remote.claude_permission_mode.as_str())
         || !["read-only", "workspace-write", "danger-full-access"].contains(&next.remote.codex_sandbox.as_str())
         || !["accept-edits", "auto", "plan"].contains(&next.remote.agy_mode.as_str()) { return Err("invalid settings value"); }
@@ -208,6 +210,11 @@ mod tests {
         assert!(!public_settings(&original).to_string().contains("secret-fixture"));
         assert!(settings_patch(&original, json!({"remote":{"token":"replacement"}})).is_err());
         assert!(settings_patch(&original, json!({"quota_interval_minutes":1})).is_err());
+        assert!(settings_patch(&original, json!({"weekly_hours":73})).is_err());
+        assert!(settings_patch(&original, json!({"weekly_remaining_percent":9})).is_err());
+        let reminder = json!({"weekly_reminder":false, "weekly_hours":6, "weekly_remaining_percent":90});
+        let updated = public_settings(&settings_patch(&original, reminder.clone()).unwrap());
+        for (key, value) in reminder.as_object().unwrap() { assert_eq!(&updated[key], value); }
         assert!(settings_patch(&original, json!({"quota_policy":{"mode":"automatic"}})).is_err());
         assert!(settings_patch(&original, json!({"quota_strategy":"bogus"})).is_err());
         let routed = settings_patch(&original, json!({"quota_strategy":"pace"})).unwrap();

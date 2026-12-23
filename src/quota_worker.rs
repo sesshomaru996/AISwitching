@@ -129,6 +129,18 @@ pub(super) fn run_scheduled_tick(
     tray: &Arc<Mutex<Option<TrayHandle>>>,
     ctx: &egui::Context,
 ) {
+    // Evaluate together after all provider queues drain, including fresh reports after restart.
+    if tray.lock().unwrap().is_some() {
+        let mut guard = core.lock().unwrap();
+        let AppCore { vault, quotas, settings, quota_loading, .. } = &mut *guard;
+        if quota_loading.is_empty()
+            && let Some(body) = scheduler::weekly_reminders(vault.profiles(), quotas, settings, Utc::now())
+        {
+            guard.save_quotas();
+            drop(guard);
+            show_tray_balloon(tray, t("weekly.title"), &body, false);
+        }
+    }
     enqueue_checks(core, tray, ctx, true);
 }
 
