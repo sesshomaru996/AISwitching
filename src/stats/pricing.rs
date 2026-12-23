@@ -154,8 +154,8 @@ impl Pricing {
     pub fn controls(&mut self, ui: &mut egui::Ui, automatic: &mut bool, rates: &mut Vec<Rate>) {
         use crate::i18n::t;
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(automatic, t("stats.prices_auto"));
-            if ui.add_enabled(self.in_flight.is_none(), egui::Button::new(t("stats.prices_fetch"))).clicked()
+            crate::ui_theme::check(ui, automatic, t("stats.prices_auto"));
+            if ui.add_enabled(self.in_flight.is_none(), crate::ui_theme::button_widget(t("stats.prices_fetch"))).clicked()
             {
                 self.refresh(ui.ctx());
             }
@@ -178,7 +178,7 @@ impl Pricing {
                         if !name.to_lowercase().contains(&query) { continue; }
                         let exists = rates.iter().any(|r| r.catalog_missing.is_some() && r.prefix == *name);
                         let values = prices.map(|v| v.map_or_else(|| "—".into(), |p| p.to_string()));
-                        if ui.add_enabled(!exists, egui::Button::new(format!("{name}   {}", values.join(" / ")))).clicked() {
+                        if ui.add_enabled(!exists, crate::ui_theme::button_widget(format!("{name}   {}", values.join(" / ")))).clicked() {
                             rates.push(catalog.copy_rate(name));
                         }
                     }

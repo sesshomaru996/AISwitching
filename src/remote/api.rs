@@ -1139,3 +1139,21 @@ pub(super) mod tests {
 
 
 
+
+#[cfg(test)]
+impl RemoteServer {
+    pub fn is_fixture(&self) -> bool {
+        self.threads.is_empty()
+    }
+    pub fn fixture(devices: Devices) -> Self {
+        Self {
+            stop: Default::default(),
+            threads: vec![],
+            address: "192.0.2.10:8080".parse().unwrap(),
+            pairing: Default::default(),
+            pair_role: Role::Viewer,
+            devices: Arc::new(Mutex::new(devices)),
+            terminal_link: Default::default(),
+        }
+    }
+}

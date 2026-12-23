@@ -319,7 +319,7 @@ fn compact_rows_and_controls_preserve_hit_targets() {
                 );
                 assert!((search.interact_rect.width() - width).abs() < 1.);
                 ui.horizontal(|ui| {
-                    let combo = egui::ComboBox::from_id_salt("align")
+                    let combo = crate::ui_theme::combo("align")
                         .selected_text(label)
                         .show_ui(ui, |_| {})
                         .response;
@@ -385,4 +385,31 @@ fn rail_hit_area_selects_and_exposes_a_focus_ring() {
         }
     }
     assert_eq!(selected, 1);
+}
+#[test]
+fn desktop_controls_are_shared() {
+    sources(Path::new("src"), &|path, compact| {
+        // components.rs owns dialog_frame and the narrow detail overlay (a modal side sheet).
+        if path.ends_with("ui/components.rs") {
+            return;
+        }
+
+        for item in [
+            "Window", "Modal", "Button", "ComboBox", "TextEdit", "Checkbox",
+        ] {
+            assert!(
+                !compact.contains(&format!("egui::{item}")),
+                "{}: {item}",
+                path
+            );
+        }
+        for item in [
+            "checkbox",
+            "button",
+            "text_edit_singleline",
+            "text_edit_multiline",
+        ] {
+            assert!(!compact.contains(&format!(".{item}(")), "{}: {item}", path);
+        }
+    });
 }

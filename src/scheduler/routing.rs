@@ -73,12 +73,12 @@ fn selection_ui(ui: &mut egui::Ui, mode: &mut SwitchMode, strategy: &mut Strateg
             (SwitchMode::Confirm, t("scheduler.confirm")),
             (SwitchMode::Automatic, t("scheduler.automatic")),
         ] {
-            crate::ui_theme::segmented_pill(ui, mode, value, label);
+            crate::ui_theme::segment(ui, mode, value, label);
         }
     });
     if *mode != SwitchMode::Manual {
         ui.add_space(4.0);
-        egui::ComboBox::from_id_salt("strategy")
+        crate::ui_theme::combo("strategy")
             .selected_text(strategy.label())
             .show_ui(ui, |ui| {
                 use Strategy::*;
@@ -127,7 +127,7 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
         .collect();
     if !groups.is_empty() {
         ui.add_space(6.0);
-        crate::ui_theme::inset_box(ui, |ui| {
+        ui.scope(|ui| {
             ui.collapsing(t("route.groups"), |ui| {
                 for name in groups {
                     group_controls(ui, policy, name, settings.low_quota_threshold_percent);
@@ -142,15 +142,14 @@ pub fn settings_ui(ui: &mut egui::Ui, settings: &mut AppSettings, profiles: &[Pr
             .any(|r| r.mode == SwitchMode::Automatic);
     if auto {
         ui.add_space(4.0);
-        crate::ui_theme::banner(
+        crate::ui_theme::notice_actions(
             ui,
             crate::ui_theme::Tone::Info,
             t("scheduler.optin"),
-            |_| {},
-        );
+            None,None);
     }
     ui.add_space(6.0);
-    crate::ui_theme::inset_box(ui, |ui| {
+    ui.scope(|ui| {
         egui::CollapsingHeader::new(t("route.order"))
             .default_open(auto)
             .show(ui, |ui| {
@@ -602,7 +601,7 @@ pub fn pool(core: &AppCore, pid: ProviderId) -> Option<Pool> {
 fn group_controls(ui: &mut egui::Ui, policy: &mut super::Policy, name: &String, threshold: u8) {
     ui.push_id(name, |ui| {
         let mut enabled = policy.rules.contains_key(name);
-        if ui.checkbox(&mut enabled, name.as_str()).changed() {
+        if crate::ui_theme::check(ui, &mut enabled, name.as_str()).changed() {
             if enabled {
                 policy.rules.insert(
                     name.clone(),
@@ -625,7 +624,7 @@ fn group_controls(ui: &mut egui::Ui, policy: &mut super::Policy, name: &String, 
                         .suffix("%")
                         .text(t("desk.low")),
                 );
-                ui.checkbox(&mut rule.muted, t("route.mute"));
+                crate::ui_theme::check(ui, &mut rule.muted, t("route.mute"));
             });
         }
     });
@@ -646,7 +645,7 @@ fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Pro
                 policy.priorities.insert(id, priority);
             }
             let mut manual = policy.manual_only.contains(&id);
-            if ui.checkbox(&mut manual, t("scheduler.manual")).changed() {
+            if crate::ui_theme::check(ui, &mut manual, t("scheduler.manual")).changed() {
                 if manual {
                     policy.manual_only.insert(id);
                     policy.allowed.remove(&id);
@@ -656,8 +655,7 @@ fn profile_controls(ui: &mut egui::Ui, policy: &mut super::Policy, profile: &Pro
             }
             if auto && profile.provider != ProviderId::Agy && !manual {
                 let mut selected = policy.allowed.contains(&id);
-                if ui
-                    .checkbox(&mut selected, t("scheduler.automatic"))
+                if crate::ui_theme::check(ui, &mut selected, t("scheduler.automatic"))
                     .changed()
                 {
                     if selected {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui_theme::{self, segmented_pill};
+use crate::ui_theme::{self, segment};
 
 enum Action {
     Sessions(HashSet<u64>),
@@ -8,23 +8,108 @@ enum Action {
 }
 
 impl Dashboard {
-    pub fn show(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
+    pub fn title(&self) -> String {
+        match self.filter.span {
+            1 => translate("p4.days7").into(),
+            2 => translate("p4.days30").into(),
+            3 => translate("p4.days90").into(),
+            i => format!("{} · {}", translate("main.stats"), period_names()[i]),
+        }
+    }
+    pub fn history_width(&self) -> f32 {
+        if self.back.is_empty() { 0. } else { 120. }
+    }
+    pub fn inline_toolbar(&self, ui: &Ui) -> bool {
+        ui.ctx().screen_rect().width() >= 1180. + self.history_width()
+    }
+    pub fn toolbar(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
+        let mut f = self.filter.clone();
+
         ui.horizontal_wrapped(|ui| {
-            if !self.back.is_empty() && ui.button(translate("stats.back")).clicked() {
-                (self.filter, self.page) = self.back.pop().unwrap();
+            if !self.back.is_empty() && ui_theme::button(ui, translate("stats.back")).clicked() {
+                (f, self.page) = self.back.pop().unwrap();
+                self.filter = f.clone();
             }
-            if ui.add_enabled(self.rx.is_none(), egui::Button::new(translate("stats.refresh"))).clicked() {
-                self.start(core);
+            let names = period_names();
+            ui_theme::combo("period")
+                .selected_text(names[f.span])
+                .show_ui(ui, |ui| {
+                    for i in [0, 1, 2, 6, 3, 4, 5] {
+                        if ui.selectable_value(&mut f.span, i, names[i]).clicked() {
+                            f.by = usize::from(i != 0);
+                        }
+                    }
+                });
+            dimension(ui, &mut f, &self.data, self.privacy, 0);
+            if ui_theme::button(ui, translate("stats.budgets")).clicked() {
+                self.page = 7;
             }
-            if self.rx.is_some() {
-                crate::ui_theme::loading_state(ui);
+            if !self.privacy && self.page != 7 {
+                if ui_theme::button(ui, &tr!("stats.export", ext = "CSV")).clicked() {
+                    self.export = Some("CSV");
+                }
+                ui.menu_button("▾", |ui| {
+                    if ui_theme::button(ui, &tr!("stats.export", ext = "JSON")).clicked() {
+                        self.export = Some("JSON");
+                        ui.close_menu();
+                    }
+                });
             }
-            if !self.privacy {
-                ui.small(&self.status);
-            }
+            ui.menu_button(translate("seven.filter"), |ui| {
+                ui.set_width(310.);
+                filter_bar(ui, &mut f, &self.data, self.privacy);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.rx.is_none(),
+                            ui_theme::button_widget(translate("stats.refresh")),
+                        )
+                        .clicked()
+                    {
+                        self.start(core);
+                    }
+                    if ui_theme::button(ui, translate("desk.pricing")).clicked() {
+                        self.prices_open = true;
+                        ui.close_menu();
+                    }
+                });
+            });
         });
-        ui.horizontal_wrapped(|ui| {
-            for (i, name) in [
+        self.navigate(f);
+    }
+    pub fn show(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
+        egui::ScrollArea::vertical()
+            .id_salt(("analytics", self.page))
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.content(ui, core));
+    }
+    fn content(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
+        if !self.inline_toolbar(ui) {
+            self.toolbar(ui, core);
+        }
+        let f = &mut self.filter;
+        if f.span == 5 {
+            ui.horizontal_wrapped(|ui| {
+                for s in &mut f.dates {
+                    ui.add(
+                        ui_theme::input(ui, s)
+                            .desired_width(116.)
+                            .hint_text(translate("stats.date_hint")),
+                    );
+                }
+            });
+        }
+        if self.rx.is_some() {
+            ui_theme::loading_state(ui);
+        }
+        if !self.privacy && !self.status.is_empty() {
+            ui.small(&self.status);
+        }
+        ui_theme::tabs(
+            ui,
+            &mut self.page,
+            &[
                 translate("stats.overview"),
                 translate("stats.model"),
                 translate("stats.project"),
@@ -33,73 +118,88 @@ impl Dashboard {
                 translate("stats.activity"),
                 translate("stats.sessions"),
                 translate("stats.budgets"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                segmented_pill(ui, &mut self.page, i, name);
-            }
-        });
-        ui.add_space(4.);
-        egui::ScrollArea::vertical().id_salt(("analytics", self.page)).auto_shrink([false, false])
-            .show(ui, |ui| self.content(ui, core));
-    }
-
-    fn content(&mut self, ui: &mut Ui, core: &Arc<Mutex<AppCore>>) {
-        ui.spacing_mut().item_spacing.y = 9.;
+                translate("stats.detail"),
+            ],
+        );
+        let export = self.export.take();
         if self.page == 7 {
-            panel(ui, translate("stats.budgets"), |ui| self.budgets.show(ui, &self.data, self.privacy));
+            panel(ui, translate("stats.budgets"), |ui| {
+                self.budgets.show(ui, &self.data, self.privacy)
+            });
             return;
-        }
-        let mut f = self.filter.clone();
-        ui_theme::inset_box(ui, |ui| filter_bar(ui, &mut f, &self.data, self.privacy));
-        if self.filter.dates != f.dates && self.filter.span == 5 {
-            self.filter = f;
-        } else {
-            self.navigate(f);
         }
         let today = Local::now().date_naive();
         let Some(range) = self.filter.range(today) else {
             ui.colored_label(ui.visuals().error_fg_color, translate("stats.date_error"));
             return;
         };
-        let key = (self.filter.clone(), today, core.lock().unwrap().settings.prices.clone());
+        let key = (
+            self.filter.clone(),
+            today,
+            core.lock().unwrap().settings.prices.clone(),
+        );
         if self.cached.as_ref() != Some(&key) {
-            self.report =
-                Report::build(&self.data, &self.filter, |model, n| self.pricing.price(&key.2, model, n), range);
+            self.report = Report::build(
+                &self.data,
+                &self.filter,
+                |model, n| self.pricing.price(&key.2, model, n),
+                range,
+            );
             self.cached = Some(key);
         }
         let r = &self.report;
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_theme::mono(tr!("stats.range", start = range.0, end = range.1)).small());
-            if self.privacy {
-                ui.small(translate("stats.private"));
-            } else {
-                for ext in ["CSV", "JSON"] {
-                    if ui.button(tr!("stats.export", ext = ext)).clicked() {
-                        let path = self.root.join(format!(
-                            "stats-{}.{}",
-                            Local::now().format("%Y%m%d-%H%M%S-%f"),
-                            ext.to_lowercase()
-                        ));
-                        self.status =
-                            match r.bytes(ext == "JSON").and_then(|b| fsutil::atomic_write(&path, &b)) {
-                                Ok(()) => tr!("stats.saved", path = path.display()),
-                                Err(e) => tr!("stats.export_error", error = e),
-                            };
-                    }
-                }
-            }
-        });
+        if self.privacy {
+            ui.small(translate("stats.private"));
+        } else if let Some(ext) = export {
+            let path = self.root.join(format!(
+                "stats-{}.{}",
+                Local::now().format("%Y%m%d-%H%M%S-%f"),
+                ext.to_lowercase()
+            ));
+            self.status = match r
+                .bytes(ext == "JSON")
+                .and_then(|b| fsutil::atomic_write(&path, &b))
+            {
+                Ok(()) => tr!("stats.saved", path = path.display()),
+                Err(e) => tr!("stats.export_error", error = e),
+            };
+        }
         if r.total.sessions.is_empty() {
-            ui.label(if self.rx.is_some() { translate("stats.search") } else { translate("stats.empty") });
+            ui.label(if self.rx.is_some() {
+                translate("stats.search")
+            } else {
+                translate("stats.empty")
+            });
             return;
         }
         let mut metric = self.metric;
         let mut by = self.filter.by;
         let mut desc = self.desc;
-        kpis(ui, r, &mut metric, &mut action);
+        if self.page == 0 {
+            kpis(ui, r, &mut metric);
+            if by == 1 {
+                daily(ui, r, metric, range, &mut action);
+            } else {
+                trend_card(ui, r, metric, self.privacy, &mut action);
+            }
+            ui.add_space(16.);
+            if ui.available_width() >= 800. {
+                ui.spacing_mut().item_spacing.x = 40.;
+                ui.columns(2, |cols| {
+                    ranks(&mut cols[0], r, 0, self.privacy, &mut action);
+                    ranks(&mut cols[1], r, 3, self.privacy, &mut action);
+                });
+                ui.spacing_mut().item_spacing.x = ui_theme::SM;
+            } else {
+                for dim in [0, 3] {
+                    ranks(ui, r, dim, self.privacy, &mut action);
+                }
+            }
+            ui.small(translate("stats.not_bill"));
+        }
+        ui.label(ui_theme::mono(tr!("stats.range", start = range.0, end = range.1)).small());
+        totals(ui, r, &mut action);
         ui.horizontal_wrapped(|ui| {
             select(ui, translate("stats.chart"), &mut metric, &metrics());
             select(
@@ -115,21 +215,30 @@ impl Dashboard {
                 ],
             );
             if self.page != 5 {
-                segmented_pill(ui, &mut desc, true, translate("stats.desc"));
-                segmented_pill(ui, &mut desc, false, translate("stats.asc"));
+                segment(ui, &mut desc, true, translate("stats.desc"));
+                segment(ui, &mut desc, false, translate("stats.asc"));
             }
         });
         match self.page {
-            0 => {
+            0 => {}
+            8 => {
                 trend_card(ui, r, metric, self.privacy, &mut action);
                 if ui.available_width() >= 770. {
                     ui.columns(2, |cols| {
-                        panel(&mut cols[0], translate("stats.composition"), |ui| composition(ui, &r.total.n));
-                        panel(&mut cols[1], translate("stats.insights"), |ui| insights(ui, r, self.privacy, &mut action));
+                        panel(&mut cols[0], translate("stats.composition"), |ui| {
+                            composition(ui, &r.total.n)
+                        });
+                        panel(&mut cols[1], translate("stats.insights"), |ui| {
+                            insights(ui, r, self.privacy, &mut action)
+                        });
                     });
                 } else {
-                    panel(ui, translate("stats.composition"), |ui| composition(ui, &r.total.n));
-                    panel(ui, translate("stats.insights"), |ui| insights(ui, r, self.privacy, &mut action));
+                    panel(ui, translate("stats.composition"), |ui| {
+                        composition(ui, &r.total.n)
+                    });
+                    panel(ui, translate("stats.insights"), |ui| {
+                        insights(ui, r, self.privacy, &mut action)
+                    });
                 }
                 let count = if ui.available_width() >= 1020. { 3 } else { 1 };
                 for group in [2, 3, 0].chunks(count) {
@@ -140,8 +249,12 @@ impl Dashboard {
                     });
                 }
             }
-            5 => panel(ui, translate("stats.activity"), |ui| activity(ui, r, self.metric, range, &mut action)),
-            6 => panel(ui, translate("stats.sessions"), |ui| self.session_list(ui, &mut action)),
+            5 => panel(ui, translate("stats.activity"), |ui| {
+                activity(ui, r, self.metric, range, &mut action)
+            }),
+            6 => panel(ui, translate("stats.sessions"), |ui| {
+                self.session_list(ui, &mut action)
+            }),
             _ => {
                 self.ranking(ui, [2, 3, 1, 0][self.page - 1], core, &mut action);
                 trend_card(ui, r, metric, self.privacy, &mut action);
@@ -155,10 +268,13 @@ impl Dashboard {
             });
         }
         ui.collapsing(translate("stats.notes"), |ui| {
-            ui.label(crate::ui_theme::mono(tr!(
-                "stats.avg",
-                seconds = r.total.n.seconds / r.total.sessions.len().max(1) as u64
-            )).small());
+            ui.label(
+                crate::ui_theme::mono(tr!(
+                    "stats.avg",
+                    seconds = r.total.n.seconds / r.total.sessions.len().max(1) as u64
+                ))
+                .small(),
+            );
             ui.small(translate("stats.agy_note"));
             ui.small(translate("stats.estimate"));
         });
@@ -167,8 +283,11 @@ impl Dashboard {
         self.desc = desc;
         match action {
             Some(Action::Sessions(ids)) => {
-                self.open_sessions =
-                    Some(ids.iter().filter_map(|id| self.data.paths.get(id).cloned()).collect());
+                self.open_sessions = Some(
+                    ids.iter()
+                        .filter_map(|id| self.data.paths.get(id).cloned())
+                        .collect(),
+                );
             }
             Some(Action::Account(id)) => self.open_account = Some(id),
             Some(Action::Filter(i, name)) => {
@@ -220,7 +339,7 @@ impl Dashboard {
                                             entry.age(Utc::now())
                                         )).small());
                                     }
-                                    if ui.button(translate("stats.open_account")).clicked() {
+                                    if crate::ui_theme::button(ui, translate("stats.open_account")).clicked() {
                                         *action = Some(Action::Account(id));
                                     }
                                 }
@@ -311,11 +430,11 @@ fn paginate(ui: &mut Ui, id: impl std::hash::Hash, count: usize, size: usize) ->
     let pages = count.div_ceil(size);
     let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages - 1);
     ui.horizontal(|ui| {
-        if ui.add_enabled(page > 0, egui::Button::new("←")).clicked() {
+        if ui.add_enabled(page > 0, crate::ui_theme::button_widget("←")).clicked() {
             page -= 1;
         }
         ui.label(crate::ui_theme::mono(format!("{} / {pages}", page + 1)));
-        if ui.add_enabled(page + 1 < pages, egui::Button::new("→")).clicked() {
+        if ui.add_enabled(page + 1 < pages, crate::ui_theme::button_widget("→")).clicked() {
             page += 1;
         }
     });
@@ -323,86 +442,89 @@ fn paginate(ui: &mut Ui, id: impl std::hash::Hash, count: usize, size: usize) ->
     page * size..((page + 1) * size).min(count)
 }
 
+fn period_names() -> [&'static str; 7] {
+    [
+        "stats.today",
+        "stats.days7",
+        "stats.days30",
+        "stats.days90",
+        "stats.this_year",
+        "stats.custom",
+        "stats.this_month",
+    ]
+    .map(translate)
+}
+fn dimension(ui: &mut Ui, f: &mut Filter, d: &Data, privacy: bool, i: usize) {
+    let s = &mut f.selected[i];
+    let profile = f.profile.filter(|_| i == 1);
+    let selected = profile
+        .and_then(|id| {
+            d.ids
+                .iter()
+                .find(|(_, v)| **v == id)
+                .map(|(k, _)| k.as_str())
+        })
+        .unwrap_or(s);
+    let text = if selected.is_empty() {
+        if i == 0 {
+            translate("stats.all_tools").into()
+        } else {
+            dimensions()[i].to_string()
+        }
+    } else {
+        display(selected, privacy && i != 0)
+    };
+    crate::ui_theme::combo(("filters", i))
+        .selected_text(text)
+        .width(126.)
+        .truncate()
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(
+                    s.is_empty() && profile.is_none(),
+                    tr!("stats.all", dimension = dimensions()[i]),
+                )
+                .clicked()
+            {
+                s.clear();
+                if i == 1 {
+                    f.profile = None;
+                }
+            }
+            for v in &d.choices[i] {
+                if ui
+                    .selectable_label(
+                        s == v || profile.is_some_and(|id| d.ids.get(v) == Some(&id)),
+                        display(v, privacy && i != 0),
+                    )
+                    .clicked()
+                {
+                    s.clone_from(v);
+                    if i == 1 {
+                        f.profile = None;
+                    }
+                }
+            }
+        });
+}
 fn filter_bar(ui: &mut Ui, f: &mut Filter, d: &Data, privacy: bool) {
     ui.horizontal_wrapped(|ui| {
-        for (i, name) in [
-            (0, translate("stats.today")),
-            (1, translate("stats.days7")),
-            (2, translate("stats.days30")),
-            (6, translate("stats.this_month")),
-            (3, translate("stats.days90")),
-            (4, translate("stats.this_year")),
-            (5, translate("stats.custom")),
-        ] {
-            if segmented_pill(ui, &mut f.span, i, name) {
-                f.by = usize::from(i != 0);
-            }
+        for i in 1..4 {
+            dimension(ui, f, d, privacy, i);
         }
-        if f.span == 5 {
-            for s in &mut f.dates {
-                ui.add(
-                    crate::ui_theme::input(ui, s)
-                        .desired_width(92.)
-                        .hint_text(translate("stats.date_hint")),
-                );
-            }
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        for (i, s) in f.selected.iter_mut().enumerate() {
-            let profile = f.profile.filter(|_| i == 1);
-            let selected = profile
-                .and_then(|id| d.ids.iter().find(|(_, v)| **v == id).map(|(k, _)| k.as_str()))
-                .unwrap_or(s);
-            let text = if selected.is_empty() {
-                dimensions()[i].to_string()
-            } else {
-                display(selected, privacy && i != 0)
-            };
-            egui::ComboBox::from_id_salt(("filters", i))
-                .selected_text(text)
-                .width(126.)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(
-                            s.is_empty() && profile.is_none(),
-                            tr!("stats.all", dimension = dimensions()[i]),
-                        )
-                        .clicked()
-                    {
-                        s.clear();
-                        if i == 1 {
-                            f.profile = None;
-                        }
-                    }
-                    for v in &d.choices[i] {
-                        if ui
-                            .selectable_label(
-                                s == v || profile.is_some_and(|id| d.ids.get(v) == Some(&id)),
-                                display(v, privacy && i != 0),
-                            )
-                            .clicked()
-                        {
-                            s.clone_from(v);
-                            if i == 1 {
-                                f.profile = None;
-                            }
-                        }
-                    }
-                });
-        }
-        if f.session.is_some() && ui.button(translate("stats.one_session")).clicked() {
+        if f.session.is_some()
+            && crate::ui_theme::button(ui, translate("stats.one_session")).clicked()
+        {
             f.session = None;
         }
-        if ui.button(translate("ui.clear_filters")).clicked() {
+        if crate::ui_theme::button(ui, translate("ui.clear_filters")).clicked() {
             *f = default_filter();
         }
     });
 }
 
 fn sessions_link(ui: &mut Ui, sum: &Sum, action: &mut Option<Action>) {
-    if ui.button(format!("{} {} ↗", sum.sessions.len(), translate("stats.sessions"))).clicked() {
+    if crate::ui_theme::button(ui, format!("{} {} ↗", sum.sessions.len(), translate("stats.sessions"))).clicked() {
         *action = Some(Action::Sessions(sum.sessions.clone()));
     }
 }
@@ -423,7 +545,8 @@ fn delta(current: Option<f64>, previous: Option<f64>) -> String {
 }
 
 fn panel(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
-    ui_theme::section_card(ui, None, title, None, |_| {}, |ui| {
+    ui_theme::section_label(ui, title);
+    ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 5.;
         content(ui);
     });
@@ -434,56 +557,240 @@ fn chart_color(ui: &Ui) -> Color32 {
     p.bar_active
 }
 
-fn kpis(ui: &mut Ui, r: &Report, metric: &mut usize, action: &mut Option<Action>) {
-    let columns = if ui.available_width() >= 780. { 4 } else if ui.available_width() >= 370. { 2 } else { 1 };
-    for row in [TOKENS, 0, 8, COST].chunks(columns) {
+fn kpis(ui: &mut Ui, r: &Report, metric: &mut usize) {
+    let columns = if ui.available_width() < 520. { 1 } else { 3 };
+    for row in [TOKENS, 0, COST].chunks(columns) {
         ui.columns(columns, |cols| {
             for (col, &i) in cols.iter_mut().zip(row) {
                 let selected = *metric == i;
                 let p = ui_theme::palette(col);
                 let accent = if p.dark { p.text_strong } else { p.accent };
-                let frame = egui::Frame::NONE.corner_radius(ui_theme::RADIUS).inner_margin(12)
-                    .fill(if selected { p.primary_soft } else { p.surface })
-                    .stroke((1., if selected { p.primary } else { p.border }));
-                let rect = frame.show(col, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    ui.add(egui::Label::new(egui::RichText::new(metrics()[i]).color(p.text)).truncate());
-                    let value = r.total.short(i);
-                    let text = ui_theme::mono(value).size(22.);
-                    ui.add(egui::Label::new(if selected { text.color(accent) } else { text }).truncate());
-                    let comparison = if r.total.value(i).is_none() {
-                        translate("stats.missing_rates").to_owned()
-                    } else if r.prior.value(i).is_none() {
-                        translate("stats.no_prior").to_owned()
+                let frame = egui::Frame::NONE
+                    .corner_radius(ui_theme::RADIUS)
+                    .inner_margin(egui::Margin::symmetric(16,14))
+                    .fill(if selected {
+                        p.row_selected
                     } else {
-                        format!("{}   ·   {}", delta(r.total.value(i), r.prior.value(i)), r.prior.short(i))
-                    };
-                    ui.add(egui::Label::new(ui_theme::mono(comparison).size(12.).color(p.text_muted)).truncate());
-                }).response.rect;
-                let response = col.interact(rect, col.id().with(("metric", i)), egui::Sense::click())
+                        egui::Color32::TRANSPARENT
+                    });
+                let rect = frame
+                    .show(col, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(metrics()[i]).color(p.text))
+                                .truncate(),
+                        );
+                        let value = r.total.short(i);
+                        let text = ui_theme::semibold(value).size(34.);
+                        ui.add(
+                            egui::Label::new(if selected { text.color(accent) } else { text })
+                                .truncate(),
+                        );
+                        let comparison = if r.total.value(i).is_none() {
+                            translate("stats.missing_rates").to_owned()
+                        } else if r.prior.value(i).is_none() {
+                            translate("stats.no_prior").to_owned()
+                        } else {
+                            format!(
+                                "{}   ·   {}",
+                                tr!("p4.period", value = r.prior.short(i)),
+                                delta(r.total.value(i), r.prior.value(i))
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(comparison)
+                                    .size(14.)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    })
+                    .response
+                    .rect;
+                let response = col
+                    .interact(rect, col.id().with(("metric", i)), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("{}: {}\n{}: {}\n{}", metrics()[i], r.total.label(i),
-                        translate("stats.previous"), r.prior.short(i), translate("stats.card_hint")));
-                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, metrics()[i]));
-                if response.clicked() { *metric = i; }
+                    .on_hover_text(format!(
+                        "{}: {}\n{}: {}\n{}",
+                        metrics()[i],
+                        r.total.label(i),
+                        translate("stats.previous"),
+                        r.prior.short(i),
+                        translate("stats.card_hint")
+                    ));
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        true,
+                        selected,
+                        metrics()[i],
+                    )
+                });
+                if response.clicked() {
+                    *metric = i;
+                }
             }
         });
     }
+}
+
+fn totals(ui: &mut Ui, r: &Report, action: &mut Option<Action>) {
     ui.horizontal_wrapped(|ui| {
         sessions_link(ui, &r.total, action);
         ui.small(translate("stats.comparison"));
         if r.total.n.tokens() > 0 {
-            ui.label(crate::ui_theme::mono(tr!(
-                "stats.coverage",
-                value = format!("{:.1}", r.total.priced as f64 / r.total.n.tokens() as f64 * 100.)
-            )).small());
+            ui.label(
+                crate::ui_theme::mono(tr!(
+                    "stats.coverage",
+                    value = format!(
+                        "{:.1}",
+                        r.total.priced as f64 / r.total.n.tokens() as f64 * 100.
+                    )
+                ))
+                .small(),
+            );
         }
-        ui.small(translate("stats.not_bill"));
     });
     ui.collapsing(translate("stats.detail"), |ui| details(ui, &r.total));
 }
 
+fn daily(
+    ui: &mut Ui,
+    r: &Report,
+    m: usize,
+    range: (NaiveDate, NaiveDate),
+    action: &mut Option<Action>,
+) {
+    let p = ui_theme::palette(ui);
+    let days = (range.1 - range.0).num_days() as usize + 1;
+
+    let height = if ui.ctx().screen_rect().height() < 620. {
+        196.
+    } else {
+        246.
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let cols = days.min((rect.width() / 3.).max(1.) as usize);
+    let step = rect.width() / cols as f32;
+    let skip = (76. / step).ceil() as usize;
+    let bottom = rect.bottom() - 26.;
+    ui.painter().hline(rect.x_range(), bottom, (1., p.divider));
+    // Keep one day per column until columns would be narrower than three pixels.
+    let mut sums: Vec<Sum> = (0..cols).map(|_| Sum::default()).collect();
+    for (date, sum) in &r.days {
+        let dst = &mut sums[(*date - range.0).num_days() as usize * cols / days];
+        dst.sessions.extend(&sum.sessions);
+        dst.n.add(sum.n);
+        dst.cost += sum.cost;
+        dst.unknown |= sum.unknown;
+    }
+    let max = sums.iter().filter_map(|v| v.value(m)).fold(0., f64::max);
+    let selected = ui
+        .data(|d| d.get_temp::<NaiveDate>(response.id))
+        .filter(|d| (range.0..=range.1).contains(d))
+        .unwrap_or(range.1);
+    for (i, sum) in sums.iter().enumerate() {
+        let date = range.0 + Duration::days((i * days).div_ceil(cols) as i64);
+        let x = rect.left() + (i as f32 + 0.5) * step;
+        let hover = response
+            .hover_pos()
+            .is_some_and(|pos| (pos.x - x).abs() < step / 2.);
+        let highlighted = if let Some(pos) = response.hover_pos() {
+            ((pos.x - rect.left()) / step) as usize == i
+        } else {
+            i == (selected - range.0).num_days() as usize * cols / days
+        };
+        let color = if highlighted { p.accent } else { p.bar_active };
+        let h = (height - 66.) * (sum.value(m).unwrap_or_default() / max.max(f64::EPSILON)) as f32;
+        let w = (step * 0.7).min(44.);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x - w / 2., bottom - h), egui::vec2(w, h)),
+            4.,
+            color,
+        );
+        if i % skip == 0 {
+            let x = x.clamp(rect.left() + 28., rect.right() - 28.);
+            for (y, text) in [
+                (bottom + 15., date.format("%d/%m").to_string()),
+                (bottom - h - 13., sum.short(m)),
+            ] {
+                ui.painter().text(
+                    egui::pos2(x, y),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::new(13., ui_theme::named("mono-medium")),
+                    if highlighted { p.text } else { p.text_muted },
+                );
+            }
+        }
+        if hover {
+            let end = range.0 + Duration::days((((i + 1) * days).div_ceil(cols) - 1) as i64);
+            let period = if date == end {
+                date.to_string()
+            } else {
+                format!("{date} – {end}")
+            };
+            response
+                .clone()
+                .on_hover_text(format!("{period} · {}", sum.label(m)));
+            if response.clicked() {
+                ui.data_mut(|d| d.insert_temp(response.id, date));
+                if !sum.sessions.is_empty() {
+                    *action = Some(Action::Sessions(sum.sessions.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn ranks(ui: &mut Ui, r: &Report, dim: usize, private: bool, action: &mut Option<Action>) {
+    let p = ui_theme::palette(ui);
+    ui_theme::section_label(
+        ui,
+        translate(if dim == 0 { "p4.tool" } else { "p4.project" }),
+    );
+    let mut rows: Vec<_> = r.details[dim].iter().collect();
+    sort(&mut rows, TOKENS, true);
+    let total = r.total.n.tokens().max(1);
+    for (name, sum) in rows.into_iter().take(5) {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.), egui::Sense::click());
+        ui.painter()
+            .hline(rect.x_range(), rect.top() - 4., (1., p.border));
+        let mut label = rect;
+        label.set_right((rect.right() - 212.).max(rect.left() + 80.));
+        ui_theme::cell(
+            ui,
+            label,
+            &display(name, private && dim != 0),
+            egui::FontId::proportional(14.),
+            p.text,
+            egui::Align2::LEFT_CENTER,
+        );
+        let mut bar = egui::Rect::from_min_size(
+            egui::pos2(label.right() + 14., rect.center().y - 4.),
+            egui::vec2(120., 8.),
+        );
+        ui.painter().rect_filled(bar, 4., p.border);
+        bar.set_width(120. * sum.n.tokens() as f32 / total as f32);
+        ui.painter().rect_filled(bar, 4., p.bar_active);
+        ui.painter().text(
+            rect.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            sum.short(TOKENS),
+            egui::FontId::monospace(14.),
+            p.text,
+        );
+        if response.clicked() {
+            *action = Some(Action::Filter(dim, name.clone()));
+        }
+    }
+}
 fn composition(ui: &mut Ui, n: &Counts) {
     if n.tokens() == 0 {
         ui.small(translate("stats.no_tokens"));
@@ -647,7 +954,7 @@ fn trend(ui: &mut Ui, r: &Report, m: usize, privacy: bool, action: &mut Option<A
         if hover {
             let band = egui::Rect::from_center_size(egui::pos2(x, rect.center().y),
                 egui::vec2(step, rect.height()));
-            ui.painter().rect_filled(band, 4., p.surface_hover);
+            ui.painter().rect_filled(band, 4., p.border);
         }
         let width = (step * 0.40).min(32.);
         for (value, left, color) in
@@ -830,7 +1137,7 @@ fn metric_cards_align_and_switch_the_chart() {
         };
         for phase in 0..2 {
             let out = ctx.run(input.clone(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| kpis(ui, &r, &mut metric, &mut None));
+                egui::CentralPanel::default().show(ctx, |ui| kpis(ui, &r, &mut metric));
             });
             let find = |label: &str| out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
@@ -839,7 +1146,8 @@ fn metric_cards_align_and_switch_the_chart() {
             let first = find(metrics()[TOKENS]);
             let second = find(metrics()[0]);
             assert!((first.top() - second.top()).abs() < 3.);
-            assert_eq!(find(metrics()[8]).top() > first.top() + 30., width < 780.);
+            assert!((find(metrics()[COST]).top()-first.top()).abs()<3.);
+            assert!(metrics().contains(&translate("stats.duration")));
             assert!(find(metrics()[COST]).right() < width);
             if phase == 0 {
                 let pos = second.center();
@@ -918,4 +1226,57 @@ fn heatmap_click_carries_the_exact_session_set() {
     assert!(!display("private/path", true).contains("private"));
     assert_eq!(delta(Some(3.), Some(2.)), "+50.0%");
     assert_eq!(delta(Some(3.), Some(0.)), "—");
+}
+
+#[cfg(test)]
+#[test]
+fn daily_chart_keeps_empty_dates_and_thins_long_periods() {
+    let ctx = ui_theme::test_context();
+    let start = Local::now().date_naive();
+    for days in [7, 30, 90, 365] {
+        let mut report = Report::default();
+        for i in 1..days {
+            let sum = report.days.entry(start + Duration::days(i)).or_default();
+            sum.n.input = (i as u64) * 100;
+            sum.sessions.insert(i as u64);
+        }
+        let range = (start, start + Duration::days(days - 1));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(730., 480.),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .show(ctx, |ui| daily(ui, &report, TOKENS, range, &mut None));
+        });
+        let labels = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains('/')))
+            .count();
+        if days == 7 {
+            assert_eq!(labels, 7);
+        } else {
+            assert!(labels > 1 && labels < days as usize);
+        }
+        let palette = ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode);
+        let bars = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(b)
+                    if b.fill == palette.bar_active || b.fill == palette.accent =>
+                {
+                    Some(b)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bars.iter().filter(|b| b.fill == palette.accent).count(), 1);
+        assert!(bars.iter().all(|b| b.rect.width() <= 44.1));
+        assert!(bars.last().unwrap().rect.height() > bars[0].rect.height());
+    }
 }

@@ -84,7 +84,7 @@ impl App {
                         SessionFilter::Finished,
                     ] {
                         let mut checked = statuses.contains(&st);
-                        if ui.checkbox(&mut checked, st.label()).changed() {
+                        if crate::ui_theme::check(ui, &mut checked, st.label()).changed() {
                             if checked {
                                 statuses.push(st);
                             } else {
@@ -140,7 +140,7 @@ impl App {
                     });
                 }
 
-                ui.checkbox(&mut f.newest, t("sx.newest"));
+                crate::ui_theme::check(ui, &mut f.newest, t("sx.newest"));
                 for (view, label) in [
                     (View::Projects, t("sx.projects")),
                     (View::History, t("sx.history")),
@@ -157,7 +157,7 @@ impl App {
                     }
                 }
 
-                if ui.button(t("ui.clear_filters")).clicked() {
+                if crate::ui_theme::button(ui, t("ui.clear_filters")).clicked() {
                     clear = true;
                     ui.close_menu();
                 }
@@ -197,14 +197,16 @@ impl App {
                         ui.spacing_mut().interact_size.y = 32.;
                         ui.spacing_mut().button_padding.x = 6.;
                         let chip = |ui: &mut Ui, label: &str| {
-                            ui.add(egui::Button::new(format!("{label} ×")).truncate())
+                            ui.add(crate::ui_theme::button_widget(format!("{label} ×")).truncate())
                                 .on_hover_text(label)
                                 .clicked()
                         };
                         if !ws.checked.is_empty()
-                            && ui
-                                .button(format!("{} ({})", t("sx.preview"), ws.checked.len()))
-                                .clicked()
+                            && crate::ui_theme::button(
+                                ui,
+                                format!("{} ({})", t("sx.preview"), ws.checked.len()),
+                            )
+                            .clicked()
                         {
                             ws.preview = Some(
                                 all.iter()
@@ -448,7 +450,8 @@ impl Workspace {
                         || ui.data(|d| d.get_temp::<bool>(focus).unwrap_or_default()));
                 let mut focused = false;
                 if show {
-                    let check = row.checkbox(&mut checked, "").on_hover_text(t("sx.batch"));
+                    let check = crate::ui_theme::check(&mut row, &mut checked, "")
+                        .on_hover_text(t("sx.batch"));
                     check.widget_info(|| {
                         egui::WidgetInfo::selected(
                             egui::WidgetType::Checkbox,

@@ -51,7 +51,7 @@ impl Role {
     }
 
     pub fn select(&mut self, ui: &mut egui::Ui, id: impl std::hash::Hash) {
-        egui::ComboBox::from_id_salt(id).selected_text(self.label()).show_ui(ui, |ui| {
+        crate::ui_theme::combo(id).selected_text(self.label()).show_ui(ui, |ui| {
             for role in [Self::Viewer, Self::Chat, Self::Operator, Self::Full] {
                 ui.selectable_value(self, role, role.label());
             }
@@ -144,32 +144,39 @@ impl Devices {
         let now = Utc::now().timestamp();
         let mut change = None;
         for (&id, device) in &self.devices {
-            if device.expires <= now { continue; }
-            crate::ui_theme::inset_box(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let p = crate::ui_theme::palette(ui);
-                    ui.label(crate::ui_theme::semibold(format!("{} · {:.8}", device.name, id.to_string())));
-                    if let Some(time) = chrono::DateTime::from_timestamp(device.last_seen, 0) {
-                        ui.label(crate::ui_theme::mono(time.with_timezone(&Local).format("%d/%m %H:%M").to_string()).size(12.0).color(p.text_muted));
+            if device.expires <= now {
+                continue;
+            }
+            let seen = chrono::DateTime::from_timestamp(device.last_seen, 0)
+                .map(|time| time.with_timezone(&Local).format("%d/%m %H:%M").to_string());
+            crate::ui_theme::setting_row(
+                ui,
+                &format!("{} · {:.8}", device.name, id.to_string()),
+                seen.as_deref(),
+                |ui| {
+                    if ui
+                        .add(crate::ui_theme::danger_button(ui, t("devices.revoke")))
+                        .clicked()
+                    {
+                        change = Some((id, None));
                     }
                     let mut role = device.role;
                     role.select(ui, id);
                     if role != device.role {
                         change = Some((id, Some(role)));
                     }
-                    if ui.add(crate::ui_theme::danger_button(ui, t("devices.revoke"))).clicked() {
-                        change = Some((id, None));
-                    }
-                });
-            });
-            ui.add_space(4.0);
+                },
+            );
         }
         if let Some((id, role)) = change {
             self.failed = match role {
                 Some(role) => self.set_role(id, role),
                 None => self.revoke(id),
-            }.is_err();
+            }
+            .is_err();
         }
-        if self.failed { ui.colored_label(ui.visuals().error_fg_color, t("desk.save_error")); }
+        if self.failed {
+            ui.colored_label(ui.visuals().error_fg_color, t("desk.save_error"));
+        }
     }
 }

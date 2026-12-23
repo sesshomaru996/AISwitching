@@ -70,13 +70,13 @@ impl Dashboard {
                     for (column, p) in r.usd.iter_mut().enumerate() {
                         if let Some(missing) = &mut r.catalog_missing {
                             if missing[column] {
-                                if ui.button("— +").clicked() { missing[column] = false; }
+                                if crate::ui_theme::button(ui, "— +").clicked() { missing[column] = false; }
                                 continue;
                             }
                         }
                         r.manual |= ui.add(egui::DragValue::new(p).speed(0.01).range(0.0..=1e9).max_decimals(6)).changed();
                     }
-                    if ui.button(translate("stats.remove")).clicked() {
+                    if ui.add(crate::ui_theme::danger_button(ui,translate("stats.remove"))).clicked() {
                         remove = Some(i);
                     }
                     ui.end_row();
@@ -86,7 +86,7 @@ impl Dashboard {
         if let Some(i) = remove {
             rates.remove(i);
         }
-        if ui.button(translate("stats.add")).clicked() {
+        if crate::ui_theme::button(ui, translate("stats.add")).clicked() {
             rates.push(Rate { prefix: String::new(), usd: [0.; 4], manual: true, catalog_missing: None });
         }
     }
@@ -516,6 +516,8 @@ impl Report {
 pub struct Dashboard {
     budgets: budgets::Budgets,
     pub budget_alert: bool,
+    pub prices_open: bool,
+    export: Option<&'static str>,
     pricing: Pricing,
     paths: SessionScanPaths,
     root: PathBuf,
@@ -544,6 +546,8 @@ impl Dashboard {
         Self {
             budgets: budgets::Budgets::load(&root),
             budget_alert: false,
+            prices_open:false,
+            export:None,
             pricing: Pricing::new(&root),
             paths,
             root,
@@ -830,14 +834,14 @@ fn default_filter() -> Filter {
     let today = Local::now().date_naive();
     Filter {
         by: 1,
-        span: 2,
-        dates: [(today - Duration::days(29)).to_string(), today.to_string()],
+        span: 1,
+        dates: [(today - Duration::days(6)).to_string(), today.to_string()],
         ..Default::default()
     }
 }
 
 fn select(ui: &mut Ui, label: &str, i: &mut usize, list: &[&str]) {
-    egui::ComboBox::from_label(label).selected_text(list[*i]).show_index(ui, i, list.len(), |j| list[j]);
+    crate::ui_theme::labeled_combo(label).selected_text(list[*i]).show_index(ui, i, list.len(), |j| list[j]);
 }
 
 #[cfg(test)]
@@ -1035,4 +1039,44 @@ fn isolated_homes_ignore_unrelated_global_switches() {
     assert_eq!(d.usage[&id][1], 10);
     assert!(!d.usage.contains_key(&other));
     assert_eq!(d.paths[&session_key(&path)], path);
+}
+
+#[cfg(test)]
+impl Dashboard {
+    pub fn shot_page(&mut self, page: usize) {
+        self.page = page;
+    }
+    pub fn seed_shots(&mut self) {
+        let today = Local::now();
+        for (day, units) in [9, 7, 12, 6, 5, 10, 8, 4, 5, 6, 7, 4, 8, 3]
+            .into_iter()
+            .enumerate()
+        {
+            for n in 0..units {
+                let key = [
+                    ["Claude Code", "Codex", "Antigravity"][n % 3],
+                    "demo@example.test",
+                    "gpt-4o",
+                    ["AISwitching", "demo-store", "docs"][n % 3],
+                ]
+                .map(String::from);
+                for (choices, value) in self.data.choices.iter_mut().zip(&key) {
+                    choices.insert(value.clone());
+                }
+                self.data.rows.push(Row {
+                    time: today - Duration::days(day as i64),
+                    session: (day * 100 + n) as u64,
+                    key,
+                    n: Counts {
+                        input: 752000,
+                        output: 139000,
+                        turns: 4,
+                        seconds: 190,
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+        self.indexed = Some(today.date_naive());
+    }
 }

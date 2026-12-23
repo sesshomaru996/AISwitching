@@ -4,6 +4,10 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Redesign desktop Statistics with selectable seven-day metrics, tool and project rankings and period comparisons. Group Settings into five sections; move routing to a sub-page and activity and prices to dialogs.
+- Group Ctrl+K results with keyboard navigation. Pair devices from Remote access and manage runner timeout and allowed roots.
+- Fix session dividers, time-proportional activity segments, Markdown code panels and control alignment.
+
 - Unify desktop colours, controls and dialogs across light and dark themes, with embedded IBM Plex fonts and compact spacing.
 
 - Check all eligible OAuth profiles manually, independently of scheduling scope. Inactive Claude renewal now checks for shared logins, saves only to the vault, and stops on rejected credentials. Renewal cooldowns persist per profile.

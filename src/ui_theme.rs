@@ -1,5 +1,5 @@
 use crate::sessions::timeline::Category;
-use eframe::egui::{self, Color32, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Stroke, Vec2};
 
 #[path = "ui/components.rs"]
 mod components;
@@ -53,12 +53,6 @@ pub struct Palette {
     pub active_dot: Color32,
     pub warning: Color32,
     pub hatch: Color32,
-    // P4: retire the old surface names with the old cards.
-    pub surface: Color32,
-    pub surface_subtle: Color32,
-    pub surface_hover: Color32,
-    pub border_strong: Color32,
-    pub primary_soft: Color32,
 }
 impl Palette {
     pub fn from_dark(dark: bool) -> Self {
@@ -88,11 +82,6 @@ impl Palette {
             active_dot: choose(0xA99DFF, 0x5945CD),
             warning: choose(0xF0906F, 0xA83A14),
             hatch: choose(0xF0764F, 0xD9531E),
-            surface: panel,
-            surface_subtle: panel,
-            surface_hover: border,
-            border_strong: control_border,
-            primary_soft: row_selected,
         }
     }
     pub fn tone(self, tone: Tone) -> (Color32, Color32, Color32) {
@@ -160,6 +149,7 @@ impl Palette {
     }
 }
 
+pub const ON_PRIMARY: Color32 = Color32::WHITE;
 pub fn named(name: &'static str) -> FontFamily {
     FontFamily::Name(name.into())
 }
@@ -329,23 +319,23 @@ pub fn apply_style(ctx: &egui::Context, compact: bool) {
         let (_, _, danger_fg) = p.tone(Tone::Danger);
 
         v.panel_fill = p.canvas;
-        v.faint_bg_color = p.surface;
-        v.window_fill = p.surface;
-        v.extreme_bg_color = p.surface_subtle;
-        v.selection.bg_fill = p.primary_soft;
+        v.faint_bg_color = p.panel;
+        v.window_fill = p.panel;
+        v.extreme_bg_color = p.panel;
+        v.selection.bg_fill = p.row_selected;
         v.selection.stroke.color = if p.dark { p.text_strong } else { p.accent };
         v.hyperlink_color = info_fg;
         v.warn_fg_color = warn_fg;
         v.error_fg_color = danger_fg;
 
         let border = Stroke::new(1.0_f32, p.border);
-        v.window_stroke = Stroke::new(1.0_f32, p.border_strong);
+        v.window_stroke = Stroke::new(1.0_f32, p.control_border);
         v.window_corner_radius = egui::CornerRadius::same(RADIUS);
         v.widgets.noninteractive.bg_stroke = border;
         v.widgets.noninteractive.fg_stroke.color = p.text;
         v.widgets.inactive.fg_stroke.color = p.text;
         v.widgets.inactive.bg_fill = p.panel;
-        v.widgets.hovered.bg_fill = p.surface_hover;
+        v.widgets.hovered.bg_fill = p.border;
         v.widgets.active.bg_fill = p.row_selected;
         v.widgets.active.bg_stroke = Stroke::new(2_f32, p.accent);
         v.widgets.open.bg_fill = p.panel;
@@ -359,9 +349,9 @@ pub fn apply_style(ctx: &egui::Context, compact: bool) {
         v.widgets.open.fg_stroke.color = p.text;
         v.widgets.open.weak_bg_fill = p.row_selected;
 
-        v.widgets.hovered.weak_bg_fill = p.surface_hover;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
-        v.widgets.active.weak_bg_fill = p.primary_soft;
+        v.widgets.hovered.weak_bg_fill = p.border;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.control_border);
+        v.widgets.active.weak_bg_fill = p.row_selected;
 
         for w in [
             &mut v.widgets.inactive,
@@ -376,80 +366,6 @@ pub fn apply_style(ctx: &egui::Context, compact: bool) {
     });
 }
 
-pub fn card_margin(ui: &egui::Ui) -> i8 {
-    if ui.spacing().interact_size.y <= 32.0 {
-        8
-    } else {
-        16
-    }
-}
-
-// P4 will remove the card, inset and eyebrow adapters.
-pub fn section_eyebrow(ui: &mut egui::Ui, text: &str) {
-    let p = palette(ui);
-    ui.add_space(4.0);
-    ui.label(semibold(text).size(SECONDARY).color(p.text_muted));
-}
-
-pub fn section_card(
-    ui: &mut egui::Ui,
-    icon: Option<char>,
-    title: &str,
-    subtitle: Option<&str>,
-    header_right: impl FnOnce(&mut egui::Ui),
-    body: impl FnOnce(&mut egui::Ui),
-) {
-    let p = palette(ui);
-    let pad = card_margin(ui);
-    egui::Frame::NONE
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(RADIUS)
-        .inner_margin(Margin::same(pad))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let font = egui::FontId::proportional(15.5);
-                    let heading = match icon {
-                        Some(ch) if ui.fonts(|f| f.has_glyph(&font, ch)) => {
-                            format!("{ch}  {title}")
-                        }
-                        _ => title.to_owned(),
-                    };
-                    ui.label(semibold(heading).size(SECTION).color(p.text_strong));
-                    if let Some(sub) = subtitle {
-                        ui.label(RichText::new(sub).size(12.0).color(p.text_muted));
-                    }
-                });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    header_right,
-                );
-            });
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            body(ui);
-        });
-}
-
-pub fn inset_box(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    let p = palette(ui);
-    egui::Frame::NONE
-        .fill(p.surface_subtle)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(RADIUS)
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            body(ui);
-        });
-}
-
-pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    switch(ui, on, crate::i18n::t("ui.low_quota"))
-}
 pub fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     let desired_size = Vec2::new(48., 44.);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
@@ -483,7 +399,7 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
         ui.painter().rect_filled(rect, radius, track_fill);
         if response.has_focus() || response.hovered() {
             let ring = if ui.is_enabled() {
-                p.border_strong
+                p.control_border
             } else {
                 p.border
             };
@@ -522,121 +438,64 @@ pub fn setting_row(
     let width = ui.available_width();
     let (line, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
     ui.painter().rect_filled(line, 0, p.divider);
-    let copy = |ui: &mut egui::Ui| {
-        ui.add(egui::Label::new(RichText::new(label).family(named("medium")).size(15.)).wrap());
-        if let Some(hint) = hint {
-            ui.add(egui::Label::new(RichText::new(hint).size(BODY).color(p.text_muted)).wrap());
-        }
-    };
-    if width < 520. {
-        copy(ui);
-        ui.horizontal_wrapped(control);
+    ui.add_space(8.);
+    let stacked = width < 410.;
+    let label_width = if stacked {
+        width
     } else {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(width * 0.42);
-                copy(ui);
-            });
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                control,
-            );
-        });
-    }
-}
-pub fn status_pill(ui: &mut egui::Ui, tone: Tone, text: &str) {
-    let (fill, border, fg) = palette(ui).tone(tone);
-    ui.add(
-        egui::Button::new(semibold(text).size(SECONDARY).color(fg))
-            .sense(egui::Sense::hover())
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(RADIUS)
-            .truncate(),
-    )
-    .on_hover_text(text);
-}
-
-// P4 keeps notice and removes this wrapping banner adapter.
-pub fn banner(ui: &mut egui::Ui, tone: Tone, text: &str, action: impl FnOnce(&mut egui::Ui)) {
-    let (fill, border, fg) = palette(ui).tone(tone);
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(RADIUS)
-        .inner_margin(Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(text).size(SECONDARY).color(fg)).wrap());
-                action(ui);
-            });
-        });
-}
-
-pub fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(semibold(text).color(Color32::WHITE))
-        .min_size(egui::vec2(0., PRIMARY_HEIGHT))
-        .fill(PRIMARY_FILL)
-        .stroke(Stroke::NONE)
-        .corner_radius(RADIUS)
-}
-
-pub fn enabled_primary(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
-    let p = palette(ui);
-    let button = if enabled {
-        primary_button(text)
-    } else {
-        egui::Button::new(semibold(text).color(p.text))
-            .min_size(egui::vec2(0., PRIMARY_HEIGHT))
-            .fill(p.divider)
-            .stroke(Stroke::NONE)
+        (width * 0.45).min(width - 270.).max(140.)
     };
-    ui.add_enabled(enabled, button)
-}
-
-pub fn danger_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let (fill, border, fg) = palette(ui).tone(Tone::Danger);
-    egui::Button::new(semibold(text).color(fg))
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(RADIUS)
-}
-
-pub fn segmented_pill<T: PartialEq>(
-    ui: &mut egui::Ui,
-    current: &mut T,
-    value: T,
-    label: &str,
-) -> bool {
-    let active = *current == value;
-    let p = palette(ui);
-    let (fill, stroke, fg) = if active {
-        (
-            p.row_selected,
-            Stroke::new(1.0_f32, p.accent),
-            if p.dark { p.text_strong } else { p.accent },
-        )
-    } else {
-        (
-            p.surface_subtle,
-            Stroke::new(1.0_f32, p.control_border),
-            p.text_muted,
-        )
-    };
-    let response = ui.add(
-        egui::Button::new(semibold(label).size(BODY).color(fg))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(RADIUS),
+    let title = ui.painter().layout(
+        label.into(),
+        FontId::new(15., named("medium")),
+        p.text,
+        label_width,
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
+    let description = hint.map(|text| {
+        ui.painter().layout(
+            text.into(),
+            FontId::proportional(BODY),
+            p.text_muted,
+            label_width,
+        )
     });
-    let clicked = response.clicked();
-    if clicked {
-        *current = value;
+    let copy_height = title.size().y + description.as_ref().map_or(0., |g| g.size().y + 2.);
+    let start = ui.available_rect_before_wrap().min;
+    let offset = if stacked {
+        egui::vec2(0., copy_height + 8.)
+    } else {
+        egui::vec2(label_width + 16., (copy_height - 44.).max(0.) / 2.)
+    };
+    let mut controls = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_size(
+                start + offset,
+                egui::vec2(width - offset.x, 44.),
+            ))
+            .layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true)),
+    );
+    control(&mut controls);
+    let height = copy_height
+        .max(controls.min_rect().bottom() - start.y)
+        .max(44.);
+    let pos = start
+        + egui::vec2(
+            0.,
+            if stacked {
+                0.
+            } else {
+                (height - copy_height) / 2.
+            },
+        );
+    let mut copy = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+        pos,
+        egui::vec2(label_width, copy_height),
+    )));
+    copy.spacing_mut().item_spacing.y = 2.;
+    copy.label(title);
+    if let Some(g) = description {
+        copy.label(g);
     }
-    clicked
+    ui.allocate_space(egui::vec2(width, height));
+    ui.add_space(8.);
 }

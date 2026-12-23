@@ -1,6 +1,6 @@
 use super::*;
 use crate::i18n::t;
-use egui::{Align, Layout, Rect, Response, Sense, Ui, WidgetInfo, WidgetType, vec2};
+use egui::{Align, Layout, Margin, Rect, Response, Sense, Ui, WidgetInfo, WidgetType, vec2};
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -339,7 +339,7 @@ pub fn state_row(
                 r.rect,
                 RADIUS,
                 if r.hovered() {
-                    p.surface_hover
+                    p.border
                 } else {
                     p.row_selected
                 },
@@ -394,8 +394,46 @@ pub fn detail_panel(ui: &mut Ui, open: &mut bool, body: impl FnOnce(&mut Ui)) ->
     Some(modal.response.rect)
 }
 
-pub fn button(ui: &mut Ui, label: &str) -> Response {
-    ui.button(semibold(label))
+pub fn button_widget(label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(label)
+}
+pub fn labeled_combo(label: &str) -> egui::ComboBox {
+    egui::ComboBox::from_label(label)
+}
+pub fn combo(id: impl std::hash::Hash) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id)
+}
+pub fn check(ui: &mut Ui, value: &mut bool, label: impl Into<egui::WidgetText>) -> Response {
+    // The button radius would make a small box look like a radio button.
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.corner_radius = 4.into();
+        }
+        ui.checkbox(value, label)
+    })
+    .inner
+}
+pub fn button(ui: &mut Ui, label: impl Into<RichText>) -> Response {
+    center_button(
+        ui,
+        button_widget(semibold(label)),
+        ui.spacing().interact_size.y,
+    )
+}
+/// A menu button centred like the buttons beside it, also in a top-aligned row.
+pub fn menu(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) -> Response {
+    let mut rect = ui.available_rect_before_wrap();
+    rect.set_height(ui.spacing().interact_size.y);
+    let layout = if ui.layout().prefer_right_to_left() {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    let response = child.menu_button(semibold(label), body).response;
+    ui.advance_cursor_after_rect(response.rect);
+    response
 }
 pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
     ui.add(egui::Button::new(semibold(label).color(palette(ui).active_dot)).frame(false))
@@ -408,10 +446,36 @@ pub fn segmented<T: PartialEq + Clone>(
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         for (value, label) in choices {
-            changed |= segmented_pill(ui, current, value.clone(), label);
+            changed |= segment(ui, current, value.clone(), label);
         }
     });
     changed
+}
+pub fn nav_row(ui: &mut Ui, selected: bool, label: &str) -> Response {
+    let p = palette(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, label));
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            RADIUS,
+            if response.has_focus() {
+                p.row_selected
+            } else {
+                p.border
+            },
+        );
+    }
+    cell(
+        ui,
+        rect.shrink2(vec2(10., 0.)),
+        label,
+        FontId::new(BODY, named("medium")),
+        p.text,
+        egui::Align2::LEFT_CENTER,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 pub fn tabs(ui: &mut Ui, current: &mut usize, labels: &[&str]) -> bool {
     let mut changed = false;
@@ -492,6 +556,14 @@ pub fn notice_actions(
         .corner_radius(RADIUS)
         .inner_margin(Margin::symmetric(12, 4))
         .show(ui, |ui| {
+            // Static notes, such as a data loss warning, must be readable in full.
+            if action.is_none() && secondary.is_none() {
+                ui.set_min_width(ui.available_width());
+                ui.add_space(XS);
+                ui.add(egui::Label::new(RichText::new(text).color(fg)).wrap());
+                ui.add_space(XS);
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(label) = secondary {
@@ -648,6 +720,13 @@ pub fn dialog_frame<T>(
             ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
             ui.ctx().request_discard("dialog footer height");
         }
+        #[cfg(test)]
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("dialog-bounds"),
+                (header.response.rect, row.response.rect),
+            )
+        });
         (header.inner, content.inner)
     });
     DialogResponse {
@@ -655,4 +734,91 @@ pub fn dialog_frame<T>(
         rect: modal.response.rect,
         inner: modal.inner.1,
     }
+}
+
+pub fn status_pill(ui: &mut egui::Ui, tone: Tone, text: &str) {
+    let (fill, border, fg) = palette(ui).tone(tone);
+    ui.add(
+        egui::Button::new(semibold(text).size(SECONDARY).color(fg))
+            .sense(egui::Sense::hover())
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(RADIUS)
+            .truncate(),
+    )
+    .on_hover_text(text);
+}
+
+fn center_button(ui: &mut Ui, button: egui::Button<'_>, height: f32) -> Response {
+    if ui.layout().is_horizontal() && ui.layout().vertical_align() == Align::Center {
+        return ui.add(button);
+    }
+    let mut rect = ui.available_rect_before_wrap();
+    rect.set_height(height);
+    let layout = if ui.layout().prefer_right_to_left() {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    let response = child.add(button);
+    ui.advance_cursor_after_rect(response.rect);
+    response
+}
+pub fn primary_button(text: &str) -> impl egui::Widget + use<> {
+    let button = primary_widget(text);
+    move |ui: &mut Ui| center_button(ui, button, PRIMARY_HEIGHT)
+}
+pub fn primary_widget(text: &str) -> egui::Button<'static> {
+    egui::Button::new(semibold(text).color(ON_PRIMARY))
+        .min_size(egui::vec2(0., PRIMARY_HEIGHT))
+        .fill(PRIMARY_FILL)
+        .stroke(Stroke::NONE)
+        .corner_radius(RADIUS)
+}
+
+pub fn enabled_primary(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let p = palette(ui);
+    let button = if enabled {
+        primary_widget(text)
+    } else {
+        egui::Button::new(semibold(text).color(p.text))
+            .min_size(egui::vec2(0., PRIMARY_HEIGHT))
+            .fill(p.divider)
+            .stroke(Stroke::NONE)
+    };
+    ui.add_enabled(enabled, move |ui: &mut Ui| {
+        center_button(ui, button, PRIMARY_HEIGHT)
+    })
+}
+
+pub fn danger_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let (fill, border, fg) = palette(ui).tone(Tone::Danger);
+    egui::Button::new(semibold(text).color(fg))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(RADIUS)
+}
+
+pub fn segment<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, label: &str) -> bool {
+    let active = *current == value;
+    let p = palette(ui);
+    let fill = if active {
+        p.row_selected
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let stroke = if active { p.accent } else { p.control_border };
+    let text = if active { p.text_strong } else { p.text_muted };
+    let response = ui.add(
+        button_widget(egui::RichText::new(label).size(BODY).color(text))
+            .selected(active)
+            .fill(fill)
+            .stroke((1., stroke))
+            .corner_radius(RADIUS),
+    );
+    if response.clicked() {
+        *current = value;
+    }
+    response.clicked()
 }

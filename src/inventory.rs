@@ -99,7 +99,7 @@ impl Inventory {
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         ui.collapsing(t("inv.title"), |ui| {
-            if ui.button(t("ui.refresh_now")).clicked() {
+            if crate::ui_theme::button(ui, t("ui.refresh_now")).clicked() {
                 *self = Self::scan(&AppPaths::from_env());
             }
             ui.small(t("inv.hint"));
@@ -118,7 +118,7 @@ impl Inventory {
                     |ui| {
                         for path in files {
                             ui.label(path.display().to_string());
-                            if ui.button(t("ui.open_folder")).clicked()
+                            if crate::ui_theme::button(ui, t("ui.open_folder")).clicked()
                                 && let Some(parent) = path.parent()
                                 && Command::new("explorer.exe").arg(parent).spawn().is_err()
                             {

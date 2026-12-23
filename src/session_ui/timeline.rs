@@ -201,7 +201,10 @@ impl Timeline {
         let n = self.rows.len();
         let stride = n.div_ceil((rect.width() / 4.).max(1.) as usize);
         let count = n.div_ceil(stride);
-        let width = rect.width() / count as f32;
+        let first = events.iter().find_map(|e| e.time);
+        let last = events.iter().rev().find_map(|e| e.time);
+        let mut left = rect.left();
+        let spare = (rect.width() - 4. * count as f32).max(0.);
         let mut target = None;
         for (i, chunk) in self.rows.chunks(stride).enumerate() {
             let start = i * stride;
@@ -222,10 +225,23 @@ impl Timeline {
                     _ => p.text_muted,
                 }
             };
-            let part = egui::Rect::from_min_size(
-                rect.min + egui::vec2(i as f32 * width, 0.),
-                egui::vec2(width - 2., rect.height()),
+            let next = self
+                .rows
+                .get(start + stride)
+                .and_then(|r| events[r.event].time);
+            let fraction = match (first, next, last) {
+                (Some(a), Some(b), Some(c)) if (c - a).num_milliseconds() > 0 => {
+                    ((b - a).num_milliseconds() as f32 / (c - a).num_milliseconds() as f32)
+                        .clamp(0., 1.)
+                }
+                _ => (i + 1) as f32 / count as f32,
+            };
+            let right = (rect.left() + 4. * (i + 1) as f32 + spare * fraction).max(left + 4.);
+            let part = egui::Rect::from_min_max(
+                egui::pos2(left, rect.top()),
+                egui::pos2(right - 1., rect.bottom()),
             );
+            left = right;
             paint.rect_filled(part, 2., color);
             if response
                 .hover_pos()
@@ -315,7 +331,7 @@ impl Timeline {
                 )
                 .changed();
             let name = self.category.map_or(t("sx.activity.all"), category_name);
-            egui::ComboBox::from_id_salt("activity.category")
+            crate::ui_theme::combo("activity.category")
                 .selected_text(name)
                 .width(100.)
                 .show_ui(ui, |ui| {
@@ -333,7 +349,7 @@ impl Timeline {
                     }
                 });
             reset |= ui.toggle_value(&mut self.errors, t("sx.errors")).changed();
-            if ui.button(t("sx.latest")).clicked() {
+            if crate::ui_theme::button(ui, t("sx.latest")).clicked() {
                 self.search.clear();
                 self.category = None;
                 self.errors = false;
@@ -359,7 +375,7 @@ impl Timeline {
                 ] {
                     reproject |= ui.selectable_value(&mut self.mode, mode, label).changed();
                 }
-                next = ui.button(t("sx.activity.next")).clicked();
+                next = crate::ui_theme::button(ui, t("sx.activity.next")).clicked();
             });
         }
         if reset {
@@ -596,8 +612,7 @@ impl Timeline {
                                 && self.category.is_none()
                             {
                                 let folded = self.folded.contains(&row.event);
-                                if ui
-                                    .button(if folded { "▶" } else { "▼" })
+                                if crate::ui_theme::button(ui, if folded { "▶" } else { "▼" })
                                     .on_hover_text(t("sx.activity.turn"))
                                     .clicked()
                                 {
@@ -608,7 +623,7 @@ impl Timeline {
                                 ui.label(crate::ui_theme::mono(stamp(ev)).small());
                             }
                             let selected = Some(i) == self.selected;
-                            let item = egui::Button::new(
+                            let item = crate::ui_theme::button_widget(
                                 RichText::new(marked_label(ui, row, ev)).color(accent(ui, row)),
                             )
                             .truncate()
@@ -668,7 +683,10 @@ impl Timeline {
         if last > 0 {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(self.page < last, egui::Button::new(t("sx.previous")))
+                    .add_enabled(
+                        self.page < last,
+                        crate::ui_theme::button_widget(t("sx.previous")),
+                    )
                     .clicked()
                 {
                     self.page += 1;
@@ -678,7 +696,7 @@ impl Timeline {
                         .small(),
                 );
                 if ui
-                    .add_enabled(self.page > 0, egui::Button::new(t("sx.next")))
+                    .add_enabled(self.page > 0, crate::ui_theme::button_widget(t("sx.next")))
                     .clicked()
                 {
                     self.page -= 1;
@@ -742,10 +760,12 @@ impl Timeline {
                         .unwrap_or(self.errors || !self.search.is_empty());
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(parts.join(", ")).color(p.text_muted))
-                                .fill(p.canvas)
-                                .stroke(Stroke::new(1_f32, p.control_border))
-                                .wrap(),
+                            crate::ui_theme::button_widget(
+                                RichText::new(parts.join(", ")).color(p.text_muted),
+                            )
+                            .fill(p.canvas)
+                            .stroke(Stroke::new(1_f32, p.control_border))
+                            .wrap(),
                         )
                         .clicked()
                     {
@@ -759,13 +779,11 @@ impl Timeline {
                             activity(ui, &self.rows[i], events, self.errors);
                         }
                         if group.len() > limit
-                            && ui
-                                .button(format!(
-                                    "{} (+{})",
-                                    t("sx.activity.more"),
-                                    group.len() - limit
-                                ))
-                                .clicked()
+                            && crate::ui_theme::button(
+                                ui,
+                                format!("{} (+{})", t("sx.activity.more"), group.len() - limit),
+                            )
+                            .clicked()
                         {
                             ui.data_mut(|d| d.insert_temp(key, limit + 20));
                         }

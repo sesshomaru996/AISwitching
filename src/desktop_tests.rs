@@ -231,6 +231,7 @@ fn vault_actions_present_in_both_privacy_modes() {
     let ctx = egui::Context::default();
     let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), fixture(&dir.0),
         MIN_WINDOW_SIZE, Ok(Default::default()));
+    app.desk.settings_zone=cockpit::SettingsZone::Data;
     for privacy in [false, true] {
         app.core.lock().unwrap().settings.privacy = privacy;
         let input = egui::RawInput {
@@ -454,6 +455,7 @@ fn remote_stop_button_disables_listener_and_persists() {
     };
     let out = ctx.run(input.clone(), |ctx| app.update(ctx, &mut frame));
     let addr = app.remote_server.as_ref().unwrap().address;
+    assert_eq!(app.core.lock().unwrap().settings.remote.port,0,"drawing must not change the port");
     let pos = out.shapes.iter().find_map(|s| match &s.shape {
         egui::Shape::Text(label) if label.galley.text() == t("remote.stop") =>
             Some(label.pos + label.galley.size() * 0.5),
@@ -501,7 +503,6 @@ fn settings_zones_and_remote_render_in_both_themes_at_minimum_size() {
 
         app.go(ActivePage::Settings);
         for zone in [
-            cockpit::SettingsZone::All,
             cockpit::SettingsZone::General,
             cockpit::SettingsZone::Accounts,
             cockpit::SettingsZone::Quota,
@@ -513,7 +514,7 @@ fn settings_zones_and_remote_render_in_both_themes_at_minimum_size() {
             if zone == cockpit::SettingsZone::General {
                 assert!(out.shapes.iter().any(|s| matches!(
                     &s.shape,
-                    egui::Shape::Text(label) if label.galley.text().ends_with(t("settings.general_title"))
+                    egui::Shape::Text(label) if label.galley.text().ends_with(t("settings.zone.general"))
                 )));
             }
         }
@@ -1038,4 +1039,156 @@ fn notices_show_latest_three_and_mask_private_text() {
     }
     app.core.lock().unwrap().settings.privacy = true;
     assert!(!labels(&mut app).iter().any(|s| s.starts_with("private-")));
+}
+
+#[test]
+fn settings_have_one_home() {
+    use cockpit::SettingsZone::*;
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0),
+        MIN_WINDOW_SIZE,
+        Ok(Default::default()),
+    );
+    app.page = ActivePage::Settings;
+    let groups: &[(_, _, &[&str])] = &[
+        (
+            General,
+            false,
+            &[
+                "app.language",
+                "desk.theme",
+                "desk.compact",
+                "desk.privacy",
+                "ui.minimize",
+                "ui.minimized",
+                "ui.startup",
+                "sx.wsl",
+            ],
+        ),
+        (
+            Quota,
+            false,
+            &[
+                "ui.check_now",
+                "ui.auto_check",
+                "ui.interval",
+                "ui.scope",
+                "ui.low_quota",
+                "p4.routing",
+            ],
+        ),
+        (
+            Quota,
+            true,
+            &[
+                "scheduler.adaptive",
+                "scheduler.switch",
+                "scheduler.same_group",
+                "route.order",
+            ],
+        ),
+        (
+            Accounts,
+            false,
+            &["desk.local", "settings.process_policy", "ui.claude_refresh"],
+        ),
+        (
+            Notifications,
+            false,
+            &[
+                "p4.low_alert",
+                "desk.tray_alert",
+                "ui.notify",
+                "sx.notify",
+                "sessions.complete",
+                "sx.inactive",
+                "sx.error",
+                "sx.waiting",
+                "sx.background",
+                "sx.hide",
+                "sx.minutes",
+                "sx.quiet",
+            ],
+        ),
+        (
+            Data,
+            false,
+            &[
+                "ui.export_action",
+                "ui.import_action",
+                "desk.activity",
+                "main.backup",
+                "desk.pricing",
+            ],
+        ),
+    ];
+    for (idx, &(zone, routing, _)) in groups.iter().enumerate() {
+        app.desk.settings_zone = zone;
+        app.desk.routing = routing;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400., 3600.),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.render_desktop(ctx));
+        for (j, (_, _, keys)) in groups.iter().enumerate() {
+            for &key in *keys {
+                let count=out.shapes.iter().filter(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()==t(key))).count();
+                assert_eq!(count, usize::from(idx == j), "{key} in group {idx}");
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_arrows_enter_and_escape() {
+    let dir = fsutil::TestDir::new();
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        fixture(&dir.0),
+        MIN_WINDOW_SIZE,
+        Ok(Default::default()),
+    );
+    app.desk.palette = true;
+    let key = |app: &mut App, k: Option<egui::Key>| {
+        let events = k
+            .into_iter()
+            .flat_map(|key| {
+                [true, false].map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+            })
+            .collect();
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| app.desktop_actions(ctx),
+        );
+    };
+    key(&mut app, None);
+    for k in [
+        egui::Key::ArrowDown,
+        egui::Key::ArrowDown,
+        egui::Key::ArrowUp,
+        egui::Key::Enter,
+    ] {
+        key(&mut app, Some(k));
+    }
+    assert!(!app.desk.palette && app.page == ActivePage::Sessions);
+    app.desk.palette = true;
+    key(&mut app, None);
+    key(&mut app, Some(egui::Key::Escape));
+    assert!(!app.desk.palette && app.page == ActivePage::Sessions);
 }

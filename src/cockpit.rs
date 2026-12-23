@@ -4,7 +4,6 @@ use settings::Theme;
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsZone {
     #[default]
-    All,
     General,
     Accounts,
     Quota,
@@ -20,17 +19,20 @@ pub(super) struct Desk {
     pub auto: Option<Uuid>,
     imports: HashMap<ProviderId, (Instant, discovery::Import)>,
     pub new_accounts: Vec<Uuid>,
-    review: Option<Vec<(ProviderId, String, String, bool)>>,
+    pub(super) review: Option<Vec<(ProviderId, String, String, bool)>>,
 
     pub(super) back: Vec<ActivePage>,
     pub detail: Option<Uuid>,
     pub archived: bool,
     pub group: String,
+    pub routing: bool,
+    pub root_draft: String,
+    pub cursor: usize,
     pub settings_zone: SettingsZone,
     pub(super) palette: bool,
     pub(super) query: String,
     theme: Option<(Theme, bool)>,
-    prompt: Option<(ProviderId, Uuid, Uuid)>,
+    pub(super) prompt: Option<(ProviderId, Uuid, Uuid)>,
     pub project: HashMap<String, Uuid>,
 }
 
@@ -240,7 +242,11 @@ impl App {
                 t("desk.check"),
                 |ui| {
                     for (pid, label, _, checked) in rows.iter_mut() {
-                        ui.checkbox(checked, format!("{} · {label}", pid.display_name()));
+                        crate::ui_theme::check(
+                            ui,
+                            checked,
+                            format!("{} · {label}", pid.display_name()),
+                        );
                     }
                     if rows.is_empty() {
                         ui.weak(t("desk.missing"));
@@ -249,7 +255,7 @@ impl App {
                 |ui| {
                     selected =
                         ui_theme::enabled_primary(ui, enabled, t("desk.selected_local")).clicked();
-                    cancelled = ui.button(t("ui.cancel")).clicked();
+                    cancelled = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                 },
             );
             if selected && !response.cancelled {
@@ -350,17 +356,50 @@ impl App {
                                 }),
                         );
                     }
+                    let group = |a: &Action| match a {
+                        Action::Switch(..) => 2,
+                        Action::Session(..) => 3,
+                        Action::Page(_) => 0,
+                        _ => 1,
+                    };
+                    actions.retain(|(label, _)| label.to_lowercase().contains(&q));
+                    actions.sort_by_key(|(_, a)| group(a));
+                    let cursor = &mut self.desk.cursor;
+                    let (up, down, enter) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::ArrowUp),
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::Enter),
+                        )
+                    });
+                    if field.changed() {
+                        *cursor = 0;
+                    }
+                    let len = actions.len().max(1);
+                    *cursor = (*cursor + len + usize::from(down) - usize::from(up)) % len;
                     egui::ScrollArea::vertical()
-                        .max_height(330.)
+                        .max_height((ctx.screen_rect().height() - 224.).clamp(100., 540.))
                         .show(ui, |ui| {
-                            for (i, (label, a)) in actions
-                                .into_iter()
-                                .filter(|(label, _)| label.to_lowercase().contains(&q))
-                                .enumerate()
-                            {
-                                if ui.selectable_label(i == 0, label).clicked()
-                                    || (i == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                                {
+                            let mut previous = None;
+                            for (i, (label, a)) in actions.into_iter().enumerate() {
+                                let g = group(&a);
+                                if previous != Some(g) {
+                                    ui_theme::section_label(
+                                        ui,
+                                        t([
+                                            "palette.pages",
+                                            "palette.actions",
+                                            "settings.zone.accounts",
+                                            "stats.sessions",
+                                        ][g]),
+                                    );
+                                    previous = Some(g);
+                                }
+                                let row = ui.selectable_label(i == *cursor, label);
+                                if i == *cursor && (up || down || field.changed()) {
+                                    row.scroll_to_me(None);
+                                }
+                                if row.clicked() || (i == *cursor && enter) {
                                     chosen = Some(a);
                                 }
                             }
@@ -370,6 +409,7 @@ impl App {
             );
             if response.cancelled || chosen.is_some() {
                 self.desk.palette = false;
+                self.desk.cursor = 0;
             }
             match chosen {
                 Some(Action::Refresh) => {
@@ -424,7 +464,7 @@ impl App {
                 },
                 |ui| {
                     switch = ui.add(ui_theme::primary_button(t("ui.switch"))).clicked();
-                    ignore = ui.button(t("desk.ignore")).clicked();
+                    ignore = crate::ui_theme::button(ui, t("desk.ignore")).clicked();
                 },
             );
             if !response.cancelled && switch {
@@ -580,7 +620,16 @@ impl App {
                     self.render_sessions_panel(ui, &ctx);
                     return;
                 }
-                if self.shell_header(ui, t(PAGES[index].2)) {
+                if self.page == ActivePage::Settings {
+                    self.render_settings_panel(ui);
+                    return;
+                }
+                let title = if self.page == ActivePage::Stats {
+                    self.stats.title()
+                } else {
+                    t(PAGES[index].2).into()
+                };
+                if self.shell_header(ui, &title) {
                     return;
                 }
                 match self.page {
@@ -592,7 +641,7 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| self.render_remote(ui));
                     }
-                    ActivePage::Settings => self.render_settings_panel(ui),
+                    ActivePage::Settings => unreachable!(),
                 }
             });
     }
@@ -602,6 +651,14 @@ impl App {
             && !self.desk.busy()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft));
         ui_theme::page_header(ui, title, |ui| {
+            if self.page == ActivePage::Stats && self.stats.inline_toolbar(ui) {
+                let width = 558. + self.stats.history_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 44.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| self.stats.toolbar(ui, &self.core),
+                );
+            }
             if self.page == ActivePage::Quota {
                 self.quota_actions(ui);
             }

@@ -71,6 +71,7 @@ struct Row {
     attention: bool,
     checking: bool,
     low: bool,
+    reached: bool,
     name: String,
     percent: String,
     reset: Option<DateTime<Utc>>,
@@ -151,6 +152,7 @@ impl Row {
             active,
             attention,
             checking,
+            reached: matches!(state, Some(QuotaState::Ok { limit_reached: true, .. })),
             low: window.is_some_and(|w| w.remaining_percent < threshold),
             name: cockpit::name(p, c.settings.privacy),
             percent: window.map_or_else(|| "–".into(), |w| format!("{:.0}%", w.remaining_percent)),
@@ -365,7 +367,7 @@ fn paint_row(
     let cols = Columns::new(r);
     let p = ds::palette(ui);
     let bg = if hover {
-        p.surface_hover
+        p.border
     } else if selected {
         p.row_selected
     } else {
@@ -1094,6 +1096,9 @@ impl App {
                 },
                 &row.forecast,
             );
+            if row.reached {
+                ui.colored_label(palette.warning, t("main.limit"));
+            }
             if row.reset.is_none() {
                 ui.label(&row.reason);
             }

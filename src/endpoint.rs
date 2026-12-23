@@ -250,7 +250,7 @@ impl Check {
         if self.pending.is_some() { crate::ui_theme::loading_state(ui); }
         let report = self.result.as_ref()?;
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t(if self.hidden { "ep.show" } else { "ep.hide" })).clicked() {
+            if crate::ui_theme::button(ui, t(if self.hidden { "ep.show" } else { "ep.hide" })).clicked() {
                 self.hidden = !self.hidden;
             }
             if self.hidden {
@@ -290,7 +290,7 @@ impl Check {
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(150.).show(ui, |ui| {
                 for id in report.models.iter().filter(|m| m.to_lowercase().contains(&q)) {
                     ui.horizontal(|ui| {
-                        if !select && ui.button(t("ui.copy")).on_hover_text(t("ep.copy")).clicked() {
+                        if !select && crate::ui_theme::button(ui, t("ui.copy")).on_hover_text(t("ep.copy")).clicked() {
                             ui.ctx().copy_text(id.clone());
                         }
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -315,7 +315,7 @@ impl Check {
         model: &mut String,
     ) {
         ui.small(t("ep.hint"));
-        if ui.add_enabled(self.pending.is_none(), egui::Button::new(t("ep.check"))).clicked() {
+        if ui.add_enabled(self.pending.is_none(), crate::ui_theme::button_widget(t("ep.check"))).clicked() {
             let auth =
                 if pid == ProviderId::Claude && anthropic_key(base) { Auth::Anthropic } else { Auth::Bearer };
             self.start(Target::new(pid, base, key, auth), ui.ctx().clone());
@@ -431,7 +431,7 @@ impl App {
         }
         let choice = ui.push_id(("ep", p.id), |ui| {
             if ui
-                .add_enabled(check.pending.is_none(), egui::Button::new(t("ep.check")))
+                .add_enabled(check.pending.is_none(), crate::ui_theme::button_widget(t("ep.check")))
                 .on_hover_text(t("ep.hint"))
                 .clicked()
             {

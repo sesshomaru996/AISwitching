@@ -832,3 +832,22 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+impl LoginSession {
+    pub fn fixture() -> Self {
+        Self {
+            cancel: Default::default(),
+            state: Arc::new(Mutex::new(LoginState::Running {
+                phase: crate::i18n::t("ui.pending").into(),
+                output_lines: vec![],
+                device_auth: DeviceAuthInfo {
+                    url: Some("https://example.test/device".into()),
+                    code: Some("ABCD-1234".into()),
+                },
+                started_at: Instant::now(),
+                interactive_fallback: false,
+            })),
+        }
+    }
+}

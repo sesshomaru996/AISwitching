@@ -72,13 +72,143 @@ fn scenes() -> Vec<Scene> {
         ("sessions-list-820", false, |app| {
             app.session_workspace.detail_open = false
         }),
+        ("new-session", true, |app| {
+            app.session_workspace.new_open = true
+        }),
+        ("preview", false, |app| {
+            app.session_workspace.preview =
+                Some(app.sessions_state.lock().unwrap().sessions.as_ref().clone())
+        }),
+        ("resume", true, |app| {
+            app.session_workspace.resume =
+                Some(app.sessions_state.lock().unwrap().sessions[0].key())
+        }),
+        ("send-anyway", false, |app| {
+            app.open_sessions(None, None, None);
+            app.session_workspace.detail_open = true;
+            let mut state = app.sessions_state.lock().unwrap();
+            state.selected_key = Some(state.sessions[2].key());
+            app.session_workspace.composer_key = state.selected_key.clone();
+            app.session_workspace.composer = line(5).into();
+            app.session_workspace.send_confirm = true;
+        }),
+        ("stats-820", true, |app| app.page = ActivePage::Stats),
         ("stats-dark", true, |app| app.page = ActivePage::Stats),
         ("stats-light", false, |app| app.page = ActivePage::Stats),
         ("settings-dark", true, |app| app.page = ActivePage::Settings),
         ("settings-light", false, |app| {
             app.page = ActivePage::Settings
         }),
+        ("settings-820", true, |app| app.page = ActivePage::Settings),
+        ("settings-quota", true, |app| {
+            app.desk.settings_zone = cockpit::SettingsZone::Quota
+        }),
+        ("settings-routing", false, |app| app.desk.routing = true),
+        ("settings-accounts", true, |app| {
+            app.desk.settings_zone = cockpit::SettingsZone::Accounts
+        }),
+        ("settings-alerts", false, |app| {
+            app.desk.settings_zone = cockpit::SettingsZone::Notifications
+        }),
+        ("settings-data", true, |app| {
+            app.desk.settings_zone = cockpit::SettingsZone::Data
+        }),
+        ("activity-log", true, |app| {
+            app.core
+                .lock()
+                .unwrap()
+                .logs
+                .push(LogLevel::Success, t("ui.saved"));
+            app.show_log_panel = true;
+        }),
+        ("prices", false, |app| app.stats.prices_open = true),
         ("remote-dark", true, |app| app.page = ActivePage::Remote),
+        ("remote-820", false, remote_on),
+        ("remote-on", true, remote_on),
+        ("pairing", false, |app| {
+            remote_on(app);
+            *app.remote_server.as_ref().unwrap().pairing.lock().unwrap() = Some(
+                remote::auth::Pairing::new("http://192.0.2.10:8080/", Instant::now()),
+            );
+        }),
+        ("review", true, |app| {
+            app.page = ActivePage::Quota;
+            app.desk.review = Some(vec![(
+                ProviderId::Claude,
+                "demo@example.test".into(),
+                "demo".into(),
+                true,
+            )]);
+        }),
+        ("quota-switch", false, |app| {
+            let c = app.core.lock().unwrap();
+            let profiles = c.vault.profiles();
+            app.desk.prompt = Some((ProviderId::Agy, profiles[4].id, profiles[5].id));
+        }),
+        ("pending", true, |app| {
+            app.pre_switch_rx = Some(mpsc::channel().1)
+        }),
+        ("unsaved", false, |app| {
+            app.modal = Some(Modal::Unsaved {
+                pid: ProviderId::Claude,
+                id: Uuid::nil(),
+                signature: "demo".into(),
+            })
+        }),
+        ("agy-error", true, |app| {
+            app.modal = Some(Modal::AgySaveError(t("desk.save_error").into()))
+        }),
+        ("endpoint", false, |app| {
+            app.modal = Some(Modal::Endpoint {
+                provider: ProviderId::Codex,
+                name: "Demo".into(),
+                base_url: "https://example.test".into(),
+                key: String::new(),
+                model: "demo".into(),
+            })
+        }),
+        ("save-current", true, |app| {
+            app.modal = Some(Modal::SaveCurrent {
+                provider: ProviderId::Codex,
+                snapshot: Snapshot::Codex(b"{}".to_vec()),
+                duplicate: Some((Uuid::nil(), "demo@example.test".into())),
+                activate: false,
+            })
+        }),
+        ("edit-profile", false, |app| {
+            app.modal = Some(Modal::EditProfile {
+                id: Uuid::nil(),
+                name: "Demo".into(),
+                note: String::new(),
+                color_tag: ColorTag::None,
+            })
+        }),
+        ("running", true, |app| running(app, Stage::Ask)),
+        ("confirm-close", false, |app| running(app, Stage::Confirm)),
+        ("login-progress", true, |app| {
+            app.login_session = Some(LoginSession::fixture());
+            app.modal = Some(Modal::AddAccount {
+                provider: ProviderId::Codex,
+            });
+        }),
+        ("vault-export", false, |app| {
+            app.modal = Some(Modal::ExportVault {
+                path: String::new(),
+                passphrase: String::new(),
+                confirm_passphrase: String::new(),
+                show_passphrase: false,
+                error: None,
+            })
+        }),
+        ("vault-import", true, |app| {
+            app.modal = Some(Modal::ImportVault {
+                path: String::new(),
+                passphrase: String::new(),
+                show_passphrase: false,
+                overwrite_duplicates: false,
+                error: None,
+            })
+        }),
         ("palette", true, |app| {
             app.page = ActivePage::Quota;
             app.desk.palette = true;
@@ -114,6 +244,82 @@ fn scenes() -> Vec<Scene> {
     all
 }
 
+fn running(app: &mut App, stage: Stage) {
+    app.modal = Some(Modal::ConfirmSwitchRunning {
+        stage,
+        request: SwitchRequest {
+            provider: ProviderId::Claude,
+            profile_id: Uuid::nil(),
+            profile_name: "demo@example.test".into(),
+            processes: vec![sessions::process::RunningProcess {
+                pid: 100,
+                session_candidate: true,
+                stoppable: true,
+                tool: ProviderId::Claude,
+                name: "claude".into(),
+                creation_filetime: None,
+            }],
+            sessions: app.sessions_state.lock().unwrap().sessions.as_ref().clone(),
+            scan_failed: false,
+        },
+    });
+}
+fn remote_on(app: &mut App) {
+    app.page = ActivePage::Remote;
+    let mut c = app.core.lock().unwrap();
+    c.settings.remote.enabled = true;
+    let mut devices = remote::devices::Devices::load(&c.vault_root).unwrap();
+    devices
+        .register(
+            Uuid::nil(),
+            remote::devices::Role::Viewer,
+            "Android",
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+    app.remote_server = Some(remote::api::RemoteServer::fixture(devices));
+}
+fn prepare(app: &mut App, scene: &Scene) {
+    app.modal = None;
+    app.desk.review = None;
+    app.desk.prompt = None;
+    app.pre_switch_rx = None;
+    app.login_session = None;
+    app.show_log_panel = false;
+    app.stats.prices_open = false;
+    app.remote_server = None;
+    app.core.lock().unwrap().settings.remote.enabled = false;
+    app.session_workspace.new_open = false;
+    app.session_workspace.resume = None;
+    app.session_workspace.preview = None;
+    app.session_workspace.send_confirm = false;
+    app.desk.palette = false;
+    app.desk.schedule.overlay = false;
+    if scene.name.starts_with("settings") {
+        app.page = ActivePage::Settings;
+    }
+    app.desk.routing = false;
+    if scene.name == "settings-routing" {
+        app.desk.settings_zone = cockpit::SettingsZone::Quota;
+    }
+    if scene.name == "settings-dark"
+        || scene.name == "settings-light"
+        || scene.name == "settings-820"
+    {
+        app.desk.settings_zone = cockpit::SettingsZone::General;
+    }
+    if matches!(
+        scene.name,
+        "new-session" | "preview" | "resume" | "send-anyway"
+    ) {
+        app.page = ActivePage::Sessions;
+        app.session_workspace.detail_open = true;
+        app.session_workspace.tab = 0;
+        let mut state = app.sessions_state.lock().unwrap();
+        state.selected_key = Some(state.sessions[0].key());
+    }
+    (scene.set)(app);
+}
 pub(super) fn approval(app: &mut App) {
     app.open_sessions(None, None, None);
     let mut state = app.sessions_state.lock().unwrap();
@@ -325,7 +531,7 @@ fn save_bmp(path: &Path, image: &egui::ColorImage) {
 }
 
 impl eframe::App for Shots {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let shot = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
                 egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -359,13 +565,13 @@ impl eframe::App for Shots {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(scene.size.into()));
         }
         if self.frames == 5 {
-            (scene.set)(&mut self.app);
+            prepare(&mut self.app, scene);
         }
-        if self.frames == 25 {
+        if self.frames == 14 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         self.frames += 1;
-        self.app.update(ctx, frame);
+        self.app.render_desktop(ctx);
         ctx.request_repaint();
     }
 }
@@ -455,7 +661,7 @@ fn shots() {
         "AI Center shots",
         options,
         Box::new(move |cc| {
-            let app = App::new(
+            let mut app = App::new(
                 cc,
                 paths,
                 [1400., 880.],
@@ -465,6 +671,8 @@ fn shots() {
                 }),
             );
             seed(&app, &profiles);
+            app.stats.seed_shots();
+            ui_theme::apply_style(&cc.egui_ctx, false);
             Ok(Box::new(Shots {
                 app,
                 scenes: scenes(),
@@ -639,6 +847,99 @@ fn session_layout_matrix() {
                         let after = frame(&mut app, vec![back]);
                         assert!(!app.session_workspace.detail_open);
                         assert_eq!(first(&before).unwrap().0, first(&after).unwrap().0);
+                    }
+                }
+            }
+        }
+    }
+    i18n::TEST_VI.set(false);
+}
+
+#[test]
+fn desktop_scene_matrix() {
+    let dir = fsutil::TestDir::new();
+    let (paths, profiles) = fixture(&dir);
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        paths,
+        MIN_WINDOW_SIZE,
+        Ok(AppSettings {
+            auto_suggestion_dismissed: true,
+            ..Default::default()
+        }),
+    );
+    seed(&app, &profiles);
+    app.stats.seed_shots();
+    let bounds = egui::Id::new("dialog-bounds");
+    for vi in [false, true] {
+        i18n::TEST_VI.set(vi);
+        for dark in [false, true] {
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            ui_theme::apply_style(&ctx, false);
+            for scale in [1., 1.5] {
+                for width in [820., 1099., 1100., 1400.] {
+                    let screen =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 560.));
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    app.page = ActivePage::Stats;
+                    for page in 0..=8 {
+                        app.stats.shot_page(page);
+                        let output = ctx.run(input.clone(), |ctx| app.render_desktop(ctx));
+                        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(text) if text.galley.text()==t("stats.overview"))),"stats {page} width {width}");
+                    }
+                    app.stats.shot_page(0);
+                    for scene in scenes().iter().skip_while(|s| s.name != "new-session") {
+                        prepare(&mut app, scene);
+                        let dialog = !scene.name.starts_with("settings")
+                            && !scene.name.starts_with("stats")
+                            && !scene.name.starts_with("remote");
+                        let mut render = || {
+                            ctx.run(input.clone(), |ctx| {
+                                ctx.data_mut(|d| d.remove::<(egui::Rect, egui::Rect)>(bounds));
+                                app.render_desktop(ctx);
+                            })
+                        };
+                        render();
+                        let output = render();
+                        let name = scene.name;
+                        let actual = ctx.data(|d| d.get_temp::<(egui::Rect, egui::Rect)>(bounds));
+                        assert_eq!(
+                            actual.is_some(),
+                            dialog,
+                            "{name} {width} {scale} {vi} {dark}"
+                        );
+                        if let Some((header, footer)) = actual {
+                            assert!(
+                                screen.expand(1.).contains_rect(header)
+                                    && screen.expand(1.).contains_rect(footer),
+                                "{name} {width} {scale}: {header:?} {footer:?}"
+                            );
+                        }
+                        assert!(
+                            output
+                                .shapes
+                                .iter()
+                                .any(|s| matches!(s.shape, egui::Shape::Text(_))),
+                            "{name}"
+                        );
+                        for shape in output.shapes {
+                            if let egui::Shape::Text(label) = shape.shape {
+                                assert!(!label.galley.text().contains("PERF WARNING"), "{name}");
+                            }
+                        }
                     }
                 }
             }

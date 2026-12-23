@@ -138,17 +138,17 @@ impl App {
         ui.collapsing(t("desk.launch"), |ui| {
             ui.small(path);
             ui.small(t("desk.isolation"));
-            egui::ComboBox::from_id_salt(&key)
+            crate::ui_theme::combo(&key)
                 .selected_text(&profiles.iter().find(|p| p.0 == *selected).unwrap().1)
                 .show_ui(ui, |ui| {
                     for (id, name) in profiles {
                         ui.selectable_value(selected, id, name);
                     }
                 });
-            save = ui.button(t("desk.default")).clicked();
-            forget = ui.button(t("aff.forget")).clicked();
-            ui.checkbox(&mut protect, t("aff.protect"));
-            launch = ui.button(t("desk.terminal")).clicked();
+            save = crate::ui_theme::button(ui, t("desk.default")).clicked();
+            forget = crate::ui_theme::button(ui, t("aff.forget")).clicked();
+            crate::ui_theme::check(ui, &mut protect, t("aff.protect"));
+            launch = crate::ui_theme::button(ui, t("desk.terminal")).clicked();
         });
         let id = *selected;
         if save || forget || protected != protect {
@@ -219,7 +219,7 @@ impl App {
                     _ => None,
                 });
                 ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {} {}", t(label), account.as_deref().unwrap_or(t("ui.unlinked")), quota.unwrap_or_default()));
-                if account.is_some() && ui.button(t("aff.switch")).clicked() { switch = Some(id); }
+                if account.is_some() && crate::ui_theme::button(ui, t("aff.switch")).clicked() { switch = Some(id); }
             }
         });
         drop(c);

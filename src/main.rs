@@ -80,37 +80,84 @@ const MIN_WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
 fn show_pairing(ui: &mut egui::Ui, pairing: &remote::auth::Pairing, remaining: u64) -> bool {
     let mut cancel = false;
     ui.ctx().request_repaint_after(Duration::from_secs(1));
-    ui_theme::inset_box(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let width = pairing.qr.width();
-            let px = ui.ctx().pixels_per_point();
-            let cell = (4.0 * px).round().max(1.0) / px;
-            let side = (width + 8) as f32 * cell;
-            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 6.0, egui::Color32::WHITE);
-            for y in 0..width {
-                for x in 0..width {
-                    if pairing.qr[(x, y)] == qrcode::Color::Dark {
-                        let at = rect.min + egui::vec2((x + 4) as f32, (y + 4) as f32) * cell;
-                        ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::Vec2::splat(cell)), 0.0, egui::Color32::BLACK);
+    let response = ui_theme::dialog_frame(
+        ui.ctx(),
+        "pair".into(),
+        t("remote.pair_title"),
+        640.,
+        |ui| {
+            ui.label(format!(
+                "{}: {}",
+                t("devices.permission"),
+                pairing.role.label()
+            ));
+            ui.horizontal_wrapped(|ui| {
+                let width = pairing.qr.width();
+                let px = ui.ctx().pixels_per_point();
+                let cell = (4.0 * px).round().max(1.0) / px;
+                let side = (width + 8) as f32 * cell;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 6.0, egui::Color32::WHITE);
+                for y in 0..width {
+                    for x in 0..width {
+                        if pairing.qr[(x, y)] == qrcode::Color::Dark {
+                            let at = rect.min + egui::vec2((x + 4) as f32, (y + 4) as f32) * cell;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(at, egui::Vec2::splat(cell)),
+                                0.0,
+                                egui::Color32::BLACK,
+                            );
+                        }
                     }
                 }
-            }
-            ui.vertical(|ui| {
-                let p = ui_theme::palette(ui);
-                ui.label(RichText::new(pairing.url.split('#').next().unwrap_or_default()).monospace().size(12.5).color(p.text_muted));
-                ui.label(egui::RichText::new(format!("{} {}", &pairing.code[..4], &pairing.code[4..])).family(ui_theme::named("mono-medium")).size(27.0).color(p.text_strong));
-                ui.label(ui_theme::mono(format!("{:02}:{:02} · {}", remaining / 60, remaining % 60, t("remote.pair_note"))).size(12.0).color(p.text_muted));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(t("remote.copy_pin")).clicked() { ui.ctx().copy_text(pairing.code.clone()); }
-                    if ui.button(t("remote.copy_link")).clicked() { ui.ctx().copy_text(pairing.url.clone()); }
-                    cancel = ui.add(ui_theme::danger_button(ui, t("remote.pair_cancel"))).clicked();
+                ui.vertical(|ui| {
+                    let p = ui_theme::palette(ui);
+                    ui.label(
+                        RichText::new(pairing.url.split('#').next().unwrap_or_default())
+                            .monospace()
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            &pairing.code[..4],
+                            &pairing.code[4..]
+                        ))
+                        .family(ui_theme::named("mono-medium"))
+                        .size(27.0)
+                        .color(p.text_strong),
+                    );
+                    ui.label(
+                        ui_theme::mono(format!(
+                            "{:02}:{:02} · {}",
+                            remaining / 60,
+                            remaining % 60,
+                            t("remote.pair_note")
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if crate::ui_theme::button(ui, t("remote.copy_pin")).clicked() {
+                            ui.ctx().copy_text(pairing.code.clone());
+                        }
+                        if crate::ui_theme::button(ui, t("remote.copy_link")).clicked() {
+                            ui.ctx().copy_text(pairing.url.clone());
+                        }
+                    });
                 });
             });
-        });
-    });
-    cancel
+        },
+        |ui| {
+            cancel = ui
+                .add(ui_theme::danger_button(ui, t("remote.pair_cancel")))
+                .clicked()
+        },
+    );
+    cancel || response.cancelled
 }
 
 fn main() -> eframe::Result<()> {
@@ -1200,19 +1247,7 @@ impl eframe::App for App {
         self.remote_desktop_tick(ctx);
         self.poll_background_events(ctx);
 
-        if self.show_log_panel && !self.stats.privacy {
-            self.render_log_panel(ctx);
-        }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode).canvas))
-            .show(ctx, |ui| self.shell(ui));
-
-        self.desktop_actions(ctx);
-        // Modals
-        if self.stats.privacy && !matches!(self.modal,None|Some(Modal::ConfirmSwitchRunning{..}|Modal::Unsaved{..})){
-            if let Some(session)=self.login_session.take(){session.cancel();}
-            self.modal=None;
-        }
-        self.render_modal(ctx);
+        self.render_desktop(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1244,6 +1279,66 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn render_desktop(&mut self, ctx: &egui::Context) {
+        if self.show_log_panel && !self.stats.privacy {
+            self.render_log_panel(ctx);
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(ui_theme::Palette::from_dark(ctx.style().visuals.dark_mode).canvas),
+            )
+            .show(ctx, |ui| self.shell(ui));
+
+        if self.stats.prices_open {
+            let (mut rates, mut automatic) = {
+                let core = self.core.lock().unwrap();
+                (
+                    core.settings.prices.clone(),
+                    core.settings.auto_refresh_prices,
+                )
+            };
+            let mut close = false;
+            let response = ui_theme::dialog_frame(
+                ctx,
+                "prices".into(),
+                t("desk.pricing"),
+                640.,
+                |ui| {
+                    self.stats.price_editor(ui, &mut rates, &mut automatic);
+                },
+                |ui| close = ui.add(ui_theme::primary_button(t("ui.close"))).clicked(),
+            );
+            self.stats.prices_open = !(close || response.cancelled);
+            let mut core = self.core.lock().unwrap();
+            if core.settings.prices != rates || core.settings.auto_refresh_prices != automatic {
+                core.settings.prices = rates;
+                core.settings.auto_refresh_prices = automatic;
+                match settings::save_settings(&core.vault_root, &core.settings) {
+                    Ok(()) => core.set_notice(NoticeKind::Success, t("ui.saved")),
+                    Err(err) => {
+                        core.set_notice(NoticeKind::Error, tr!("ui.settings_error", err = err))
+                    }
+                }
+                let _ = self.cmd_tx.send(ControllerCmd::SettingsChanged);
+            }
+        }
+        self.desktop_actions(ctx);
+        // Modals
+        if self.stats.privacy
+            && !matches!(
+                self.modal,
+                None | Some(Modal::ConfirmSwitchRunning { .. } | Modal::Unsaved { .. })
+            )
+        {
+            if let Some(session) = self.login_session.take() {
+                session.cancel();
+            }
+            self.modal = None;
+        }
+        self.render_modal(ctx);
+    }
+
     fn sync_remote_server(&mut self) {
         let remote = {
             let mut core = self.core.lock().unwrap();
@@ -1277,6 +1372,7 @@ impl App {
     }
 
     fn render_remote(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(ui.available_width().min(720.));
         let mut settings = self.core.lock().unwrap().settings.clone();
         let original = settings.remote.clone();
         let (status_tone, status_text) = if self.remote_error.is_some() {
@@ -1288,8 +1384,12 @@ impl App {
         };
         ui.horizontal_wrapped(|ui| {
             ui_theme::status_pill(ui, status_tone, status_text);
-            if self.remote_server.is_some() && ui.add(ui_theme::danger_button(ui, t("remote.stop")))
-                .on_hover_text(t("remote.stop_hint")).clicked() {
+            if self.remote_server.is_some()
+                && ui
+                    .add(ui_theme::danger_button(ui, t("remote.stop")))
+                    .on_hover_text(t("remote.stop_hint"))
+                    .clicked()
+            {
                 settings.remote.enabled = false;
             }
         });
@@ -1299,177 +1399,240 @@ impl App {
         let last = self.session_control.last_request.load(Ordering::Relaxed);
         let last = chrono::DateTime::from_timestamp(last as i64, 0)
             .filter(|_| last != 0)
-            .map(|v| v.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .map(|v| {
+                v.with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
             .unwrap_or_else(|| "-".into());
         let remote_error = self.remote_error.clone();
         let listening_addr = self.remote_server.as_ref().map(|s| s.address);
 
-        ui_theme::section_card(
+        ui_theme::toggle_row(
             ui,
-            Some('\u{E774}'),
+            &mut settings.remote.enabled,
             t("remote.server_title"),
             Some(t("remote.server_sub")),
-            |_| {},
-            |ui| {
-                let remote = &mut settings.remote;
-                ui_theme::toggle_row(ui, &mut remote.enabled, t("remote.enabled"), None);
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(t("remote.bind"));
-                    ui.add(crate::ui_theme::input(ui, &mut remote.bind).desired_width(130.0));
-                    ui.label(t("remote.port"));
-                    ui.add(egui::DragValue::new(&mut remote.port).range(1..=65535));
-                    if remote.bind != "0.0.0.0" && ui.button(t("remote.bind_all")).clicked() {
-                        remote.bind = "0.0.0.0".into();
-                    }
-                });
-                ui.add_space(8.0);
-                if let Some(error) = &remote_error {
-                    ui_theme::banner(
-                        ui,
-                        ui_theme::Tone::Danger,
-                        &format!("{}: {error}", t("remote.error")),
-                        |_| {},
-                    );
-                    ui.add_space(6.0);
-                }
-                ui_theme::inset_box(ui, |ui| {
-                    let p = ui_theme::palette(ui);
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(addr) = listening_addr {
-                            ui.label(RichText::new(format!("{}:", t("remote.listening"))).color(p.text_muted));
-                            ui.label(RichText::new(addr.to_string()).family(ui_theme::named("mono-medium")).color(p.text_strong));
-                        } else {
-                            ui.label(RichText::new(t("remote.off")).color(p.text_muted));
-                        }
-                    });
-                    ui.label(
-                        ui_theme::mono(format!("{}: {clients}  ·  {}: {last}", t("remote.clients"), t("remote.last")))
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                });
-            },
         );
-
+        if let Some(error) = &remote_error {
+            ui_theme::notice_actions(
+                ui,
+                ui_theme::Tone::Danger,
+                &format!("{}: {error}", t("remote.error")),
+                None,
+                None,
+            );
+            ui.add_space(6.0);
+        }
+        ui.scope(|ui| {
+            let p = ui_theme::palette(ui);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(addr) = listening_addr {
+                    ui.label(
+                        RichText::new(format!("{}:", t("remote.listening"))).color(p.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(addr.to_string())
+                            .family(ui_theme::named("mono-medium"))
+                            .color(p.text_strong),
+                    );
+                } else {
+                    ui.label(RichText::new(t("remote.off")).color(p.text_muted));
+                }
+            });
+            ui.label(
+                ui_theme::mono(format!(
+                    "{}: {clients}  ·  {}: {last}",
+                    t("remote.clients"),
+                    t("remote.last")
+                ))
+                .size(12.0)
+                .color(p.text_muted),
+            );
+        });
         if let Some(server) = &mut self.remote_server {
             ui.add_space(10.0);
-            ui_theme::section_card(
+            let p = ui_theme::palette(ui);
+            ui_theme::setting_row(
                 ui,
-                Some('\u{E8CC}'),
-                t("remote.pair_title"),
-                Some(t("remote.devices_sub")),
-                |_| {},
-                |ui| {
-                    let p = ui_theme::palette(ui);
-                    ui.label(crate::ui_theme::semibold(t("devices.title")));
-                    ui.label(RichText::new(t("devices.help")).size(12.0).color(p.text_muted));
-                    ui.add_space(6.0);
-                    server.devices.lock().unwrap().show(ui);
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(t("devices.permission"));
-                        server.pair_role.select(ui, "pair-role");
-                    });
-                    ui.label(RichText::new(t("remote.network_note")).size(12.0).color(p.text_muted));
-                    let endpoints = remote::endpoints(server.address, ui.ctx());
-                    if endpoints.is_none() {
-                        crate::ui_theme::loading_state(ui);
-                    } else if endpoints.as_ref().is_some_and(Vec::is_empty) {
-                        ui.add_space(4.0);
-                        ui_theme::banner(ui, ui_theme::Tone::Warning, t("remote.no_address"), |_| {});
-                    }
-                    ui.add_space(6.0);
-                    let mut pairing = server.pairing.lock().unwrap();
-                    for (kind, addr) in endpoints.unwrap_or_default() {
-                        let url = format!("http://{addr}/");
-                        ui_theme::inset_box(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let label = match kind {
-                                    remote::Network::Tailscale => "Tailscale",
-                                    remote::Network::Lan => "LAN",
-                                    remote::Network::Other => "IP",
-                                };
-                                ui_theme::status_pill(
-                                    ui,
-                                    if kind == remote::Network::Tailscale {
-                                        ui_theme::Tone::Success
-                                    } else {
-                                        ui_theme::Tone::Info
-                                    },
-                                    label,
-                                );
-                                ui.monospace(&url);
-                                if ui.button(t("remote.copy")).clicked() {
-                                    ui.ctx().copy_text(url.clone());
-                                }
-                                if ui.add(ui_theme::primary_button(t("remote.pair"))).clicked() {
-                                    let mut new = remote::auth::Pairing::new(&url, Instant::now());
-                                    new.role = server.pair_role;
-                                    *pairing = Some(new);
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                    }
-                    if let Some(code) = pairing.as_ref() {
-                        ui.add_space(4.0);
-                        ui.label(format!("{}: {}", t("devices.permission"), code.role.label()));
-                        let remaining = code.expires.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64;
-                        if remaining == 0 || show_pairing(ui, code, remaining) {
-                            *pairing = None;
-                        }
-                    }
-                },
+                t("devices.permission"),
+                Some(t("remote.network_note")),
+                |ui| server.pair_role.select(ui, "pair-role"),
             );
-        }
-
-        ui.add_space(10.0);
-        ui_theme::section_card(
-            ui,
-            Some('\u{E72E}'),
-            t("remote.security_title"),
-            Some(t("remote.security_sub")),
-            |_| {},
-            |ui| {
-                let remote = &mut settings.remote;
-                ui_theme::setting_row(ui, t("remote.token"), None, |ui| {
-                    ui.add(crate::ui_theme::input(ui, &mut remote.token).desired_width(140.).password(true).interactive(false));
-                    if ui.button(t("remote.copy")).clicked() {
-                        ui.ctx().copy_text(remote.token.clone());
+            #[cfg(test)]
+            let endpoints = if server.is_fixture() {
+                Some(vec![
+                    (remote::Network::Lan, server.address),
+                    (
+                        remote::Network::Tailscale,
+                        "100.64.0.2:8080".parse().unwrap(),
+                    ),
+                ])
+            } else {
+                remote::endpoints(server.address, ui.ctx())
+            };
+            #[cfg(not(test))]
+            let endpoints = remote::endpoints(server.address, ui.ctx());
+            if endpoints.is_none() {
+                crate::ui_theme::loading_state(ui);
+            } else if endpoints.as_ref().is_some_and(Vec::is_empty) {
+                ui.add_space(4.0);
+                ui_theme::notice_actions(
+                    ui,
+                    ui_theme::Tone::Warning,
+                    t("remote.no_address"),
+                    None,
+                    None,
+                );
+            }
+            ui.add_space(6.0);
+            let mut pairing = server.pairing.lock().unwrap();
+            for (kind, addr) in endpoints.unwrap_or_default() {
+                let url = format!("http://{addr}/");
+                let label = match kind {
+                    remote::Network::Tailscale => "Tailscale",
+                    remote::Network::Lan => "LAN",
+                    remote::Network::Other => "IP",
+                };
+                ui_theme::setting_row(ui, label, Some(&url), |ui| {
+                    if crate::ui_theme::button(ui, t("remote.copy")).clicked() {
+                        ui.ctx().copy_text(url.clone());
                     }
-                    if ui.button(t("remote.regenerate")).clicked() {
-                        remote.token = remote::auth::generate_token();
+                    if ui.add(ui_theme::primary_button(t("remote.pair"))).clicked() {
+                        let mut new = remote::auth::Pairing::new(&url, Instant::now());
+                        new.role = server.pair_role;
+                        *pairing = Some(new);
                     }
                 });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                for (label, id, value, choices) in [
-                    ("Claude", "remote_claude", &mut remote.claude_permission_mode, &["default", "acceptEdits", "plan", "bypassPermissions"][..]),
-                    ("Codex", "remote_codex", &mut remote.codex_sandbox, &["read-only", "workspace-write", "danger-full-access"][..]),
-                    (ProviderId::Agy.display_name(), "remote_agy", &mut remote.agy_mode, &["accept-edits", "auto", "plan"][..]),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([96.0, ui.spacing().interact_size.y], egui::Label::new(crate::ui_theme::semibold(label)));
-                        egui::ComboBox::from_id_salt(id)
-                            .selected_text(value.as_str())
-                            .show_ui(ui, |ui| {
-                                for choice in choices {
-                                    ui.selectable_value(value, (*choice).to_owned(), *choice);
-                                }
-                            });
-                    });
+            }
+            if let Some(code) = pairing.as_ref() {
+                let remaining = code
+                    .expires
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .div_ceil(1000) as u64;
+                if remaining == 0 || show_pairing(ui, code, remaining) {
+                    *pairing = None;
                 }
-            },
-        );
-
+            }
+            drop(pairing);
+            ui.label(crate::ui_theme::semibold(t("devices.title")));
+            ui.label(
+                RichText::new(t("devices.help"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+            server.devices.lock().unwrap().show(ui);
+        }
+        ui.add_space(12.);
+        ui_theme::section_label(ui, t("remote.security_title"));
+        ui.small(t("remote.security_sub"));
+        let remote = &mut settings.remote;
+        ui_theme::setting_row(ui, t("remote.bind"), None, |ui| {
+            ui.add(ui_theme::input(ui, &mut remote.bind).desired_width(130.));
+            if remote.bind != "0.0.0.0"
+                && crate::ui_theme::button(ui, t("remote.bind_all")).clicked()
+            {
+                remote.bind = "0.0.0.0".into();
+            }
+        });
+        ui_theme::setting_row(ui, t("remote.port"), None, |ui| {
+            // A configured zero asks the OS for an ephemeral port. Rendering must not restart the listener.
+            ui.add(
+                egui::DragValue::new(&mut remote.port)
+                    .range(1..=65535)
+                    .clamp_existing_to_range(false),
+            );
+        });
+        ui_theme::setting_row(ui, t("remote.token"), None, |ui| {
+            ui.add(
+                crate::ui_theme::input(ui, &mut remote.token)
+                    .desired_width(140.)
+                    .password(true)
+                    .interactive(false),
+            );
+            if crate::ui_theme::button(ui, t("remote.copy")).clicked() {
+                ui.ctx().copy_text(remote.token.clone());
+            }
+            if ui
+                .add(ui_theme::danger_button(ui, t("remote.regenerate")))
+                .clicked()
+            {
+                remote.token = remote::auth::generate_token();
+            }
+        });
+        for (label, id, value, choices) in [
+            (
+                "Claude",
+                "remote_claude",
+                &mut remote.claude_permission_mode,
+                &["default", "acceptEdits", "plan", "bypassPermissions"][..],
+            ),
+            (
+                "Codex",
+                "remote_codex",
+                &mut remote.codex_sandbox,
+                &["read-only", "workspace-write", "danger-full-access"][..],
+            ),
+            (
+                ProviderId::Agy.display_name(),
+                "remote_agy",
+                &mut remote.agy_mode,
+                &["accept-edits", "auto", "plan"][..],
+            ),
+        ] {
+            ui_theme::setting_row(ui, label, None, |ui| {
+                crate::ui_theme::combo(id)
+                    .selected_text(value.as_str())
+                    .show_ui(ui, |ui| {
+                        for choice in choices {
+                            ui.selectable_value(value, (*choice).to_owned(), *choice);
+                        }
+                    });
+            });
+        }
+        ui_theme::setting_row(ui, t("p4.timeout"), None, |ui| {
+            ui.add(
+                egui::DragValue::new(&mut remote.turn_timeout_minutes)
+                    .range(1..=u32::MAX)
+                    .clamp_existing_to_range(false),
+            );
+        });
+        let mut added_root = false;
+        ui_theme::setting_row(ui, t("p4.roots"), Some(t("p4.root_hint")), |ui| {
+            let path = self.desk.root_draft.trim();
+            if ui_theme::enabled_primary(
+                ui,
+                Path::new(path).is_absolute() && !remote.allowed_roots.iter().any(|p| p == path),
+                t("stats.add"),
+            )
+            .clicked()
+            {
+                remote.allowed_roots.push(path.to_owned());
+                added_root = true;
+            }
+            ui.add(ui_theme::input(ui, &mut self.desk.root_draft).desired_width(200.));
+        });
+        remote.allowed_roots.retain(|path| {
+            let mut remove = false;
+            ui_theme::setting_row(ui, path, None, |ui| {
+                remove = ui
+                    .add(ui_theme::danger_button(ui, t("stats.remove")))
+                    .clicked()
+            });
+            !remove
+        });
         if settings.remote != original {
             let mut core = self.core.lock().unwrap();
             match settings::save_settings(&core.vault_root, &settings) {
-                Ok(()) => core.settings = settings,
+                Ok(()) => {
+                    if added_root {
+                        self.desk.root_draft.clear();
+                    }
+                    core.settings = settings;
+                    core.log(LogLevel::Success, t("ui.saved"));
+                }
                 Err(error) => self.remote_error = Some(error.to_string()),
             }
             ui.ctx().request_repaint();
@@ -1501,381 +1664,488 @@ impl App {
 
     fn render_settings_panel(&mut self, ui: &mut egui::Ui) {
         let loading_count = self.core.lock().unwrap().quota_loading.len();
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui_theme::enabled_primary(ui, loading_count == 0, t("ui.check_now"))
-                    .clicked()
-                {
-                    let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
-                }
-            });
-        });
-        ui.add_space(6.0);
-
-        ui_theme::inset_box(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (zone, key) in [
-                    (cockpit::SettingsZone::All, "settings.zone.all"),
-                    (cockpit::SettingsZone::General, "settings.zone.general"),
-                    (cockpit::SettingsZone::Accounts, "settings.zone.accounts"),
-                    (cockpit::SettingsZone::Quota, "settings.zone.quota"),
-                    (cockpit::SettingsZone::Notifications, "settings.zone.notifications"),
-                    (cockpit::SettingsZone::Data, "settings.zone.data"),
-                ] {
-                    ui_theme::segmented_pill(ui, &mut self.desk.settings_zone, zone, t(key));
-                }
-            });
-        });
-        ui.add_space(8.0);
-
-        let (mut settings, schedule_snapshot, profiles) = {
-            let core = self.core.lock().unwrap();
-            let profiles: Vec<_> = core
-                .vault
-                .profiles()
-                .iter()
-                .filter(|p| !core.settings.archived.contains(&p.id))
-                .cloned()
-                .collect();
-            (core.settings.clone(), core.scheduler.clone(), profiles)
+        use cockpit::SettingsZone::*;
+        let groups = [
+            (General, "settings.zone.general"),
+            (Quota, "settings.zone.quota"),
+            (Accounts, "settings.zone.accounts"),
+            (Notifications, "settings.zone.notifications"),
+            (Data, "settings.zone.data"),
+        ];
+        let width = if ui.available_width() < 850. {
+            170.
+        } else {
+            214.
         };
-        let original = settings.clone();
-        let prev_startup = settings.launch_on_startup;
-        let mut lang_choice = settings.language;
-        let mut open_backup = false;
-        let mut open_export = false;
-        let mut open_import = false;
+        egui::SidePanel::left("settings-list")
+            .resizable(false)
+            .exact_width(width)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 0)))
+            .show_inside(ui, |ui| {
+                ui.label(ui_theme::semibold(t("ui.settings")).size(ui_theme::PAGE));
+                ui.add_space(10.);
+                ui.spacing_mut().item_spacing.y = 4.;
+                for (zone, key) in groups {
+                    if ui_theme::nav_row(ui, self.desk.settings_zone == zone, t(key)).clicked() {
+                        self.desk.settings_zone = zone;
+                        self.desk.routing = false;
+                    }
+                }
+            });
         let zone = self.desk.settings_zone;
-        let show_zone = |z| zone == cockpit::SettingsZone::All || zone == z;
-
-        egui::ScrollArea::vertical()
-            .id_salt("settings_scroll")
-            .auto_shrink([false, false])
+        let title = groups.iter().find(|g| g.0 == zone).unwrap().1;
+        let margin = if width > 200. { 40 } else { 16 };
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: margin,
+                ..Default::default()
+            })
             .show(ui, |ui| {
-                if show_zone(cockpit::SettingsZone::General) {
-                    ui_theme::section_card(
-                        ui,
-                        Some('\u{E713}'),
-                        t("settings.general_title"),
-                        Some(t("settings.general_sub")),
-                        |_| {},
-                        |ui| {
-                            ui_theme::setting_row(ui, t("app.language"), None, |ui| {
-                                for (val, key) in [
-                                    (Language::Auto, "app.auto"),
-                                    (Language::En, "app.english"),
-                                    (Language::Vi, "app.vietnamese"),
-                                ] {
-                                    ui_theme::segmented_pill(ui, &mut lang_choice, val, t(key));
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui_theme::setting_row(ui, t("desk.theme"), None, |ui| {
-                                for (mode, label) in [
-                                    (settings::Theme::System, t("desk.system")),
-                                    (settings::Theme::Light, t("desk.light")),
-                                    (settings::Theme::Dark, t("desk.dark")),
-                                ] {
-                                    ui_theme::segmented_pill(ui, &mut settings.theme, mode, label);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui_theme::toggle_row(ui, &mut settings.compact, t("desk.compact"), None);
-                            ui.add_space(4.0);
-                            ui_theme::toggle_row(ui, &mut settings.privacy, t("desk.privacy"), None);
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui_theme::section_eyebrow(ui, t("settings.tray_section"));
-                            ui.add_space(4.0);
-                            ui_theme::toggle_row(ui, &mut settings.minimize_to_tray_on_close, t("ui.minimize"), None);
-                            ui.add_space(4.0);
-                            ui_theme::toggle_row(ui, &mut settings.start_minimized_to_tray, t("ui.minimized"), None);
-                            ui.add_space(4.0);
-                            ui_theme::toggle_row(ui, &mut settings.launch_on_startup, t("ui.startup"), None);
-                            ui.add_space(4.0);
-                            ui_theme::toggle_row(ui, &mut settings.tray_alert_icon, t("desk.tray_alert"), None);
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(t("ui.tray_hint")).size(12.0).color(ui_theme::palette(ui).text_muted));
-                        },
-                    );
-                    ui.add_space(10.0);
+                if self.shell_header(ui, t(title)) {
+                    return;
                 }
-
-                if show_zone(cockpit::SettingsZone::Accounts) {
-                    ui_theme::section_card(
-                        ui,
-                        Some('\u{E77B}'),
-                        t("settings.accounts_title"),
-                        Some(t("settings.accounts_sub")),
-                        |_| {},
-                        |ui| {
-                            ui_theme::setting_row(ui, t("desk.local"), Some(t("desk.local_hint")), |ui| {
-                                for (mode, label) in [
-                                    (settings::Detection::Off, t("desk.off")),
-                                    (settings::Detection::Ask, t("desk.ask")),
-                                    (settings::Detection::Auto, t("desk.auto")),
-                                ] {
-                                    ui_theme::segmented_pill(ui, &mut settings.detection, mode, label);
+                let (mut settings, schedule_snapshot, profiles) = {
+                    let core = self.core.lock().unwrap();
+                    let profiles: Vec<_> = core
+                        .vault
+                        .profiles()
+                        .iter()
+                        .filter(|p| !core.settings.archived.contains(&p.id))
+                        .cloned()
+                        .collect();
+                    (core.settings.clone(), core.scheduler.clone(), profiles)
+                };
+                let original = settings.clone();
+                let prev_startup = settings.launch_on_startup;
+                let mut lang_choice = settings.language;
+                let mut open_backup = false;
+                let mut open_export = false;
+                let mut open_import = false;
+                egui::ScrollArea::vertical()
+                    .id_salt(("settings", title, self.desk.routing))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width().min(720.));
+                        let p = ui_theme::palette(ui);
+                        match zone {
+                            General => {
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("app.language"),
+                                    Some(t("hint.language")),
+                                    |ui| {
+                                        for (val, key) in [
+                                            (Language::En, "app.english"),
+                                            (Language::Vi, "app.vietnamese"),
+                                            (Language::Auto, "app.auto"),
+                                        ] {
+                                            ui_theme::segment(ui, &mut lang_choice, val, t(key));
+                                        }
+                                    },
+                                );
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("desk.theme"),
+                                    Some(t("hint.theme")),
+                                    |ui| {
+                                        for (mode, label) in [
+                                            (settings::Theme::Dark, t("desk.dark")),
+                                            (settings::Theme::Light, t("desk.light")),
+                                            (settings::Theme::System, t("desk.system")),
+                                        ] {
+                                            ui_theme::segment(ui, &mut settings.theme, mode, label);
+                                        }
+                                    },
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.compact,
+                                    t("desk.compact"),
+                                    Some(t("hint.compact")),
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.privacy,
+                                    t("desk.privacy"),
+                                    Some(t("hint.privacy")),
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.minimize_to_tray_on_close,
+                                    t("ui.minimize"),
+                                    Some(t("hint.tray")),
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.start_minimized_to_tray,
+                                    t("ui.minimized"),
+                                    None,
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.launch_on_startup,
+                                    t("ui.startup"),
+                                    None,
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.wsl_sessions,
+                                    t("sx.wsl"),
+                                    Some(t("sx.wsl_hint")),
+                                );
+                                ui.label(
+                                    RichText::new(t("ui.tray_hint"))
+                                        .size(12.0)
+                                        .color(ui_theme::palette(ui).text_muted),
+                                );
+                            }
+                            Accounts => {
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("desk.local"),
+                                    Some(t("desk.local_hint")),
+                                    |ui| {
+                                        for (mode, label) in [
+                                            (settings::Detection::Auto, t("desk.auto")),
+                                            (settings::Detection::Ask, t("desk.ask")),
+                                            (settings::Detection::Off, t("desk.off")),
+                                        ] {
+                                            ui_theme::segment(
+                                                ui,
+                                                &mut settings.detection,
+                                                mode,
+                                                label,
+                                            );
+                                        }
+                                        if settings.detection == settings::Detection::Auto {
+                                            settings.auto_suggestion_dismissed = true;
+                                        }
+                                    },
+                                );
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("settings.process_policy"),
+                                    Some(t("ui.tray_policy")),
+                                    |ui| {
+                                        for (pol, label) in [
+                                            (Policy::Now, t("ui.switch_now")),
+                                            (Policy::Close, t("ui.close_all")),
+                                            (Policy::Ask, t("ui.ask")),
+                                        ] {
+                                            ui_theme::segment(
+                                                ui,
+                                                &mut settings.switch_policy,
+                                                pol,
+                                                label,
+                                            );
+                                        }
+                                    },
+                                );
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("ui.claude_refresh"),
+                                    Some(t("ui.refresh_note")),
+                                    |ui| {
+                                        for (mode, key) in [
+                                            (ClaudeRefreshMode::Off, "ui.refresh_off"),
+                                            (
+                                                ClaudeRefreshMode::OfficialThenApp,
+                                                "ui.official_then_app",
+                                            ),
+                                            (ClaudeRefreshMode::OfficialOnly, "ui.official_only"),
+                                        ] {
+                                            ui_theme::segment(
+                                                ui,
+                                                &mut settings.claude_refresh_mode,
+                                                mode,
+                                                t(key),
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(t("ui.safety")).size(12.0).color(p.text_muted),
+                                );
+                            }
+                            Quota if self.desk.routing => {
+                                if ui_theme::button(ui, t("stats.back")).clicked() {
+                                    self.desk.routing = false;
                                 }
-                                if settings.detection == settings::Detection::Auto {
-                                    settings.auto_suggestion_dismissed = true;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui_theme::setting_row(ui, t("settings.process_policy"), Some(t("ui.tray_policy")), |ui| {
-                                for (pol, label) in [
-                                    (Policy::Ask, t("ui.ask")),
-                                    (Policy::Close, t("ui.close_all")),
-                                    (Policy::Now, t("ui.switch_now")),
-                                ] {
-                                    ui_theme::segmented_pill(ui, &mut settings.switch_policy, pol, label);
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            scheduler::settings_ui(ui, &mut settings, &profiles);
-                        },
-                    );
-                    ui.add_space(10.0);
-                }
-
-                if show_zone(cockpit::SettingsZone::Quota) {
-                    ui_theme::section_card(
-                        ui,
-                        Some('\u{E9D9}'),
-                        t("ui.quota_settings"),
-                        Some(t("settings.quota_sub")),
-                        |_| {},
-                        |ui| {
-                            let p = ui_theme::palette(ui);
-                            ui_theme::toggle_row(ui, &mut settings.auto_check_quota, t("ui.auto_check"), None);
-                            ui.add_space(6.0);
-                            ui_theme::setting_row(ui, t("ui.interval"), None, |ui| {
-                                for mins in ALLOWED_INTERVALS {
-                                    ui_theme::segmented_pill(
+                                scheduler::settings_ui(ui, &mut settings, &profiles);
+                            }
+                            Quota => {
+                                ui_theme::setting_row(ui, t("ui.scheduler"), None, |ui| {
+                                    if ui_theme::enabled_primary(
                                         ui,
-                                        &mut settings.quota_interval_minutes,
-                                        mins,
-                                        &tr!("ui.minutes", mins = mins),
+                                        loading_count == 0,
+                                        t("ui.check_now"),
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = self.cmd_tx.send(ControllerCmd::CheckQuotaNow);
+                                    }
+                                });
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.auto_check_quota,
+                                    t("ui.auto_check"),
+                                    None,
+                                );
+                                ui_theme::setting_row(ui, t("ui.interval"), None, |ui| {
+                                    for mins in ALLOWED_INTERVALS.into_iter().rev() {
+                                        ui_theme::segment(
+                                            ui,
+                                            &mut settings.quota_interval_minutes,
+                                            mins,
+                                            &tr!("ui.minutes", mins = mins),
+                                        );
+                                    }
+                                });
+                                ui_theme::setting_row(ui, t("ui.scope"), None, |ui| {
+                                    ui_theme::segment(
+                                        ui,
+                                        &mut settings.quota_check_scope,
+                                        QuotaCheckScope::AllOAuth,
+                                        t("ui.all_oauth"),
                                     );
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui_theme::setting_row(ui, t("ui.scope"), None, |ui| {
-                                ui_theme::segmented_pill(
-                                    ui,
-                                    &mut settings.quota_check_scope,
-                                    QuotaCheckScope::ActiveOnly,
-                                    t("ui.active_only"),
-                                );
-                                ui_theme::segmented_pill(
-                                    ui,
-                                    &mut settings.quota_check_scope,
-                                    QuotaCheckScope::AllOAuth,
-                                    t("ui.all_oauth"),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            ui_theme::setting_row(ui, t("ui.low_quota"), None, |ui| {
-                                ui_theme::toggle_switch(ui, &mut settings.low_quota_alert_enabled);
-                                let mut threshold = i32::from(settings.low_quota_threshold_percent);
-                                let drag = egui::DragValue::new(&mut threshold).range(1..=95).suffix("%");
-                                if ui.add_enabled(settings.low_quota_alert_enabled, drag).changed() {
-                                    settings.low_quota_threshold_percent = threshold.clamp(1, 95) as u8;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui_theme::setting_row(ui, t("ui.claude_refresh"), Some(t("ui.refresh_note")), |ui| {
-                                for (mode, key) in [
-                                    (ClaudeRefreshMode::OfficialOnly, "ui.official_only"),
-                                    (ClaudeRefreshMode::OfficialThenApp, "ui.official_then_app"),
-                                    (ClaudeRefreshMode::Off, "ui.refresh_off"),
-                                ] {
-                                    ui_theme::segmented_pill(ui, &mut settings.claude_refresh_mode, mode, t(key));
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(t("ui.safety")).size(12.0).color(p.text_muted));
-                            ui.add_space(8.0);
-                            ui_theme::inset_box(ui, |ui| {
-                                ui.label(ui_theme::semibold(t("ui.scheduler")).size(13.).color(p.text_strong));
+                                    ui_theme::segment(
+                                        ui,
+                                        &mut settings.quota_check_scope,
+                                        QuotaCheckScope::ActiveOnly,
+                                        t("ui.active_only"),
+                                    );
+                                });
+                                ui_theme::setting_row(ui, t("ui.low_quota"), None, |ui| {
+                                    let mut threshold =
+                                        i32::from(settings.low_quota_threshold_percent);
+                                    let drag = egui::DragValue::new(&mut threshold)
+                                        .range(1..=95)
+                                        .suffix("%");
+                                    if ui.add(drag).changed() {
+                                        settings.low_quota_threshold_percent =
+                                            threshold.clamp(1, 95) as u8;
+                                    }
+                                });
+                                ui_theme::setting_row(ui, t("p4.routing"), None, |ui| {
+                                    if ui_theme::button(ui, t("ui.edit")).clicked() {
+                                        self.desk.routing = true;
+                                    }
+                                });
                                 ui.add_space(4.0);
                                 let now = Utc::now();
                                 for pid in ALL_PROVIDERS {
-                                    let (dot_tone, summary) = match schedule_snapshot.providers.get(&pid) {
-                                        None => (ui_theme::Tone::Neutral, t("ui.not_run").to_owned()),
-                                        Some(st) if st.rate_limited_until.is_some_and(|u| u > now) => {
+                                    let (dot_tone, summary) = match schedule_snapshot
+                                        .providers
+                                        .get(&pid)
+                                    {
+                                        None => {
+                                            (ui_theme::Tone::Neutral, t("ui.not_run").to_owned())
+                                        }
+                                        Some(st)
+                                            if st.rate_limited_until.is_some_and(|u| u > now) =>
+                                        {
                                             let until = st.rate_limited_until.unwrap();
                                             (
                                                 ui_theme::Tone::Warning,
-                                                tr!("ui.paused", time = until.with_timezone(&Local).format("%H:%M")),
+                                                tr!(
+                                                    "ui.paused",
+                                                    time =
+                                                        until.with_timezone(&Local).format("%H:%M")
+                                                ),
                                             )
                                         }
                                         Some(st) if st.consecutive_errors > 0 => {
                                             let next = st
                                                 .next_allowed_at
-                                                .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
+                                                .map(|u| {
+                                                    u.with_timezone(&Local)
+                                                        .format("%H:%M")
+                                                        .to_string()
+                                                })
                                                 .unwrap_or_else(|| "?".into());
                                             (
                                                 ui_theme::Tone::Danger,
-                                                tr!("ui.backoff", errors = st.consecutive_errors, time = next),
+                                                tr!(
+                                                    "ui.backoff",
+                                                    errors = st.consecutive_errors,
+                                                    time = next
+                                                ),
                                             )
                                         }
                                         Some(st) => {
                                             let last = st
                                                 .last_attempt_at
-                                                .map(|u| u.with_timezone(&Local).format("%H:%M").to_string())
+                                                .map(|u| {
+                                                    u.with_timezone(&Local)
+                                                        .format("%H:%M")
+                                                        .to_string()
+                                                })
                                                 .unwrap_or_else(|| t("ui.not_run").into());
-                                            (ui_theme::Tone::Success, tr!("ui.last_check", last = last))
+                                            (
+                                                ui_theme::Tone::Success,
+                                                tr!("ui.last_check", last = last),
+                                            )
                                         }
                                     };
                                     let (_, _, dot_fg) = p.tone(dot_tone);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.colored_label(dot_fg, "●");
                                         ui.label(crate::ui_theme::semibold(pid.display_name()));
-                                        ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
+                                        ui.label(
+                                            RichText::new(summary).size(12.0).color(p.text_muted),
+                                        );
                                     });
                                 }
-                            });
-                        },
-                    );
-                    ui.add_space(10.0);
-                }
-
-                if show_zone(cockpit::SettingsZone::Notifications) {
-                    ui_theme::section_card(
-                        ui,
-                        Some('\u{EA8F}'),
-                        t("settings.notifications_title"),
-                        Some(t("settings.notifications_sub")),
-                        |_| {},
-                        |ui| {
-                            ui_theme::toggle_row(ui, &mut settings.wsl_sessions, t("sx.wsl"), Some(t("sx.wsl_hint")));
-                            ui_theme::toggle_row(ui, &mut settings.session_notifications_enabled, t("ui.notify"), None);
-                            ui.add_space(6.0);
-                            self.render_notification_options(ui, &mut settings);
-                        },
-                    );
-                    ui.add_space(10.0);
-                }
-
-                if show_zone(cockpit::SettingsZone::Data) {
-                    let stats = &mut self.stats;
-                    let inventory = &mut self.inventory;
-                    ui_theme::section_card(
-                        ui,
-                        Some('\u{E8B7}'),
-                        t("settings.data_title"),
-                        Some(t("settings.data_sub")),
-                        |_| {},
-                        |ui| {
-                            let p = ui_theme::palette(ui);
-                            ui.label(crate::ui_theme::semibold(t("ui.vault_title")));
-                            ui.label(RichText::new(t("ui.vault_hint")).size(12.0).color(p.text_muted));
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.export_action"))).clicked() {
-                                    open_export = true;
-                                }
-                                if ui.add_enabled(!settings.privacy, egui::Button::new(t("ui.import_action"))).clicked() {
-                                    open_import = true;
-                                }
-                                if !settings.privacy && ui_theme::button(ui,t("desk.activity")).clicked() {
-                                    self.show_log_panel = true;
-                                }
-                                if ui.button(t("main.backup")).clicked() {
-                                    open_backup = true;
-                                }
-                            });
-                            if settings.privacy {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(t("ui.vault_private")).size(12.0).color(p.text_muted));
                             }
-                            ui.add_space(8.0);
-                            ui_theme::inset_box(ui, |ui| {
-                                ui.collapsing(crate::ui_theme::semibold(t("desk.pricing")).color(ui.visuals().hyperlink_color), |ui| {
-                                    stats.price_editor(ui, &mut settings.prices, &mut settings.auto_refresh_prices);
-                                });
-                            });
-                            if !settings.privacy {
+                            Notifications => {
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.low_quota_alert_enabled,
+                                    t("p4.low_alert"),
+                                    None,
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.tray_alert_icon,
+                                    t("desk.tray_alert"),
+                                    None,
+                                );
+                                ui_theme::toggle_row(
+                                    ui,
+                                    &mut settings.session_notifications_enabled,
+                                    t("ui.notify"),
+                                    None,
+                                );
                                 ui.add_space(6.0);
-                                ui_theme::inset_box(ui, |ui| {
-                                    inventory.show(ui);
-                                });
+                                self.render_notification_options(ui, &mut settings);
                             }
-                        },
-                    );
+                            Data => {
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("p4.vault_export"),
+                                    Some(t("ui.vault_hint")),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !settings.privacy,
+                                                crate::ui_theme::button_widget(t(
+                                                    "ui.export_action",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_export = true;
+                                        }
+                                    },
+                                );
+                                ui_theme::setting_row(ui, t("p4.vault_import"), None, |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !settings.privacy,
+                                            crate::ui_theme::button_widget(t("ui.import_action")),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_import = true;
+                                    }
+                                });
+                                if settings.privacy {
+                                    ui.small(t("ui.vault_private"));
+                                } else {
+                                    ui_theme::setting_row(ui, t("desk.activity"), None, |ui| {
+                                        self.show_log_panel |=
+                                            ui_theme::button(ui, t("p4.open")).clicked();
+                                    });
+                                }
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("main.backup"),
+                                    Some(t("p4.backups_hint")),
+                                    |ui| {
+                                        open_backup =
+                                            ui_theme::button(ui, t("p4.open")).clicked();
+                                    },
+                                );
+                                ui_theme::setting_row(
+                                    ui,
+                                    t("desk.pricing"),
+                                    Some(t("p4.prices_hint")),
+                                    |ui| {
+                                        self.stats.prices_open |=
+                                            ui_theme::button(ui, t("ui.edit")).clicked();
+                                    },
+                                );
+                                if !settings.privacy {
+                                    self.inventory.show(ui);
+                                }
+                            }
+                        }
+                    });
+                if open_backup {
+                    self.open_backup_folder();
                 }
-            });
-
-        if open_backup {
-            self.open_backup_folder();
-        }
-        if open_export {
-            let default_path = vault_crypto::pick_export_file_path(self.main_hwnd.load(Ordering::SeqCst))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.modal = Some(Modal::ExportVault {
-                path: default_path,
-                passphrase: String::new(),
-                confirm_passphrase: String::new(),
-                show_passphrase: false,
-                error: None,
-            });
-        }
-        if open_import {
-            let default_path = vault_crypto::pick_import_file_path(self.main_hwnd.load(Ordering::SeqCst))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.modal = Some(Modal::ImportVault {
-                path: default_path,
-                passphrase: String::new(),
-                show_passphrase: false,
-                overwrite_duplicates: false,
-                error: None,
-            });
-        }
-        if lang_choice != original.language {
-            self.apply_language_choice(lang_choice, ui.ctx());
-            return;
-        }
-
-        settings.sanitize();
-        if settings != original {
-            let mut startup_err: Option<String> = None;
-            if settings.launch_on_startup != prev_startup {
-                if let Err(err) = autostart::apply_windows_startup(settings.launch_on_startup) {
-                    startup_err = Some(format!("{err:#}"));
-                    settings.launch_on_startup = prev_startup;
+                if open_export {
+                    let default_path =
+                        vault_crypto::pick_export_file_path(self.main_hwnd.load(Ordering::SeqCst))
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                    self.modal = Some(Modal::ExportVault {
+                        path: default_path,
+                        passphrase: String::new(),
+                        confirm_passphrase: String::new(),
+                        show_passphrase: false,
+                        error: None,
+                    });
                 }
-            }
+                if open_import {
+                    let default_path =
+                        vault_crypto::pick_import_file_path(self.main_hwnd.load(Ordering::SeqCst))
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                    self.modal = Some(Modal::ImportVault {
+                        path: default_path,
+                        passphrase: String::new(),
+                        show_passphrase: false,
+                        overwrite_duplicates: false,
+                        error: None,
+                    });
+                }
+                if lang_choice != original.language {
+                    self.apply_language_choice(lang_choice, ui.ctx());
+                    return;
+                }
 
-            {
-                let mut core = self.core.lock().unwrap();
-                core.settings = settings.clone();
-                if let Some(err) = startup_err {
-                    core.set_notice(
-                        NoticeKind::Error,
-                        tr!("ui.startup_error", err = err),
-                    );
-                } else {
-                    match settings::save_settings(&core.vault_root, &settings) {
-                        Ok(()) => core.set_notice(NoticeKind::Success, t("ui.saved")),
-                        Err(err) => core.set_notice(
-                            NoticeKind::Error,
-                            tr!("ui.settings_error", err = format!("{err:#}")),
-                        ),
+                settings.sanitize();
+                if settings != original {
+                    let mut startup_err: Option<String> = None;
+                    if settings.launch_on_startup != prev_startup {
+                        if let Err(err) =
+                            autostart::apply_windows_startup(settings.launch_on_startup)
+                        {
+                            startup_err = Some(format!("{err:#}"));
+                            settings.launch_on_startup = prev_startup;
+                        }
                     }
+
+                    {
+                        let mut core = self.core.lock().unwrap();
+                        core.settings = settings.clone();
+                        if let Some(err) = startup_err {
+                            core.set_notice(NoticeKind::Error, tr!("ui.startup_error", err = err));
+                        } else {
+                            match settings::save_settings(&core.vault_root, &settings) {
+                                Ok(()) => core.set_notice(NoticeKind::Success, t("ui.saved")),
+                                Err(err) => core.set_notice(
+                                    NoticeKind::Error,
+                                    tr!("ui.settings_error", err = format!("{err:#}")),
+                                ),
+                            }
+                        }
+                    }
+                    self.sync_tray();
+                    let _ = self.cmd_tx.send(ControllerCmd::SettingsChanged);
                 }
-            }
-            self.sync_tray();
-            let _ = self.cmd_tx.send(ControllerCmd::SettingsChanged);
-        }
+            });
     }
 
     fn render_log_panel(&mut self, ctx: &egui::Context) {
@@ -1890,67 +2160,54 @@ impl App {
             .cloned()
             .collect();
 
-        egui::TopBottomPanel::bottom("log_panel")
-            .resizable(true)
-            .default_height(170.0)
-            .min_height(100.0)
-            .max_height((ctx.available_rect().height() * 0.45).min(360.0))
-            .frame(
-                egui::Frame::NONE
-                    .fill(ctx.style().visuals.faint_bg_color)
-                    .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+        let response = ui_theme::dialog_frame(
+            ctx,
+            "activity-log".into(),
+            &tr!("ui.log_title", count = entries.len()),
+            640.,
+            |ui| {
+                if entries.is_empty() {
                     ui.label(
-                        ui_theme::semibold(tr!("ui.log_title", count = entries.len())).size(13.)
-                            .color(ui.visuals().strong_text_color()),
+                        RichText::new(t("ui.empty_log"))
+                            .size(12.0)
+                            .color(ui.visuals().weak_text_color()),
                     );
-                    if ui.button(t("ui.hide")).clicked() {
-                        self.show_log_panel = false;
+                } else {
+                    for entry in &entries {
+                        let ts = entry.timestamp.with_timezone(&Local).format("%H:%M:%S");
+                        let color = match entry.level {
+                            LogLevel::Info => ui.visuals().text_color(),
+                            LogLevel::Success => cockpit::positive(ui),
+                            LogLevel::Warn => ui.visuals().warn_fg_color,
+                            LogLevel::Error => ui.visuals().error_fg_color,
+                        };
+                        ui.label(
+                            ui_theme::mono(format!(
+                                "[{ts}] [{}] {}",
+                                entry.level.tag(),
+                                entry.message
+                            ))
+                            .size(12.0)
+                            .color(color),
+                        );
                     }
-                    if ui.button(t("ui.clear")).clicked() {
-                        self.core.lock().unwrap().logs.clear();
-                    }
-                    if ui.button(t("ui.copy")).clicked() {
-                        ctx.copy_text(formatted_all.clone());
-                    }
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .min_scrolled_height(0.0)
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if entries.is_empty() {
-                            ui.label(
-                                RichText::new(t("ui.empty_log"))
-                                    .size(12.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        } else {
-                            for entry in &entries {
-                                let ts = entry.timestamp.with_timezone(&Local).format("%H:%M:%S");
-                                let color = match entry.level {
-                                    LogLevel::Info => ui.visuals().text_color(),
-                                    LogLevel::Success => cockpit::positive(ui),
-                                    LogLevel::Warn => ui.visuals().warn_fg_color,
-                                    LogLevel::Error => ui.visuals().error_fg_color,
-                                };
-                                ui.label(
-                                    ui_theme::mono(format!(
-                                        "[{ts}] [{}] {}",
-                                        entry.level.tag(),
-                                        entry.message
-                                    ))
-                                    .size(12.0)
-                                    .color(color),
-                                );
-                            }
-                        }
-                    });
-            });
+                }
+            },
+            |ui| {
+                if ui.add(ui_theme::primary_button(t("ui.copy"))).clicked() {
+                    ctx.copy_text(formatted_all);
+                }
+                if ui.add(ui_theme::danger_button(ui, t("ui.clear"))).clicked() {
+                    self.core.lock().unwrap().logs.clear();
+                }
+                if ui_theme::button(ui, t("ui.hide")).clicked() {
+                    self.show_log_panel = false;
+                }
+            },
+        );
+        if response.cancelled {
+            self.show_log_panel = false;
+        }
     }
 
     fn render_modal(&mut self, ctx: &egui::Context) {
@@ -1986,10 +2243,10 @@ impl App {
                     }, |ui| {
                             let save = ui.add(ui_theme::primary_button(t("switch.save"))).clicked()
                                 || (ui.input(|i| i.key_pressed(egui::Key::Enter)) && ui.memory(|m| m.focused().is_none()));
-                            if save || ui.button(t("switch.discard")).clicked() {
+                            if save || ui.add(crate::ui_theme::danger_button(ui,t("switch.discard"))).clicked() {
                                 unsaved = Some((*pid, *id, SwitchIntent::Confirmed { signature: signature.clone(), save }));
                             }
-                            close_modal = ui.button(t("ui.cancel")).clicked();
+                            close_modal = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                     });
                     close_modal |= response.cancelled;
                     if close_modal { unsaved = None; }
@@ -1997,7 +2254,7 @@ impl App {
                 Modal::AgySaveError(message) => {
                     let response = ui_theme::dialog(ctx, "agy_save_error".into(), t("ui.agy_save_failed"), |ui| {
                         ui.label(message.as_str());
-                    }, |ui| close_modal = ui.button(t("ui.close")).clicked());
+                    }, |ui| close_modal = crate::ui_theme::button(ui, t("ui.close")).clicked());
                     close_modal |= response.cancelled;
                 }
                 Modal::Endpoint {
@@ -2024,7 +2281,7 @@ impl App {
                             ui.add_space(10.0);
                         }, |ui| {
                             submit = ui.add(ui_theme::primary_button(t("ui.save"))).clicked();
-                            close_modal = ui.button(t("ui.cancel")).clicked();
+                            close_modal = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                         });
                     close_modal |= response.cancelled;
                     if submit && !close_modal {
@@ -2051,7 +2308,7 @@ impl App {
                                 action_save = Some((*provider, Some(*dup_id), dup_name.clone(), snapshot.clone(), *activate));
                                 close_modal = true;
                             }
-                            close_modal |= ui.button(t("ui.cancel")).clicked();
+                            close_modal |= crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                         });
                         close_modal |= response.cancelled;
                     }
@@ -2068,7 +2325,7 @@ impl App {
                             ui.add(crate::ui_theme::input(ui, name));
                             ui.add_space(6.0);
                             ui.label(t("ui.color_tag"));
-                            egui::ComboBox::from_id_salt("edit_profile_color_tag")
+                            crate::ui_theme::combo("edit_profile_color_tag")
                                 .selected_text(color_tag.label())
                                 .show_ui(ui, |ui| {
                                     for tag in ALL_COLOR_TAGS {
@@ -2086,7 +2343,7 @@ impl App {
                             ui.add_space(10.0);
                         }, |ui| {
                             submit = ui.add(ui_theme::primary_button(t("ui.save_changes"))).clicked();
-                            close_modal = ui.button(t("ui.cancel")).clicked();
+                            close_modal = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                         });
                     close_modal |= response.cancelled;
                     if submit && !close_modal {
@@ -2106,7 +2363,9 @@ impl App {
                             ui.add_space(10.0);
                         }, |ui| {
                             submit = ui.add(ui_theme::danger_button(ui, t("ui.delete_profile"))).clicked();
-                            close_modal = ui.button(t("ui.cancel")).clicked();
+                            let cancel=ui_theme::button(ui,t("ui.cancel"));
+                            if ui.memory(|m|m.focused().is_none()) {cancel.request_focus();}
+                            close_modal=cancel.clicked();
                         });
                     close_modal |= response.cancelled;
                     if submit && !close_modal {
@@ -2122,7 +2381,7 @@ impl App {
                         ui.label(format!("{} → {}", request.provider.display_name(), request.profile_name));
                         ui.small(t("desk.future"));
                         ui.label(crate::ui_theme::mono(tr!("ui.live_count", count = request.running().count())));
-                        ui_theme::inset_box(ui, |ui| {
+                        ui.scope(|ui| {
                             egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
                                 for p in &request.processes {
                                     let running = request.running().any(|s| s.pid == Some(p.pid));
@@ -2141,9 +2400,9 @@ impl App {
                         });
                         ui.add_space(6.0);
                         if confirm {
-                            ui_theme::banner(ui, ui_theme::Tone::Warning, t("ui.close_warning"), |_| {});
+                            ui_theme::notice_actions(ui, ui_theme::Tone::Warning, t("ui.close_warning"), None,None);
                         } else if !request.can_close() {
-                            ui_theme::banner(ui, ui_theme::Tone::Warning, t("ui.verify_failed"), |_| {});
+                            ui_theme::notice_actions(ui, ui_theme::Tone::Warning, t("ui.verify_failed"), None,None);
                         }
                     }, |ui| {
                             let close_text = if confirm { t("ui.confirm_switch") } else { t("ui.close_switch") };
@@ -2155,10 +2414,10 @@ impl App {
                             if close_btn.clicked() {
                                 choice = Some(Choice::Close);
                             }
-                            if !confirm && ui.button(t("ui.manual_switch")).clicked() {
+                            if !confirm && crate::ui_theme::button(ui, t("ui.manual_switch")).clicked() {
                                 choice = Some(Choice::Now);
                             }
-                            let cancel = ui.button(t("ui.cancel"));
+                            let cancel = crate::ui_theme::button(ui, t("ui.cancel"));
                             if ui.memory(|m| m.focused().is_none()) { cancel.request_focus(); }
                             if cancel.clicked() { choice = Some(Choice::default()); }
                     });
@@ -2174,64 +2433,36 @@ impl App {
                 }
                 Modal::AddAccount { provider } => {
                     let is_running = matches!(login_snapshot.as_ref(), Some(LoginState::Running { .. }));
-                    let response = ui_theme::dialog(ctx, "add_provider".into(), &tr!("ui.add_provider", provider = provider.display_name()), |ui| {
+                    let current=*provider;
+                    let response = ui_theme::dialog_frame(ctx, "add_provider".into(), &tr!("ui.add_provider", provider = provider.display_name()), 640., |ui| {
                             let p = ui_theme::palette(ui);
 
                             if !is_running {
                                 ui.horizontal_wrapped(|ui|{
                                     for pid in ALL_PROVIDERS{
-                                        ui_theme::segmented_pill(ui, provider, pid, pid.display_name());
+                                        ui_theme::segment(ui, provider, pid, pid.display_name());
                                     }
                                 });
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button(t("ui.save_current")).clicked(){capture=Some(*provider);}
-                                    if *provider!=ProviderId::Agy && ui.button(t("ui.add_endpoint")).clicked(){
+                                    if crate::ui_theme::button(ui, t("ui.save_current")).clicked(){capture=Some(*provider);}
+                                    if *provider!=ProviderId::Agy && crate::ui_theme::button(ui, t("ui.add_endpoint")).clicked(){
                                         wizard=Some(Modal::Endpoint{provider:*provider,name:String::new(),base_url:String::new(),key:String::new(),model:String::new()});
                                     }
-                                    if ui.button(t("ui.import_action")).clicked(){
+                                    if crate::ui_theme::button(ui, t("ui.import_action")).clicked(){
                                         wizard=Some(Modal::ImportVault{path:String::new(),passphrase:String::new(),show_passphrase:false,overwrite_duplicates:false,error:None});
                                     }
                                 });
                                 ui.separator();
                             }
-                            match provider {
-                                ProviderId::Codex => {
-                                    ui.label(t("ui.codex_hint"));
-                                    ui.add_space(8.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui_theme::enabled_primary(ui, !is_running, t("ui.browser_login"))
-                                            .clicked()
-                                        {
-                                            action_start_login =
-                                                Some((ProviderId::Codex, LoginMode::CodexBrowser));
-                                        }
-                                        if ui
-                                            .add_enabled(!is_running, egui::Button::new(t("ui.device_login")))
-                                            .clicked()
-                                        {
-                                            action_start_login =
-                                                Some((ProviderId::Codex, LoginMode::CodexDeviceAuth));
-                                        }
-                                    });
-                                }
-                                ProviderId::Claude => {
-                                    ui.label(t("ui.claude_hint"));
-                                    ui.add_space(8.0);
-                                    if ui_theme::enabled_primary(ui, !is_running, t("ui.claude_login"))
-                                        .clicked()
-                                    {
-                                        action_start_login =
-                                            Some((ProviderId::Claude, LoginMode::ClaudeAuthLogin));
-                                    }
-                                }
-                                ProviderId::Agy => {
-                                    ui.label(t("ui.agy_hint"));
-                                    ui.add_space(6.0);
-                                    ui_theme::banner(ui, ui_theme::Tone::Info, t("ui.agy_steps"), |_| {});
-                                }
+                            ui.label(t(match provider {
+                                ProviderId::Codex=>"ui.codex_hint",
+                                ProviderId::Claude=>"ui.claude_hint",
+                                ProviderId::Agy=>"ui.agy_hint",
+                            }));
+                            if *provider==ProviderId::Agy {
+                                ui_theme::notice_actions(ui,ui_theme::Tone::Info,t("ui.agy_steps"),None,None);
                             }
-
                             if let Some(state) = &login_snapshot {
                                 ui.add_space(10.0);
                                 ui.separator();
@@ -2256,11 +2487,11 @@ impl App {
                                         );
                                         if device_auth.url.is_some() || device_auth.code.is_some() {
                                             ui.add_space(6.0);
-                                            ui_theme::inset_box(ui, |ui| {
+                                            ui.scope(|ui| {
                                                 if let Some(url) = &device_auth.url {
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.label(tr!("ui.url", url = url));
-                                                        if ui.button(t("ui.copy_url")).clicked() {
+                                                        if crate::ui_theme::button(ui, t("ui.copy_url")).clicked() {
                                                             ctx.copy_text(url.clone());
                                                         }
                                                     });
@@ -2271,7 +2502,7 @@ impl App {
                                                             ui_theme::mono(tr!("ui.device_code", code = code))
                                                                 .color(p.text_strong),
                                                         );
-                                                        if ui.button(t("ui.copy_code")).clicked() {
+                                                        if crate::ui_theme::button(ui, t("ui.copy_code")).clicked() {
                                                             ctx.copy_text(code.clone());
                                                         }
                                                     });
@@ -2315,9 +2546,25 @@ impl App {
 
                         }, |ui| {
                             if is_running {
-                                action_cancel_login = ui.button(t("ui.cancel")).clicked();
+                                action_cancel_login = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                             } else {
-                                close_modal = ui.button(t("ui.close")).clicked();
+                                match current {
+                                    ProviderId::Codex => {
+                                        if ui.add(ui_theme::primary_button(t("ui.browser_login"))).clicked(){
+                                            action_start_login=Some((current,LoginMode::CodexBrowser));
+                                        }
+                                        if ui_theme::button(ui,t("ui.device_login")).clicked(){
+                                            action_start_login=Some((current,LoginMode::CodexDeviceAuth));
+                                        }
+                                    }
+                                    ProviderId::Claude => {
+                                        if ui.add(ui_theme::primary_button(t("ui.claude_login"))).clicked(){
+                                            action_start_login=Some((current,LoginMode::ClaudeAuthLogin));
+                                        }
+                                    }
+                                    ProviderId::Agy=>{}
+                                }
+                                close_modal = ui_theme::button(ui, t("ui.close")).clicked();
                             }
                         });
                     if response.cancelled {
@@ -2340,7 +2587,7 @@ impl App {
                                     crate::ui_theme::input(ui, path)
                                         .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
-                                if ui.button(t("ui.choose_file")).clicked() {
+                                if crate::ui_theme::button(ui, t("ui.choose_file")).clicked() {
                                     if let Some(p) = vault_crypto::pick_export_file_path(owner_hwnd) {
                                         *path = p.to_string_lossy().into_owned();
                                     }
@@ -2360,7 +2607,7 @@ impl App {
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.checkbox(show_passphrase, t("ui.show_password"));
+                            crate::ui_theme::check(ui, show_passphrase, t("ui.show_password"));
                             if let Some(err) = error.as_deref() {
                                 ui.label(
                                     RichText::new(err)
@@ -2371,7 +2618,7 @@ impl App {
                             ui.add_space(8.0);
                         }, |ui| {
                             submit = ui.add(ui_theme::primary_button(t("ui.export_vault"))).clicked();
-                            close_modal = ui.button(t("ui.cancel")).clicked();
+                            close_modal = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                         });
                     close_modal |= response.cancelled;
                     if submit && !close_modal {
@@ -2397,7 +2644,7 @@ impl App {
                                     crate::ui_theme::input(ui, path)
                                         .hint_text(r"C:\...\ai-center-vault.aiswitch"),
                                 );
-                                if ui.button(t("ui.choose_file")).clicked() {
+                                if crate::ui_theme::button(ui, t("ui.choose_file")).clicked() {
                                     if let Some(p) = vault_crypto::pick_import_file_path(owner_hwnd) {
                                         *path = p.to_string_lossy().into_owned();
                                     }
@@ -2410,8 +2657,8 @@ impl App {
                                     .password(!*show_passphrase)
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.checkbox(show_passphrase, t("ui.show_password"));
-                            ui.checkbox(
+                            crate::ui_theme::check(ui, show_passphrase, t("ui.show_password"));
+                            crate::ui_theme::check(ui,
                                 overwrite_duplicates,
                                 t("ui.overwrite"),
                             );
@@ -2425,7 +2672,7 @@ impl App {
                             ui.add_space(8.0);
                         }, |ui| {
                             submit = ui.add(ui_theme::primary_button(t("ui.import_vault"))).clicked();
-                            close_modal = ui.button(t("ui.cancel")).clicked();
+                            close_modal = crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                         });
                     close_modal |= response.cancelled;
                     if submit && !close_modal {
@@ -2988,7 +3235,7 @@ fn tall_dialog_fits_minimum_viewport() {
         let _ = ctx.run(input, |ctx| {
             let window = ui_theme::dialog(ctx, "example".into(), "Add account", |ui| {
                 ui.label("https://example.test/".repeat(200));
-            }, |ui| { let _ = ui.button("Close"); });
+            }, |ui| { let _ = crate::ui_theme::button(ui, "Close"); });
             if frame == 2 {
                 assert!(screen.contains_rect(window.rect));
             }

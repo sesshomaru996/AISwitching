@@ -33,7 +33,7 @@ impl Text {
             run = run.strikethrough();
         }
         if self.code {
-            run = run.code();
+            run = run.monospace();
         }
         if self.link.is_some() {
             run = run.color(p.active_dot);
@@ -90,15 +90,28 @@ pub(super) fn show(ui: &mut Ui, markdown: &str) {
                 text.heading = false;
                 text.flush(ui);
             }
-            Event::Start(Tag::CodeBlock(_)) => text.code = true,
+            Event::Start(Tag::CodeBlock(_)) => {
+                text.flush(ui);
+                text.code = true;
+            }
             Event::End(TagEnd::CodeBlock) => {
                 text.code = false;
-                text.flush(ui);
+                egui::Frame::NONE
+                    .fill(crate::ui_theme::palette(ui).panel)
+                    .inner_margin(12)
+                    .corner_radius(crate::ui_theme::RADIUS)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        text.flush(ui);
+                    });
             }
             Event::Code(code) => {
-                text.code = true;
-                text.push(ui, &code);
-                text.code = false;
+                RichText::new(code.as_ref()).code().append_to(
+                    &mut text.job,
+                    ui.style(),
+                    FontSelection::Default,
+                    Align::Center,
+                );
             }
             Event::Start(Tag::Link { dest_url, .. }) => text.link = Some(dest_url.into_string()),
             Event::End(TagEnd::Link) => {

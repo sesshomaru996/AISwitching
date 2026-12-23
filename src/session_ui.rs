@@ -100,23 +100,23 @@ pub(super) struct Workspace {
     filters: Filters,
     draft: Option<(Key, Note)>,
     checked: HashSet<Key>,
-    preview: Option<Vec<SessionSummary>>,
-    resume: Option<Key>,
+    pub(super) preview: Option<Vec<SessionSummary>>,
+    pub(super) resume: Option<Key>,
     pub(super) tab: usize,
     pub(super) detail_open: bool,
     timeline: timeline::Timeline,
     previous: Option<Key>,
     reveal_selected: Option<Key>,
     pub(super) composer: String,
-    composer_key: Option<Key>,
-    send_confirm: bool,
+    pub(super) composer_key: Option<Key>,
+    pub(super) send_confirm: bool,
     run_error: Option<String>,
     #[cfg(test)]
     pub(super) sample_runs: Vec<remote::runner::Run>,
     run_states: HashMap<Uuid, remote::runner::RunStatus>,
     answers: HashMap<String, HashMap<String, String>>,
     approval_error: Option<String>,
-    new_open: bool,
+    pub(super) new_open: bool,
     new_tool: Option<ProviderId>,
     new_dir: String,
     new_prompt: String,
@@ -329,42 +329,31 @@ impl App {
     ) {
         let prefs = &mut settings.session_alerts;
         ui.add_enabled_ui(settings.session_notifications_enabled, |ui| {
-            crate::ui_theme::inset_box(ui, |ui| {
-                ui.label(crate::ui_theme::semibold(t("sx.notify")));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut prefs.completed, t("sessions.complete"));
-                    ui.checkbox(&mut prefs.stalled, t("sx.inactive"));
-                    ui.checkbox(&mut prefs.errors, t("sx.error"));
-                    ui.checkbox(&mut prefs.waiting, t("sx.waiting"));
-                });
-                ui.add_space(4.0);
-                crate::ui_theme::toggle_row(
-                    ui,
-                    &mut prefs.background_only,
-                    t("sx.background"),
-                    None,
+            ds::setting_row(ui, t("sx.notify"), None, |ui| {
+                crate::ui_theme::check(ui, &mut prefs.completed, t("sessions.complete"));
+                crate::ui_theme::check(ui, &mut prefs.stalled, t("sx.inactive"));
+                crate::ui_theme::check(ui, &mut prefs.errors, t("sx.error"));
+                crate::ui_theme::check(ui, &mut prefs.waiting, t("sx.waiting"));
+            });
+            ui.add_space(4.0);
+            crate::ui_theme::toggle_row(ui, &mut prefs.background_only, t("sx.background"), None);
+            crate::ui_theme::toggle_row(ui, &mut prefs.hide_titles, t("sx.hide"), None);
+            ui.add_space(4.0);
+            ds::setting_row(ui, t("sx.minutes"), None, |ui| {
+                ui.add(egui::DragValue::new(&mut prefs.min_minutes).range(0..=1440));
+            });
+            ds::setting_row(ui, t("sx.quiet"), None, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut prefs.quiet_end)
+                        .range(0..=23)
+                        .suffix(":00"),
                 );
-                crate::ui_theme::toggle_row(ui, &mut prefs.hide_titles, t("sx.hide"), None);
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(t("sx.minutes"));
-                    ui.add(egui::DragValue::new(&mut prefs.min_minutes).range(0..=1440));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(t("sx.quiet"));
-                    ui.add(
-                        egui::DragValue::new(&mut prefs.quiet_start)
-                            .range(0..=23)
-                            .suffix(":00"),
-                    );
-                    ui.label("–");
-                    ui.add(
-                        egui::DragValue::new(&mut prefs.quiet_end)
-                            .range(0..=23)
-                            .suffix(":00"),
-                    );
-                });
+                ui.label("–");
+                ui.add(
+                    egui::DragValue::new(&mut prefs.quiet_start)
+                        .range(0..=23)
+                        .suffix(":00"),
+                );
             });
         });
     }
@@ -505,7 +494,7 @@ impl App {
                 area.set_right(area.right() - 16.);
                 ui.painter().vline(
                     rect.right() + 16.,
-                    ctx.screen_rect().y_range(),
+                    rect.y_range(),
                     Stroke::new(1_f32, ds::palette(ui).border),
                 );
             }
@@ -732,7 +721,7 @@ impl App {
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                ui.menu_button(ds::semibold(t("seven.more")), |ui| {
+                ds::menu(ui, t("seven.more"), |ui| {
                     ui.set_width(245.);
                     ui.spacing_mut().interact_size.y = 32.;
                     ui.spacing_mut().item_spacing.y = ds::XS;
@@ -753,7 +742,7 @@ impl App {
                                     .max_height(280.)
                                     .show(ui, |ui| {
                                         for agent in &s.agents {
-                                            if ui.button(&agent.label).clicked() {
+                                            if crate::ui_theme::button(ui, &agent.label).clicked() {
                                                 select = Some((s.tool, agent.scoped_id.clone()));
                                                 ui.close_menu();
                                             }
@@ -764,17 +753,17 @@ impl App {
                     }
                     if s.origin.is_none()
                         && let Some(path) = &s.log_path
-                        && ui.button(t("main.stats")).clicked()
+                        && crate::ui_theme::button(ui, t("main.stats")).clicked()
                     {
                         self.stats.filter_session(path);
                         self.go(ActivePage::Stats);
                         ui.close_menu();
                     }
-                    if ui.button(t("ui.export_markdown")).clicked() {
+                    if crate::ui_theme::button(ui, t("ui.export_markdown")).clicked() {
                         self.session_workspace.preview = Some(vec![s.clone()]);
                         ui.close_menu();
                     }
-                    if ui.button(t("sx.copy_id")).clicked() {
+                    if crate::ui_theme::button(ui, t("sx.copy_id")).clicked() {
                         ui.ctx().copy_text(s.id.clone());
                         ui.close_menu();
                     }
@@ -785,7 +774,7 @@ impl App {
                         ui.small(t("sx.isolated"));
                     }
                     if let Some(cmd) = &resumable {
-                        if ui.button(t("ui.copy_resume")).clicked() {
+                        if crate::ui_theme::button(ui, t("ui.copy_resume")).clicked() {
                             ui.ctx().copy_text(cmd.clone());
                             ui.close_menu();
                         }
@@ -794,12 +783,12 @@ impl App {
                     }
                     if let Some(dir) = s.project_dir.as_deref() {
                         let local = local_project(s, dir);
-                        if ui.button(t("sx.copy_path")).clicked() {
+                        if crate::ui_theme::button(ui, t("sx.copy_path")).clicked() {
                             ui.ctx().copy_text(dir.to_owned());
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(local, egui::Button::new(t("ui.open_folder")))
+                            .add_enabled(local, crate::ui_theme::button_widget(t("ui.open_folder")))
                             .clicked()
                         {
                             if let Err(err) = open_project(dir) {
@@ -809,7 +798,10 @@ impl App {
                                 );
                             }
                         }
-                        if local && resumable.is_some() && ui.button(t("sx.resume")).clicked() {
+                        if local
+                            && resumable.is_some()
+                            && crate::ui_theme::button(ui, t("sx.resume")).clicked()
+                        {
                             self.session_workspace.resume = Some(s.key());
                             ui.close_menu();
                         }
@@ -872,6 +864,7 @@ impl App {
             return;
         };
         let mut start = false;
+        let mut cancel = false;
         let response = ds::dialog(
             ctx,
             "resume".into(),
@@ -883,9 +876,10 @@ impl App {
             },
             |ui| {
                 start = ds::enabled_primary(ui, true, t("sx.resume_now")).clicked();
+                cancel = ds::button(ui, t("ui.cancel")).clicked();
             },
         );
-        if response.cancelled || start {
+        if response.cancelled || cancel || start {
             self.session_workspace.resume = None;
         }
         if start
@@ -1016,7 +1010,7 @@ impl App {
                 if ui
                     .add_enabled(
                         exists,
-                        egui::Button::new(format!(
+                        crate::ui_theme::button_widget(format!(
                             "{} · {}",
                             s.account_label.as_deref().unwrap_or(t("ui.unlinked")),
                             if s.instance.is_some() {
@@ -1067,9 +1061,9 @@ impl App {
             .draft
             .get_or_insert_with(|| (s.key(), notes.get(s).cloned().unwrap_or_default()));
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut note.pinned, t("sx.pin"));
-            ui.checkbox(&mut note.favorite, t("sx.favorite"));
-            ui.checkbox(&mut note.archived, t("sx.archive"));
+            crate::ui_theme::check(ui, &mut note.pinned, t("sx.pin"));
+            crate::ui_theme::check(ui, &mut note.favorite, t("sx.favorite"));
+            crate::ui_theme::check(ui, &mut note.archived, t("sx.archive"));
         });
         ui.label(t("sx.alias"));
         ui.add(
@@ -1085,7 +1079,7 @@ impl App {
         );
         ui.small(t("sx.local"));
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t("ui.save")).clicked() {
+            if crate::ui_theme::button(ui, t("ui.save")).clicked() {
                 note.alias = sessions::redact(note.alias.trim());
                 note.tags = sessions::redact(note.tags.trim());
                 match notes.save(path, s, note.clone()) {
@@ -1101,7 +1095,7 @@ impl App {
                         .set_notice(NoticeKind::Error, t("sx.write_error")),
                 }
             }
-            if ui.button(t("ui.cancel")).clicked() {
+            if crate::ui_theme::button(ui, t("ui.cancel")).clicked() {
                 *note = notes.get(s).cloned().unwrap_or_default();
             }
         });
@@ -1181,7 +1175,7 @@ impl App {
                             let ready = answers.values().all(|s| !s.trim().is_empty());
                             let label = if answers.is_empty() { t("desktop.approve") } else { t("desktop.send") };
                             let decision = if ds::enabled_primary(ui, ready, label).clicked() { "allow" }
-                                else if request["allow_session"] == true && ui.button(t("desktop.approve_session")).clicked() { "session" }
+                                else if request["allow_session"] == true && crate::ui_theme::button(ui, t("desktop.approve_session")).clicked() { "session" }
                                 else if ds::button(ui, t("desktop.deny")).clicked() { "deny" }
                                 else { return };
                             let body = serde_json::json!({"request_id":id,"decision":decision,"answers":answers});
@@ -1218,7 +1212,9 @@ impl App {
                         t(state)
                     ));
                     if matches!(run.status, RunStatus::Running | RunStatus::Queued)
-                        && ui.button(t("desktop.stop")).clicked()
+                        && ui
+                            .add(crate::ui_theme::danger_button(ui, t("desktop.stop")))
+                            .clicked()
                     {
                         self.session_control.cancel(run.id);
                     }
@@ -1252,13 +1248,19 @@ impl App {
         // The runner cannot start agy with a separate login.
         let scoped_agy = s.instance.is_some() && s.tool == ProviderId::Agy;
         if s.origin.is_some() || scoped_agy {
-            let reason = if scoped_agy { "sx.isolated" } else { "sx.wsl_readonly" };
+            let reason = if scoped_agy {
+                "sx.isolated"
+            } else {
+                "sx.wsl_readonly"
+            };
             ui.colored_label(p.text_muted, t(reason));
             return;
         }
         let account = if s.instance.is_some() {
             // An isolated session keeps its own login, whatever account is in use.
-            s.account_label.clone().unwrap_or_else(|| t("ui.unlinked").into())
+            s.account_label
+                .clone()
+                .unwrap_or_else(|| t("ui.unlinked").into())
         } else {
             let c = self.core.lock().unwrap();
             let current = c.displayed_active_id(s.tool);
@@ -1322,7 +1324,9 @@ impl App {
             if ui
                 .add_enabled(
                     !text.is_empty() && (new || !(terminal_active || slash_terminal)),
-                    ds::primary_button(t("desktop.send")).min_size(egui::vec2(82., 44.)),
+                    |ui: &mut egui::Ui| {
+                        ui.add_sized([82., 44.], ds::primary_widget(t("desktop.send")))
+                    },
                 )
                 .clicked()
             {
@@ -1353,11 +1357,16 @@ impl App {
             }
         });
         if terminal_active || slash_terminal {
-            let reason = if terminal_active { "terminal.in_use" } else { "desktop.slash" };
+            let reason = if terminal_active {
+                "terminal.in_use"
+            } else {
+                "desktop.slash"
+            };
             ui.colored_label(p.text_muted, t(reason));
         }
         if ws.send_confirm && s.can_override_external() && !terminal_active && !slash_terminal {
             let mut send = false;
+            let mut cancel = false;
             let dialog = ds::dialog(
                 ui.ctx(),
                 "send-anyway".into(),
@@ -1367,9 +1376,10 @@ impl App {
                 },
                 |ui| {
                     send = ds::enabled_primary(ui, true, t("desktop.send_anyway")).clicked();
+                    cancel = ds::button(ui, t("ui.cancel")).clicked();
                 },
             );
-            if dialog.cancelled {
+            if dialog.cancelled || cancel {
                 ws.send_confirm = false;
             } else if send {
                 let settings = self.core.lock().unwrap().settings.remote.clone();
@@ -1409,7 +1419,7 @@ impl App {
             t("desktop.new"),
             |ui| {
                 let tool = ws.new_tool.get_or_insert(ProviderId::Codex);
-                egui::ComboBox::from_id_salt("desktop.new.tool")
+                crate::ui_theme::combo("desktop.new.tool")
                     .selected_text(tool.display_name())
                     .show_ui(ui, |ui| {
                         for p in ALL_PROVIDERS {
@@ -1426,7 +1436,7 @@ impl App {
                         }
                     }
                 }
-                egui::ComboBox::from_id_salt("desktop.new.dir")
+                crate::ui_theme::combo("desktop.new.dir")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(if ws.new_dir.is_empty() {
@@ -1439,9 +1449,9 @@ impl App {
                             ui.selectable_value(&mut ws.new_dir, dir.clone(), dir);
                         }
                     });
-                ui.add(ds::input(ui, &mut ws.new_dir));
+                ui.add(ds::input(ui, &mut ws.new_dir).hint_text(t("desktop.folder")));
                 ui.horizontal(|ui| {
-                if ui.add_enabled(ws.folder_rx.is_none(), egui::Button::new(t("desktop.browse"))).clicked() {
+                if ui.add_enabled(ws.folder_rx.is_none(), crate::ui_theme::button_widget(t("desktop.browse"))).clicked() {
                     let (tx, rx) = std::sync::mpsc::channel(); ws.folder_rx = Some(rx);
                     let ctx = ctx.clone();
                     std::thread::spawn(move || {
@@ -1511,7 +1521,8 @@ impl App {
                     .show(ui, |ui| {
                         list.retain(|s| {
                             let mut yes = true;
-                            ui.checkbox(
+                            crate::ui_theme::check(
+                                ui,
                                 &mut yes,
                                 format!("{} · {}", s.tool.display_name(), s.title),
                             );
@@ -1699,7 +1710,7 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
         .interact(egui::Sense::click())
         .on_hover_text(format!("{label} {stamp}"));
     r.context_menu(|ui| {
-        if ui.button(t("ui.copy")).clicked() {
+        if crate::ui_theme::button(ui, t("ui.copy")).clicked() {
             ui.ctx().copy_text(body.to_owned());
             ui.close_menu();
         }
@@ -1707,7 +1718,7 @@ fn render_event(ui: &mut egui::Ui, ev: &SessionEvent) {
 }
 
 fn original_input(ui: &mut egui::Ui, body: &str) {
-    if ui.button(t("ui.copy")).clicked() {
+    if crate::ui_theme::button(ui, t("ui.copy")).clicked() {
         ui.ctx().copy_text(body.to_owned());
     }
     ui.add(egui::Label::new(body).wrap());
@@ -2004,9 +2015,27 @@ mod tests {
         app.session_workspace.preview = None;
         frame(&mut app);
         for (origin, instance, tool, reason, can_send) in [
-            (Some("demo".into()), None, ProviderId::Codex, "sx.wsl_readonly", false),
-            (None, Some(Uuid::nil()), ProviderId::Agy, "sx.isolated", false),
-            (None, Some(Uuid::nil()), ProviderId::Codex, "desktop.send", true),
+            (
+                Some("demo".into()),
+                None,
+                ProviderId::Codex,
+                "sx.wsl_readonly",
+                false,
+            ),
+            (
+                None,
+                Some(Uuid::nil()),
+                ProviderId::Agy,
+                "sx.isolated",
+                false,
+            ),
+            (
+                None,
+                Some(Uuid::nil()),
+                ProviderId::Codex,
+                "desktop.send",
+                true,
+            ),
         ] {
             {
                 let mut state = app.sessions_state.lock().unwrap();
@@ -2017,7 +2046,10 @@ mod tests {
                 state.selected_key = Some(s.key());
             }
             check(&mut app, &[reason]);
-            assert_eq!(frame(&mut app).iter().any(|(s, _)| s == t("desktop.send")), can_send);
+            assert_eq!(
+                frame(&mut app).iter().any(|(s, _)| s == t("desktop.send")),
+                can_send
+            );
         }
         {
             let mut state = app.sessions_state.lock().unwrap();

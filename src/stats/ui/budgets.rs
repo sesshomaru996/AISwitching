@@ -322,7 +322,7 @@ impl Budgets {
         }
         let mut change = None;
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("scope")
+            crate::ui_theme::combo("scope")
                 .width(250.)
                 .truncate()
                 .selected_text(self.label(&self.draft.scope))
@@ -334,7 +334,7 @@ impl Budgets {
             if !matches!(self.draft.scope, Scope::Account(_)) && self.draft.period == Window::Subscription {
                 self.draft.period = Window::Month;
             }
-            egui::ComboBox::from_id_salt("budget-span").selected_text(self.draft.period.title()).show_ui(
+            crate::ui_theme::combo("budget-span").selected_text(self.draft.period.title()).show_ui(
                 ui,
                 |ui| {
                     for window in [Window::Day, Window::Week, Window::Month, Window::Subscription] {
@@ -349,8 +349,8 @@ impl Budgets {
                 ui.label(translate("stats.threshold"));
                 ui.add(egui::DragValue::new(&mut self.draft.warn).range(1..=100).suffix("%"));
             }
-            ui.checkbox(&mut self.draft.notify, translate("stats.alert"));
-            if ui.button(translate("ui.save")).clicked() && self.draft.valid() {
+            crate::ui_theme::check(ui, &mut self.draft.notify, translate("stats.alert"));
+            if crate::ui_theme::button(ui, translate("ui.save")).clicked() && self.draft.valid() {
                 change = Some((self.draft.clone(), false));
             }
         });
@@ -368,7 +368,7 @@ impl Budgets {
                 }
                 ui.label(crate::ui_theme::semibold(s.period.title()));
                 ui.small(s.start.to_string());
-                if ui.button(translate("ui.delete")).clicked() {
+                if ui.add(crate::ui_theme::danger_button(ui,translate("ui.delete"))).clicked() {
                     change = Some((self.rules[i].clone(), true));
                 }
             });
