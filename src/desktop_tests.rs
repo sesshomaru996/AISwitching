@@ -172,7 +172,7 @@ fn unreadable_index_is_not_replaced_by_auto_import() {
 }
 
 #[test]
-fn schedule_probes_the_active_endpoint_without_sending_its_key() {
+fn schedule_probes_with_saved_key_only_outside_privacy() {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -189,6 +189,15 @@ fn schedule_probes_the_active_endpoint_without_sending_its_key() {
         c.refresh_provider_status(ProviderId::Codex);
         assert_eq!(c.displayed_active_id(ProviderId::Codex), Some(id));
     }
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_base = format!("http://{}", other.local_addr().unwrap());
+    let inactive = {
+        let mut c = app.core.lock().unwrap();
+        let AppCore { vault, codex, .. } = &mut *c;
+        let snapshot = manual_endpoint(ProviderId::Codex, "other", &other_base, "other-key", "other-model").unwrap();
+        let id = vault.save_with_active(codex, None, "other", snapshot, false).unwrap();
+        vault.profiles().iter().find(|p| p.id == id).unwrap().clone()
+    };
     let render = |app: &mut App| {
         let out = ctx.run(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1600.))),
@@ -203,7 +212,7 @@ fn schedule_probes_the_active_endpoint_without_sending_its_key() {
     app.stats.privacy = true;
     app.core.lock().unwrap().settings.privacy = true;
     assert!(!render(&mut app).contains(&base));
-    assert!(app.endpoint_live.is_empty());
+    assert!(app.endpoint_checks.is_empty());
     app.stats.privacy = false;
     app.core.lock().unwrap().settings.privacy = false;
     let worker = std::thread::spawn(move || {
@@ -211,9 +220,17 @@ fn schedule_probes_the_active_endpoint_without_sending_its_key() {
         let headers = BufReader::new(&stream).lines().map(Result::unwrap)
             .take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n").to_lowercase();
         assert!(headers.starts_with("get /v1/models "));
-        assert!(!headers.contains("authorization") && !headers.contains("private-key"));
+        assert!(headers.contains("authorization: bearer private-key"));
         write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
+    app.live_status(&inactive, &ctx, false);
+    app.live_status(&inactive, &ctx, true);
+    let (mut stream, _) = other.accept().unwrap();
+    let headers = BufReader::new(&stream).lines().map(Result::unwrap)
+        .take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n").to_lowercase();
+    assert!(headers.contains("authorization: bearer other-key") && !headers.contains("private-key"));
+    write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").unwrap();
+    other.set_nonblocking(true).unwrap();
     let mut text = render(&mut app);
     assert!(text.contains(&base) && text.contains("test-model"));
     for _ in 0..100 {
@@ -221,7 +238,8 @@ fn schedule_probes_the_active_endpoint_without_sending_its_key() {
         std::thread::sleep(Duration::from_millis(15));
         text = render(&mut app);
     }
-    assert!(text.contains("HTTP 401") && text.contains(t("ep.auth_live")), "{text}");
+    assert!(text.contains("HTTP 401") && text.contains(t("ep.denied")));
+    assert!(other.accept().is_err());
     worker.join().unwrap();
 }
 

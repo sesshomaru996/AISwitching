@@ -370,7 +370,7 @@ fn paint_row(
     selected: bool,
     hover: bool,
     now: DateTime<Utc>,
-    endpoint: Option<String>,
+    endpoint: Option<&(String, String)>,
 ) -> String {
     let cols = Columns::new(r);
     let p = ds::palette(ui);
@@ -402,12 +402,25 @@ fn paint_row(
         p.text,
         Align2::LEFT_CENTER,
     );
+    if let Some((_, balance)) = endpoint {
+        cell(
+            ui,
+            cols.short.union(cols.weekly),
+            balance,
+            FontId::monospace(ds::BODY),
+            p.text_strong,
+            Align2::RIGHT_CENTER,
+        );
+    }
     let axis = cols.axis;
     let today = now.with_timezone(&Local).date_naive();
     for (rect, window, short) in [
         (cols.short, row.short.as_ref(), true),
         (cols.weekly, row.weekly.as_ref(), false),
     ] {
+        if endpoint.is_some() {
+            break;
+        }
         let enabled = window.filter(|w| !w.disabled);
         let low = enabled.is_some_and(|w| w.remaining_percent < row.threshold);
         let mut value = rect;
@@ -466,7 +479,7 @@ fn paint_row(
     grid(ui, axis, current);
     let start = axis.left() + axis.width() * current;
     let Some(reset) = row.reset.filter(|_| endpoint.is_none()) else {
-        let text = endpoint.unwrap_or_else(|| row.reason.clone());
+        let text = endpoint.map_or_else(|| row.reason.clone(), |e| e.0.clone());
         let area = Rect::from_x_y_ranges(start + ds::SM..=axis.right(), axis.y_range());
         cell(ui, area, &text, small(), p.text_muted, Align2::LEFT_CENTER);
         return text;
@@ -824,10 +837,14 @@ impl App {
                                     chosen,
                                     response.hovered(),
                                     now,
-                                    endpoint,
+                                    endpoint.as_ref(),
                                 );
                                 let label = if row.endpoint() {
-                                    format!("{} · {reset}", row.name)
+                                    format!(
+                                        "{} · {} · {reset}",
+                                        row.name,
+                                        endpoint.as_ref().map_or("–", |e| &e.1)
+                                    )
                                 } else {
                                     let short = row.short.as_ref();
                                     let at = short
@@ -1148,7 +1165,7 @@ impl App {
                 let refresh = ds::button(ui, t("seven.probe"))
                     .on_hover_text(t("ep.probe"))
                     .clicked();
-                ui.label(ds::mono(self.live_status(p, ui.ctx(), refresh)));
+                ui.label(ds::mono(self.live_status(p, ui.ctx(), refresh).0));
                 self.endpoint_panel(ui, p);
             }
         } else {

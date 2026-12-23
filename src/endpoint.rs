@@ -56,6 +56,12 @@ impl Target {
     }
 
     fn saved(snapshot: &Snapshot) -> Option<Self> {
+        if let Snapshot::Codex(bytes) = snapshot {
+            let data = providers::parse(bytes).ok()?;
+            if data["auth_mode"] == "chatgpt" { return None; }
+            return Self::new(ProviderId::Codex, "https://api.openai.com",
+                providers::token(&data["OPENAI_API_KEY"]).unwrap_or_default(), Auth::Bearer);
+        }
         let Snapshot::Endpoint { provider, auth, config } = snapshot else { return None };
 
         match provider {
@@ -85,7 +91,56 @@ impl Target {
         }
     }
 
-    fn check(self) -> Report {
+    fn get(&self, agent: &ureq::Agent, url: &str, timeout: Duration) -> Option<ureq::http::Response<ureq::Body>> {
+        let mut get = agent.get(url).header("Accept", "application/json");
+        if self.claude { get = get.header("anthropic-version", "2023-06-01"); }
+        if !self.key.is_empty() {
+            get = match self.auth {
+                Auth::Bearer => get.header("Authorization", format!("Bearer {}", self.key.as_str())),
+                Auth::Anthropic => get.header("x-api-key", self.key.as_str()),
+            };
+        }
+        get.config().timeout_global(Some(timeout)).build().call().ok()
+    }
+
+    fn balance(&self, agent: &ureq::Agent) -> Option<Balance> {
+        let base = self.url.strip_suffix("/models")?;
+        let uri = self.url.parse::<ureq::http::Uri>().ok()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read = |url: String| -> Option<Value> {
+            let mut response = self.get(agent, &url, deadline.checked_duration_since(Instant::now())?)?;
+            if !response.status().is_success() { return None; }
+            let bytes = response.body_mut().with_config().limit(128 * 1024).read_to_vec().ok()?;
+            let value: Value = serde_json::from_slice(&bytes).ok()?;
+            if !value["error"].is_null() || value["success"] == false
+                || value.get("code").is_some_and(|code| !matches!(code.as_u64(), Some(0 | 200))) {
+                return None;
+            }
+            Some(value)
+        };
+        let v1 = if base.ends_with("/v1") { base.into() } else { format!("{base}/v1") };
+        if let Some(balance) = read(format!("{v1}/usage")).as_ref().and_then(sub_usage) {
+            return Some(balance);
+        }
+        if matches!(uri.host()?.trim_end_matches('.').to_ascii_lowercase().as_str(), "api.openai.com" | "api.anthropic.com") {
+            return None;
+        }
+        let origin = format!("{}://{}", uri.scheme_str()?, uri.authority()?);
+        if let Some(balance) = read(format!("{origin}/api/usage/token/")).as_ref().and_then(token_usage) {
+            return Some(balance);
+        }
+        let billing = format!("{base}/dashboard/billing");
+        let sub = read(format!("{billing}/subscription"))?;
+        let limit = number(&sub["hard_limit_usd"])?;
+        if limit == 100_000_000. { return Some(Balance::Unlimited); }
+        let today = Utc::now().date_naive();
+        let start = today.format("%Y-%m-01");
+        let end = today.succ_opt()?;
+        let usage = read(format!("{billing}/usage?start_date={start}&end_date={end}"))?;
+        Balance::from_usage(limit, number(&usage["total_usage"])? / 100., Unit::Usd)
+    }
+
+    fn check(self, draft: bool) -> Report {
         let start = Instant::now();
         let agent = ureq::Agent::new_with_config(
             quota::http_config()
@@ -94,20 +149,14 @@ impl Target {
                 .timeout_global(Some(Duration::from_secs(10)))
                 .build(),
         );
-        let request = || {
-            let get = agent.get(&self.url).header("Accept", "application/json");
-            if self.claude { get.header("anthropic-version", "2023-06-01") } else { get }
+        let Some(mut response) = self.get(&agent, &self.url, Duration::from_secs(10)) else {
+            return Report { keyless: self.key.is_empty(), ..Report::error("ep.transport") };
         };
-        let authorized = match self.auth {
-            _ if self.key.is_empty() => request(),
-            Auth::Bearer => request().header("Authorization", format!("Bearer {}", self.key.as_str())),
-            Auth::Anthropic => request().header("x-api-key", self.key.as_str()),
-        };
-        let Ok(mut response) = authorized.call() else { return Report::error("ep.transport") };
         let code = response.status().as_u16();
         let elapsed = start.elapsed().as_millis();
         let mut result = Report {
             http: Some((code, elapsed)),
+            keyless: self.key.is_empty(),
             ..Report::error(match code {
                 401 if self.key.is_empty() => "ep.required",
                 401 => "ep.denied",
@@ -119,9 +168,29 @@ impl Target {
                 _ => "ep.unknown",
             })
         };
-        if !response.status().is_success() {
-            return result;
+        let success = response.status().is_success();
+        if success {
+            self.catalog(&mut response, &mut result);
         }
+        drop(response);
+        if !self.key.is_empty() && (success || matches!(code, 404 | 405)) {
+            if draft && result.message == "ep.accepted" {
+                // The setup wizard also distinguishes a public catalog from a protected one.
+                let mut get = agent.get(&self.url).header("Accept", "application/json");
+                if self.claude { get = get.header("anthropic-version", "2023-06-01"); }
+                result.message = match get.call().ok().map(|r| r.status().as_u16()) {
+                    Some(401 | 403) => "ep.accepted",
+                    Some(200..=299) => "ep.public",
+                    _ => "ep.unconfirmed",
+                };
+            }
+            if !draft { result.balance = self.balance(&agent); }
+        }
+        result.time = Utc::now();
+        result
+    }
+
+    fn catalog(&self, response: &mut ureq::http::Response<ureq::Body>, result: &mut Report) {
         let Some(data) = response
             .body_mut()
             .with_config()
@@ -130,13 +199,13 @@ impl Target {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         else {
-            return result;
+            return;
         };
         if !data["error"].is_null() {
-            return result;
+            return;
         }
         let Some(models) = data.get("data").or_else(|| data.get("models")).and_then(Value::as_array) else {
-            return result;
+            return;
         };
         for item in models {
             let Some(id) = item.get("id").or_else(|| item.get("name")).unwrap_or(item).as_str() else {
@@ -151,26 +220,106 @@ impl Target {
             }
         }
         if !models.is_empty() && result.models.is_empty() {
-            return result;
+            return;
         }
         result.models.sort_unstable();
         result.models.dedup();
         result.partial = data["has_more"] == true || data["nextPageToken"].is_string();
-        // A public catalog cannot prove that a key works. Never run paid inference to test it.
-        if self.key.is_empty() {
-            result.message = "ep.public";
-            return result;
-        }
-        result.message = match request().call().ok().map(|r| r.status().as_u16()) {
-            Some(401 | 403) => "ep.accepted",
-            Some(200..=299) => "ep.public",
-            _ => "ep.unconfirmed",
-        };
-        result
+        result.message = if self.key.is_empty() { "ep.public" } else { "ep.accepted" };
     }
 }
 
+#[derive(Clone, Copy)]
+enum Unit { Usd, EstimatedUsd, Quota, Period(&'static str) }
+
+enum Balance {
+    Unlimited,
+    Amount { left: f64, limit: Option<f64>, unit: Unit },
+}
+
+impl Balance {
+    fn from_usage(limit: f64, used: f64, unit: Unit) -> Option<Self> {
+        (limit > 0.).then_some(Self::Amount { left: (limit - used).max(0.), limit: Some(limit), unit })
+    }
+
+    fn column(&self) -> String {
+        match *self {
+            Self::Unlimited => "–".into(),
+            Self::Amount { left, limit: Some(limit), .. } if limit > 0. && left <= limit =>
+                format!("{:.0}%", left / limit * 100.),
+            _ => self.amount(),
+        }
+    }
+
+    fn amount(&self) -> String {
+        match *self {
+            Self::Unlimited => t("ep.unlimited").into(),
+            Self::Amount { left, unit, .. } => match unit {
+                Unit::Quota => format!("{left:.2}"),
+                Unit::EstimatedUsd => format!("≈${left:.2}"),
+                _ => format!("${left:.2}"),
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        let amount = self.amount();
+        match self {
+            Self::Amount { unit: Unit::EstimatedUsd, .. } => format!("{amount} ({})", t("ep.estimate")),
+            Self::Amount { unit: Unit::Period(period), .. } => format!("{}: {amount}", t(period)),
+            _ => amount,
+        }
+    }
+}
+
+fn number(v: &Value) -> Option<f64> {
+    let n = v.as_f64().or_else(|| v.as_str()?.parse().ok())?;
+    (0.0..=1e15).contains(&n).then_some(n)
+}
+
+fn sub_usage(v: &Value) -> Option<Balance> {
+    let v = v.get("data").filter(|d| d.is_object()).unwrap_or(v);
+    let q = &v["quota"];
+    let unit = match v["unit"].as_str() {
+        Some(u) if u.eq_ignore_ascii_case("usd") || u == "$" => Unit::Usd,
+        _ => Unit::Quota,
+    };
+    let limit = number(&q["limit"]).or_else(|| number(&v["limit"]));
+    if let Some(left) = number(&q["remaining"]).or_else(|| number(&v["remaining"])) {
+        return Some(Balance::Amount { left, limit, unit });
+    }
+    if let (Some(limit), Some(used)) = (limit, number(&q["used"])) {
+        return Balance::from_usage(limit, used, unit);
+    }
+    if let Some(left) = number(&v["balance"]) {
+        return Some(Balance::Amount { left, limit: None, unit: if v["unit"].is_null() { Unit::Usd } else { unit } });
+    }
+    let sub = &v["subscription"];
+    for (period, label) in [("daily","ep.daily"),("weekly","ep.weekly"),("monthly","ep.monthly")] {
+        if let (Some(limit), Some(used)) = (number(&sub[format!("{period}_limit_usd")]), number(&sub[format!("{period}_usage_usd")]))
+            && let Some(amount) = Balance::from_usage(limit, used, Unit::Period(label)) {
+            return Some(amount);
+        }
+    }
+    None
+}
+
+fn token_usage(v: &Value) -> Option<Balance> {
+    if v["success"] != true && !matches!(v["code"].as_u64(), Some(0 | 200)) { return None; }
+    let data = &v["data"];
+    let granted = number(&data["total_granted"]);
+    if data["unlimited_quota"] == true || granted == Some(100_000_000.) { return Some(Balance::Unlimited); }
+    let limit = granted.map(|n| n / 500_000.);
+    let unit = Unit::EstimatedUsd;
+    if let Some(left) = number(&data["total_available"]) {
+        return Some(Balance::Amount { left: left / 500_000., limit, unit });
+    }
+    Balance::from_usage(limit?, number(&data["total_used"])? / 500_000., unit)
+}
+
 struct Report {
+    balance: Option<Balance>,
+    keyless: bool,
     http: Option<(u16, u128)>,
     message: &'static str,
     models: Vec<String>,
@@ -178,8 +327,22 @@ struct Report {
     time: DateTime<Utc>,
 }
 impl Report {
+    fn summary(&self) -> String {
+        let mut text = if self.keyless {
+            format!("{} · {}", t("ep.no_key"), t(self.message))
+        } else { t(self.message).to_owned() };
+        if let Some((code, _)) = self.http {
+            text.push_str(&format!(" · HTTP {code}"));
+        }
+        if !self.keyless {
+            let balance = self.balance.as_ref().map_or_else(|| t("ep.no_balance").to_owned(), Balance::label);
+            text.push_str(&format!(" · {balance}"));
+        }
+        format!("{text} · {}", format_local_short(self.time))
+    }
+
     fn error(message: &'static str) -> Self {
-        Self { http: None, message, models: Vec::new(), partial: false, time: Utc::now() }
+        Self { balance: None, keyless:false, http: None, message, models: Vec::new(), partial: false, time: Utc::now() }
     }
 }
 
@@ -194,17 +357,21 @@ pub(super) struct Check {
 }
 impl Check {
     fn start(&mut self, target: Option<Target>, ctx: egui::Context) {
-        self.filter.clear();
-        self.hidden = false;
+        if self.pending.is_some() { return; }
+        let draft = self.updated.is_none();
+        if draft {
+            self.filter.clear();
+            self.hidden = false;
+            self.result = None;
+        }
         let Some(target) = target else {
             self.result = Some(Report::error("ep.invalid"));
             return;
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.result = None;
         std::thread::spawn(move || {
-            let _ = tx.send(target.check());
+            let _ = tx.send(target.check(draft));
             ctx.request_repaint();
         });
     }
@@ -226,11 +393,7 @@ impl Check {
 
     fn status(&self, model: Option<&str>) -> Option<String> {
         let r = self.result.as_ref()?;
-        let mut parts = vec![format_local_short(r.time)];
-        if let Some((code, ms)) = r.http {
-            parts.push(format!("HTTP {code} · {ms} ms"));
-        }
-        parts.push(t(r.message).to_string());
+        let mut parts = vec![r.summary()];
         if let Some(model) = model.filter(|m| !m.is_empty())
             && matches!(r.message, "ep.public" | "ep.accepted" | "ep.unconfirmed")
         {
@@ -246,7 +409,7 @@ impl Check {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, model: &str, select: bool) -> Option<String> {
-        self.poll();
+        if self.updated.is_none() { self.poll(); }
         if self.pending.is_some() { crate::ui_theme::loading_state(ui); }
         let report = self.result.as_ref()?;
         ui.horizontal_wrapped(|ui| {
@@ -256,6 +419,7 @@ impl Check {
             if self.hidden {
                 return;
             }
+            if self.updated.is_some() { return; }
             if let Some((code, ms)) = report.http {
                 ui.label(crate::ui_theme::mono(format!("{} · HTTP {code} · {ms} ms", t("ep.live"))));
             }
@@ -264,7 +428,7 @@ impl Check {
         if self.hidden {
             return None;
         }
-        ui.label(t(report.message));
+        if self.updated.is_none() { ui.label(t(report.message)); }
         if !matches!(report.message, "ep.public" | "ep.accepted" | "ep.unconfirmed") {
             return None;
         }
@@ -329,12 +493,10 @@ impl Check {
 impl App {
     pub(crate) fn health(&self, core: &AppCore, p: &Profile) -> Vec<String> {
         let mut lines = Vec::new();
-        if p.info.auth_kind == "endpoint" {
-            for (label, checks) in [("health.anonymous", &self.endpoint_live), ("health.key", &self.endpoint_checks)] {
-                if let Some(status) = checks.get(&p.id).filter(|c| c.updated == Some(p.updated_at))
-                    .and_then(|c| c.status(p.info.model.as_deref())) {
-                    lines.push(format!("{}: {status}", t(label)));
-                }
+        if matches!(p.info.auth_kind.as_str(), "endpoint" | "apikey") {
+            if !core.settings.privacy && let Some(status) = self.endpoint_checks.get(&p.id)
+                .filter(|c| c.updated == Some(p.updated_at)).and_then(|c| c.status(p.info.model.as_deref())) {
+                lines.push(status);
             }
         } else {
             if discovery::expiry(&p.info).is_some_and(|at| at <= Utc::now()) {
@@ -367,79 +529,36 @@ impl App {
         p: &Profile,
         ctx: &egui::Context,
         refresh: bool,
-    ) -> String {
+    ) -> (String, String) {
         if self.stats.privacy {
-            return t("seven.endpoint").into();
+            return (t("seven.endpoint").into(), "–".into());
         }
-        let base = match p.info.base_url.as_deref() {
-            Some(base) => base,
-            None => match p.provider {
-                ProviderId::Claude => "https://api.anthropic.com",
-                ProviderId::Codex if p.info.auth_kind == "apikey" => "https://api.openai.com",
-                _ => return t("seven.endpoint").into(),
-            },
-        };
-        let check = self.endpoint_live.entry(p.id).or_default();
-        if check.updated != Some(p.updated_at) {
-            *check = Check {
-                updated: Some(p.updated_at),
-                ..Default::default()
-            };
-        }
+        let check = self.endpoint_checks.entry(p.id).or_default();
         check.poll();
-        if check.pending.is_none()
-            && (refresh
-                || check
-                    .result
-                    .as_ref()
-                    .is_none_or(|r| Utc::now() - r.time >= chrono::Duration::minutes(5)))
-        {
-            // Anonymous probes must never send a saved key.
-            check.start(Target::new(p.provider, base, "", Auth::Bearer), ctx.clone());
+        if check.updated != Some(p.updated_at) {
+            if check.pending.is_some() {
+                return (t("ui.checking").into(), "–".into());
+            }
+            *check = Check { updated: Some(p.updated_at), ..Default::default() };
         }
-        if check.pending.is_some() {
-            return t("ui.checking").into();
-        }
-        let Some(r) = &check.result else {
-            return t("seven.endpoint").into();
-        };
-        ctx.request_repaint_after(Duration::from_secs(300));
-        if let Some((code, ms)) = r.http {
-            let key = match code {
-                200..=299 if r.message == "ep.public" => "ep.online",
-                401 => "ep.auth_live",
-                403 => "ep.forbidden",
-                _ => "ep.live",
+        if check.pending.is_none() && (refresh || check.result.as_ref()
+            .is_none_or(|r| Utc::now() - r.time >= chrono::Duration::minutes(5))) {
+            let target = {
+                let core = self.core.lock().unwrap();
+                if core.settings.privacy { return (t("seven.endpoint").into(), "–".into()); }
+                core.vault.snapshot(p.id).ok().and_then(|s| Target::saved(&s))
             };
-            format!(
-                "{} · HTTP {code} · {ms} ms · {}",
-                t(key),
-                format_local_short(r.time)
-            )
-        } else {
-            t(r.message).into()
+            check.start(target, ctx.clone());
         }
+        ctx.request_repaint_after(Duration::from_secs(300));
+        let Some(r) = &check.result else { return (t("ui.checking").into(), "–".into()) };
+        (r.summary(), r.balance.as_ref().map_or_else(|| "–".into(), Balance::column))
     }
 
     pub(super) fn endpoint_panel(&mut self, ui: &mut egui::Ui, p: &Profile) {
-        if self.stats.privacy || p.info.auth_kind != "endpoint" {
-            return;
-        }
-        let check = self.endpoint_checks.entry(p.id).or_default();
-        if check.updated != Some(p.updated_at) {
-            *check = Check { updated: Some(p.updated_at), ..Default::default() };
-        }
+        if self.stats.privacy || p.info.auth_kind != "endpoint" { return; }
+        let Some(check) = self.endpoint_checks.get_mut(&p.id).filter(|c| c.updated == Some(p.updated_at)) else { return };
         let choice = ui.push_id(("ep", p.id), |ui| {
-            if ui
-                .add_enabled(check.pending.is_none(), crate::ui_theme::button_widget(t("ep.check")))
-                .on_hover_text(t("ep.hint"))
-                .clicked()
-            {
-                let target =
-                    self.core.lock().unwrap().vault.snapshot(p.id).ok().and_then(|s| Target::saved(&s));
-                check.start(target, ui.ctx().clone());
-                self.desk.detail = Some(p.id);
-            }
             check.show(ui, p.info.model.as_deref().unwrap_or_default(), false)
         }).inner;
         if let Some(model) = choice {
@@ -615,10 +734,85 @@ mod tests {
         } else {
             Target::new(ProviderId::Codex, &base, "fake-key", Auth::Bearer).unwrap()
         };
-        let result = target.check();
+        let result = target.check(true);
         worker.join().unwrap();
         assert_eq!(result.http.unwrap().0, status);
         result
+    }
+
+    fn relay(routes: &[(&str, u16, &str)]) -> Report {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/relay/v1", listener.local_addr().unwrap());
+        let redirect = format!("http://{}/elsewhere", other.local_addr().unwrap());
+        let saved = manual_endpoint(ProviderId::Codex, "fixture", &base, "fixture-key", "m").unwrap();
+        let worker = std::thread::spawn(move || Target::saved(&saved).unwrap().check(false));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        for (path, code, body) in routes {
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() { break stream; }
+                assert!(Instant::now() < deadline && !worker.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let headers = BufReader::new(&stream).lines().map(Result::unwrap)
+                .take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n").to_lowercase();
+            assert!(headers.starts_with(&format!("get {path}")));
+            assert!(headers.contains("authorization: bearer fixture-key"));
+            if path.contains("start_date") { assert!(headers.contains("&end_date=")); }
+            write!(stream, "HTTP/1.1 {code} Test\r\nLocation: {redirect}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+        while !worker.is_finished() {
+            assert!(listener.accept().is_err() && other.accept().is_err());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(listener.accept().is_err() && other.accept().is_err());
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn saved_checks_stay_on_origin_and_stop_at_first_balance() {
+        let models = ("/relay/v1/models", 200, r#"{"data":["m"]}"#);
+        let usage = "/relay/v1/usage";
+        let token = "/api/usage/token/";
+        let subscription = "/relay/v1/dashboard/billing/subscription";
+        let r = relay(&[models, (usage, 200, r#"{"quota":{"limit":40,"remaining":10},"unit":"USD"}"#)]);
+        assert_eq!(r.message, "ep.accepted");
+        assert_eq!(r.models, ["m"]);
+        assert_eq!(r.balance.unwrap().column(), "25%");
+        let r = relay(&[(models.0, 404, ""), (usage, 403, ""),
+            (token, 200, r#"{"code":0,"data":{"total_granted":1000000,"total_available":500000}}"#)]);
+        let balance = r.balance.unwrap();
+        assert_eq!(balance.column(), "50%");
+        assert!(balance.label().contains(t("ep.estimate")));
+        let r = relay(&[models, (usage, 401, ""), (token, 200, "garbage"),
+            (subscription, 200, r#"{"hard_limit_usd":20}"#),
+            ("/relay/v1/dashboard/billing/usage?start_date=", 200, r#"{"total_usage":760}"#)]);
+        assert_eq!(r.message, "ep.accepted");
+        assert_eq!(r.balance.unwrap().amount(), "$12.40");
+        let r = relay(&[models, (usage, 200, "<html>login</html>"), (token, 302, ""), (subscription, 200, "bad")]);
+        assert!(r.balance.is_none() && r.summary().contains(t("ep.no_balance")));
+        assert_eq!(r.message, "ep.accepted");
+        assert_eq!(relay(&[(models.0, 302, "")]).message, "ep.redirect");
+        assert_eq!(relay(&[(models.0, 401, "")]).message, "ep.denied");
+    }
+
+    #[test]
+    fn plain_key_and_defensive_balances() {
+        let plain = Snapshot::Codex(br#"{"OPENAI_API_KEY":"fixture-key"}"#.to_vec());
+        let target = Target::saved(&plain).unwrap();
+        assert!(target.key.as_str() == "fixture-key");
+        assert_eq!(target.url, "https://api.openai.com/v1/models");
+        for n in ["NaN", "inf", "-1", "1e99", ""] {
+            assert!(sub_usage(&serde_json::json!({"balance":n})).is_none());
+        }
+        assert_eq!(sub_usage(&serde_json::json!({"balance":12.4})).unwrap().column(), "$12.40");
+        assert_eq!(sub_usage(&serde_json::json!({"subscription":{"weekly_limit_usd":10,"weekly_usage_usd":2}})).unwrap().column(), "80%");
+        assert!(matches!(token_usage(&serde_json::json!({"success":true,"data":{"unlimited_quota":true}})), Some(Balance::Unlimited)));
     }
 
     #[test]
@@ -637,7 +831,7 @@ mod tests {
             let body = r#"{"models":["demo"]}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         });
-        let result = Target::new(ProviderId::Codex, &base, "", Auth::Bearer).unwrap().check();
+        let result = Target::new(ProviderId::Codex, &base, "", Auth::Bearer).unwrap().check(true);
         worker.join().unwrap();
         assert_eq!(result.message, "ep.public");
         assert_eq!(result.models, ["demo"]);

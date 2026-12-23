@@ -13,6 +13,7 @@ The v1–v3 headings describe development milestones, not published package vers
 - Group Ctrl+K results with keyboard navigation. Pair devices from Remote access and manage runner timeout and allowed roots.
 - Fix session dividers, time-proportional activity segments, Markdown code panels and control alignment.
 
+- Check each API profile with its saved key and show available relay balances without inference.
 - Unify desktop colours, controls and dialogs across light and dark themes, with embedded IBM Plex fonts and compact spacing.
 
 - Check all eligible OAuth profiles manually, independently of scheduling scope. Inactive Claude renewal now checks for shared logins, saves only to the vault, and stops on rejected credentials. Renewal cooldowns persist per profile.

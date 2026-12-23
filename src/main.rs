@@ -661,7 +661,6 @@ impl AppCore {
 struct App {
     inventory: inventory::Inventory,
     endpoint_checks:HashMap<Uuid,endpoint::Check>,
-    endpoint_live: HashMap<Uuid, endpoint::Check>,
     endpoint_draft:endpoint::Check,
     desk: cockpit::Desk,
     stats: stats::Dashboard,
@@ -771,7 +770,6 @@ impl App {
         Self {
             inventory,
             endpoint_checks:HashMap::new(),
-            endpoint_live: HashMap::new(),
             endpoint_draft:Default::default(),
             stats,
             core,
@@ -1206,7 +1204,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !cfg!(test) {
-            for check in self.endpoint_checks.values_mut().chain(self.endpoint_live.values_mut()) { check.poll(); }
+            for check in self.endpoint_checks.values_mut() { check.poll(); }
             self.stats.poll(&self.core);
             if std::mem::take(&mut self.stats.budget_alert) {
                 show_tray_balloon(&self.tray, t("stats.budgets"), t("stats.budget_alert"), true);
