@@ -141,7 +141,7 @@ An empty `antigravity-unified-session` file is a marker, not proof of an active 
 
 ## FAQ and troubleshooting
 
-**Why is the old account still active?** Restart the CLI, check its configuration directory and environment overrides, and verify Codex uses file storage. If the app cannot find a CLI, check `PATH` and restart AI Center from the tray.
+**Why is the old account still active?** Restart the CLI, check its configuration directory and environment overrides, and verify Codex uses file storage. If the app cannot find a CLI, check `PATH`; a newly installed CLI is picked up without restarting AI Center. Claude Desktop alone shows its account and last recorded usage, but its sign-in cannot be saved or switched.
 
 **Why is quota missing?** Endpoint profiles do not provide OAuth quota. Reauthenticate expired accounts through the official CLI and refresh the saved profile. Scheduled checks pause on expiry until the profile changes. You can retry manually after signing in. A provider cooldown applies even to manual checks.
 

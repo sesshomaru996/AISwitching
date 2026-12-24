@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{env, path::PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -71,7 +71,7 @@ pub trait Provider {
     }
 
     fn detect(&self) -> (Status, Option<Snapshot>) {
-        let installed = executable(self.id().slug()).is_some();
+        let installed = executable(self.id()).is_some();
         match self.capture_optional() {
             Ok(snapshot) => (Status {
                 installed, logged_in: snapshot.is_some(),
@@ -85,11 +85,8 @@ pub trait Provider {
     }
 }
 
-pub fn executable(name: &str) -> Option<PathBuf> {
-    env::var_os("PATH").into_iter().flat_map(|p| env::split_paths(&p).collect::<Vec<_>>())
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| ["exe", "cmd", "bat"].map(|ext| dir.join(format!("{name}.{ext}"))))
-        .find(|path| path.is_file())
+pub fn executable(provider: ProviderId) -> Option<PathBuf> {
+    crate::login::find_cli(provider, &crate::login::CliSearchEnv::from_system())
 }
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Value> {

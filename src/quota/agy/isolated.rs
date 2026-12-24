@@ -47,7 +47,7 @@ fn failed() -> Check {
 }
 
 pub fn fetch(root: &Path, saved: &Snapshot) -> Check {
-    let Some(exe) = executable("agy") else {
+    let Some(exe) = executable(ProviderId::Agy) else {
         return Check { state: QuotaState::Error(t("quota.agy.missing").into()), ..failed() };
     };
     check(root, saved, exe, |cmd| run(cmd, true))

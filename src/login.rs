@@ -5,9 +5,11 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use eframe::egui;
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{BufRead, BufReader},
-    os::windows::process::CommandExt,
+    os::windows::{ffi::OsStringExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -34,9 +36,16 @@ pub struct CliSearchEnv {
 
 impl CliSearchEnv {
     pub fn from_system() -> Self {
-        let path_dirs = env::var_os("PATH")
-            .map(|p| env::split_paths(&p).collect())
-            .unwrap_or_default();
+        // Windows gives a running program the PATH from when it started. Reading the
+        // saved one as well finds tools installed since then without a restart.
+        let mut path_dirs: Vec<PathBuf> = Vec::new();
+        for value in env::var_os("PATH").into_iter().chain(saved_paths()) {
+            for dir in env::split_paths(&value) {
+                if !path_dirs.contains(&dir) {
+                    path_dirs.push(dir);
+                }
+            }
+        }
         let local_appdata = env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -53,6 +62,48 @@ impl CliSearchEnv {
             userprofile,
         }
     }
+}
+
+/// The user and machine PATH in the registry, with variables expanded.
+fn saved_paths() -> Vec<OsString> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS},
+        System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    [
+        (HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (HKEY_CURRENT_USER, "Environment"),
+    ]
+    .into_iter()
+    .filter_map(|(root, key)| {
+        let (key, name) = (wide(key), wide("Path"));
+        let mut buf = vec![0u16; 4096];
+        loop {
+            let mut bytes = (buf.len() * 2) as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    root,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            if status == ERROR_MORE_DATA && buf.len() < 1 << 17 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            return Some(OsString::from_wide(&buf[..end]));
+        }
+    })
+    .collect()
 }
 
 fn find_in_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -122,6 +173,23 @@ pub fn find_claude_cli(env: &CliSearchEnv) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_agy_cli(env: &CliSearchEnv) -> Option<PathBuf> {
+    let names = ["agy.exe", "agy.cmd", "agy.bat"];
+    env.path_dirs
+        .iter()
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| find_in_dir(dir, &names))
+        .or_else(|| find_in_dir(&env.local_appdata.as_ref()?.join("agy").join("bin"), &names))
+}
+
+pub fn find_cli(provider: ProviderId, env: &CliSearchEnv) -> Option<PathBuf> {
+    match provider {
+        ProviderId::Codex => find_codex_cli(env),
+        ProviderId::Claude => find_claude_cli(env),
+        ProviderId::Agy => find_agy_cli(env),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -773,6 +841,25 @@ mod tests {
         let claude_exe = local_bin.join("claude.exe");
         fs::write(&claude_exe, b"").unwrap();
         assert_eq!(find_claude_cli(&env), Some(claude_exe));
+    }
+
+    #[test]
+    fn finds_agy_in_path_then_in_its_install_folder() {
+        let root = TestDir::new();
+        let install = root.0.join("local").join("agy").join("bin");
+        let on_path = root.0.join("tools");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&on_path).unwrap();
+        let env = CliSearchEnv {
+            path_dirs: vec![on_path.clone()],
+            local_appdata: Some(root.0.join("local")),
+            ..Default::default()
+        };
+        assert_eq!(find_agy_cli(&env), None);
+        fs::write(install.join("agy.exe"), b"").unwrap();
+        assert_eq!(find_agy_cli(&env), Some(install.join("agy.exe")));
+        fs::write(on_path.join("agy.exe"), b"").unwrap();
+        assert_eq!(find_cli(ProviderId::Agy, &env), Some(on_path.join("agy.exe")));
     }
 
     #[test]

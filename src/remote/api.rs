@@ -299,7 +299,7 @@ fn handle(mut request: Request, token: &str, control: &SessionControl, failures:
         }
         if method == Method::Get && path == "/api/status" {
             let search = crate::login::CliSearchEnv::from_system();
-            let providers = serde_json::json!({"claude": crate::login::find_claude_cli(&search).is_some(), "codex": crate::login::find_codex_cli(&search).is_some(), "agy": search.path_dirs.iter().any(|p| p.join("agy.exe").is_file())});
+            let providers = serde_json::json!({"claude": crate::login::find_claude_cli(&search).is_some(), "codex": crate::login::find_codex_cli(&search).is_some(), "agy": crate::login::find_agy_cli(&search).is_some()});
             use crate::i18n::t;
             let terminal = json!({
                 "open": t("terminal.open"), "slash": t("desktop.slash"), "in_use": t("terminal.in_use"),

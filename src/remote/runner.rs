@@ -102,12 +102,8 @@ impl Job {
 }
 
 pub(crate) fn resolve_cli(tool: ProviderId) -> Option<PathBuf> {
-    let search = crate::login::CliSearchEnv::from_system();
-    match tool {
-        ProviderId::Codex => crate::login::find_codex_cli(&search),
-        ProviderId::Claude => crate::login::find_claude_cli(&search),
-        ProviderId::Agy => search.path_dirs.iter().map(|d| d.join("agy.exe")).find(|p| p.is_absolute() && p.is_file()),
-    }
+    crate::providers::executable(tool)
+        .filter(|p| tool != ProviderId::Agy || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
 }
 
 pub(crate) fn is_shim(exe: &Path) -> bool {

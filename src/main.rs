@@ -7,6 +7,7 @@ use i18n::{Language, t};
 mod quota_page;
 mod endpoint;
 mod cockpit;
+mod claude_desktop;
 mod discovery;
 mod switching;
 use switching::SwitchIntent;
@@ -435,6 +436,7 @@ struct AppCore {
     terminals: HashSet<Uuid>,
     statuses: HashMap<ProviderId, Status>,
     codex_mode: Option<String>,
+    claude_desktop: Option<claude_desktop::Info>,
     running_procs: HashMap<ProviderId, Vec<String>>,
     quotas: QuotaCache,
     quota_loading: HashSet<Uuid>,
@@ -515,6 +517,7 @@ impl AppCore {
             terminals: HashSet::new(),
             statuses: HashMap::new(),
             codex_mode: None,
+            claude_desktop: None,
             running_procs: HashMap::new(),
             quotas,
             quota_loading: HashSet::new(),
@@ -567,6 +570,10 @@ impl AppCore {
         self.statuses.insert(pid, status);
         if pid == ProviderId::Codex {
             self.codex_mode = self.codex.mode().ok();
+        }
+        if pid == ProviderId::Claude && !cfg!(test) {
+            self.claude_desktop = self.claude.global().ok()
+                .and_then(|path| claude_desktop::detect(&login::CliSearchEnv::from_system(), &path));
         }
         snapshot
     }
@@ -859,7 +866,7 @@ impl App {
                     let running = core.running_procs.get(&pid).is_some_and(|p| !p.is_empty());
                     let message = agy_read_message(Some(&reason), running);
                     core.statuses.insert(pid, Status {
-                        installed: providers::executable(pid.slug()).is_some(),
+                        installed: providers::executable(pid).is_some(),
                         logged_in: false, label: None, warning: (!i18n::matches("providers.mod.missing", &reason)).then_some(reason),
                     });
                     core.set_notice(NoticeKind::Error, tr!("main.cannot_save", error = message));

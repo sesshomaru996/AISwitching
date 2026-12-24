@@ -117,7 +117,7 @@ Tệp rỗng `antigravity-unified-session` chỉ là dấu hiệu, không xác n
 
 ## Câu hỏi thường gặp và xử lý lỗi
 
-**Vì sao vẫn là tài khoản cũ?** Khởi động lại CLI, kiểm tra thư mục cấu hình, biến môi trường và chế độ lưu tệp của Codex. Nếu không tìm thấy CLI, kiểm tra `PATH`, thoát hẳn AI Center từ khay rồi mở lại.
+**Vì sao vẫn là tài khoản cũ?** Khởi động lại CLI, kiểm tra thư mục cấu hình, biến môi trường và chế độ lưu tệp của Codex. Nếu không tìm thấy CLI, kiểm tra `PATH`; CLI vừa cài được nhận mà không cần mở lại AI Center. Nếu chỉ có Claude Desktop, ứng dụng hiện tài khoản và mức dùng ghi nhận gần nhất, nhưng không lưu hay chuyển được đăng nhập của Desktop.
 
 **Vì sao không có quota?** Hồ sơ endpoint không có quota OAuth. Đăng nhập lại qua CLI chính thức nếu tài khoản hết hạn và cập nhật hồ sơ đã lưu. Lịch kiểm tra tạm dừng khi hết hạn cho tới khi hồ sơ thay đổi. Có thể kiểm tra thủ công sau khi đăng nhập lại, nhưng vẫn phải chờ nếu máy chủ giới hạn tần suất.
 

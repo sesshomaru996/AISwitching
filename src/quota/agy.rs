@@ -1,5 +1,5 @@
 use super::{QuotaState, QuotaWindow, expired_message};
-use crate::providers::{executable, parse, token};
+use crate::providers::{ProviderId, executable, parse, token};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
@@ -27,7 +27,7 @@ pub fn disable_inactive() {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn agy_command() -> Option<Command> {
-    Some(base_command(executable("agy")?))
+    Some(base_command(executable(ProviderId::Agy)?))
 }
 
 fn base_command(exe: std::path::PathBuf) -> Command {

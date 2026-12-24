@@ -655,6 +655,8 @@ impl App {
             labels.push(
                 t(if s.installed {
                     "ui.installed"
+                } else if pid == ProviderId::Claude && c.claude_desktop.is_some() {
+                    "ui.desktop_only"
                 } else {
                     "ui.missing"
                 })
@@ -675,6 +677,25 @@ impl App {
             && let Some(mode) = &c.codex_mode
         {
             labels.push(mode.clone());
+        }
+        // With a Claude Code login the account rows already show this.
+        if pid == ProviderId::Claude
+            && c.statuses.get(&pid).is_some_and(|s| !s.logged_in)
+            && let Some(desktop) = &c.claude_desktop
+        {
+            if !c.settings.privacy
+                && let Some(account) = &desktop.account
+            {
+                labels.push(account.clone());
+            }
+            if let Some(usage) = &desktop.usage {
+                labels.push(tr!(
+                    "ui.desktop_usage",
+                    five = format!("{:.0}", usage.five_hour),
+                    week = format!("{:.0}", usage.weekly),
+                    time = usage.at.with_timezone(&Local).format("%d/%m %H:%M")
+                ));
+            }
         }
         if let Some(at) = c.scheduler.blocked_until(pid, &c.quotas, Utc::now()) {
             labels.insert(
